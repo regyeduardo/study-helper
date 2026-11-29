@@ -31,7 +31,25 @@ func (c Config) Asks(provider string) error {
 }
 
 // SeeWith is the vision model of a provider, as the browser asks it (visionController): the photos as image_url, then the prompt.
+// For fast/cheap transcription screen looks, it asks OpenRouter with minimal thinking.
 func (c Config) SeeWith(provider, model string, maxTokens int, limit time.Duration, spend func(float64)) (See, error) {
+	ask, err := c.seeWith(provider, model, maxTokens, limit, false, spend)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context, images []string, prompt string) (string, error) {
+		text, _, err := ask(ctx, images, prompt)
+		return text, err
+	}, nil
+}
+
+// SeeFull is SeeWith for high-quality Ata vision calls (AREA, LER_TELA, SENTIDO_TELA, VER_TAREFA, MARCAR, speakersFromTiles):
+// it does NOT forcibly disable model reasoning and also returns finish_reason so the caller can double max_tokens on truncation.
+func (c Config) SeeFull(provider, model string, maxTokens int, limit time.Duration, spend func(float64)) (func(ctx context.Context, images []string, prompt string) (string, string, error), error) {
+	return c.seeWith(provider, model, maxTokens, limit, true, spend)
+}
+
+func (c Config) seeWith(provider, model string, maxTokens int, limit time.Duration, keepThinking bool, spend func(float64)) (func(ctx context.Context, images []string, prompt string) (string, string, error), error) {
 	if _, ok := chatPaths[provider]; !ok {
 		return nil, fmt.Errorf("o modelo de visão de %s não roda no servidor", provider)
 	}
@@ -39,22 +57,24 @@ func (c Config) SeeWith(provider, model string, maxTokens int, limit time.Durati
 		return nil, err
 	}
 	c = c.withDefaults()
-	return func(ctx context.Context, images []string, prompt string) (string, error) {
+	return func(ctx context.Context, images []string, prompt string) (string, string, error) {
 		content := make([]map[string]any, 0, len(images)+1)
 		for _, image := range images {
 			content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": image}})
 		}
 		content = append(content, map[string]any{"type": "text", "text": prompt})
 		body := map[string]any{"model": model, "max_tokens": maxTokens, "messages": []map[string]any{{"role": "user", "content": content}}}
-		// T208: no thinking, or the least a model accepts (a look of the Gemini 3.8 Flash thought 435 of its 525 tokens: US$ 0.0029 and
-		// 5.6 s; with the least, US$ 0.0013 and 2.8 s, the same text); "effort" alone made the Gemma 4 26B think its 1024 tokens away
+		// T208: no thinking, or the least a model accepts for transcription's SCREEN_TEXT_PROMPT;
+		// for Ata vision calls (keepThinking), leave the model's reasoning intact so quality matches visionController.
 		ways := thinkingWays
-		if provider != "openrouter" {
+		if keepThinking || provider != "openrouter" {
 			ways = []map[string]any{nil}
 		}
 		key := provider + "::" + model
-		if known, ok := thinkingOf.Load(key); ok {
-			ways = []map[string]any{known.(map[string]any)}
+		if !keepThinking {
+			if known, ok := thinkingOf.Load(key); ok {
+				ways = []map[string]any{known.(map[string]any)}
+			}
 		}
 		for k, way := range ways {
 			if way == nil {
@@ -69,12 +89,14 @@ func (c Config) SeeWith(provider, model string, maxTokens int, limit time.Durati
 				continue
 			}
 			if err != nil {
-				return "", err
+				return "", "", err
 			}
-			thinkingOf.Store(key, way)
-			return answerOf(raw, spend)
+			if !keepThinking {
+				thinkingOf.Store(key, way)
+			}
+			return visionAnswerOf(raw, spend)
 		}
-		return "", errors.New("o modelo de visão recusou o pedido")
+		return "", "", errors.New("o modelo de visão recusou o pedido")
 	}, nil
 }
 
@@ -100,20 +122,26 @@ func (p providerCost) said() (float64, bool) {
 	return 0, false
 }
 
-func answerOf(raw []byte, spend func(float64)) (string, error) {
+func visionAnswerOf(raw []byte, spend func(float64)) (string, string, error) {
 	var answer struct {
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage providerCost `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil || len(answer.Choices) == 0 {
-		return "", errors.New("a IA respondeu vazio")
+		return "", "", errors.New("a IA respondeu vazio")
 	}
 	if cost, ok := answer.Usage.said(); ok && spend != nil {
 		spend(cost)
 	}
-	return answer.Choices[0].Message.Content, nil
+	return answer.Choices[0].Message.Content, answer.Choices[0].FinishReason, nil
+}
+
+func answerOf(raw []byte, spend func(float64)) (string, error) {
+	text, _, err := visionAnswerOf(raw, spend)
+	return text, err
 }

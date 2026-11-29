@@ -63,14 +63,46 @@ type seeingAtaAI struct {
 func (a *seeingAtaAI) HasVision() bool { return true }
 
 func (a *seeingAtaAI) See(ctx context.Context, images []string, prompt string, tokens int) (string, error) {
-	see, err := a.srv.goAI().SeeWith(a.provider, a.model, max(tokens, visionMinTokens), visionLimit, a.spend)
-	if err != nil {
-		return "", err
-	}
+	maxTokens := max(tokens, visionMinTokens)
+	cfg := a.srv.goAI()
 	a.mu.Lock()
 	a.used["vision"] = a.model
 	a.mu.Unlock()
-	return see(ctx, images, prompt)
+	var last error
+	for attempt := 1; attempt <= 4; attempt++ {
+		see, err := cfg.SeeFull(a.provider, a.model, maxTokens, visionLimit, a.spend)
+		if err != nil {
+			return "", err
+		}
+		text, finish, err := see(ctx, images, prompt)
+		if err == nil {
+			trimmed := strings.TrimSpace(text)
+			if finish == "length" && attempt < 4 && maxTokens < maxAtaVisionTokens {
+				maxTokens = min(maxAtaVisionTokens, maxTokens*2)
+				err = errors.New("o modelo de visão gastou o limite de tokens e cortou a resposta")
+			} else if trimmed != "" {
+				return text, nil
+			} else {
+				err = errors.New("o modelo de visão respondeu vazio")
+			}
+		} else if ctx.Err() != nil {
+			return "", ctx.Err()
+		} else {
+			var refused *transcribe.Refused
+			if errors.As(err, &refused) && refused.Status != 429 && refused.Status < 500 {
+				return "", err
+			}
+		}
+		last = err
+		if attempt < 4 {
+			select {
+			case <-time.After(time.Duration(attempt) * ataRetryDelay):
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+	}
+	return "", last
 }
 
 func (a *serverAtaAI) spend(usd float64) {

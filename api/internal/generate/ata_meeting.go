@@ -429,13 +429,34 @@ func (m Material) screenWhere(keep func(s ScreenGroup) bool) string {
 	return strings.Join(lines, "\n")
 }
 
-// TelaEntre is the screen read between two moments.
+// TelaEntre is the screen read between two moments (falls back to transcription frames when no fresh screen reading ran).
 func (m Material) TelaEntre(a, z float64) string {
+	if len(m.Screen) == 0 && len(m.Recording.Frames) > 0 {
+		lines := []string{}
+		for _, f := range m.Recording.Frames {
+			if f.At >= a && f.At <= z {
+				lines = append(lines, mmss(f.At)+" | tela: "+short(f.Text, 400))
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
 	return m.screenWhere(func(s ScreenGroup) bool { return s.End >= a && s.At <= z })
 }
 
-// TelaJanelas is the screen read around these moments.
+// TelaJanelas is the screen read around these moments (falls back to transcription frames when no fresh screen reading ran).
 func (m Material) TelaJanelas(moments []float64) string {
+	if len(m.Screen) == 0 && len(m.Recording.Frames) > 0 {
+		lines := []string{}
+		for _, f := range m.Recording.Frames {
+			for _, at := range moments {
+				if f.At >= at-60 && f.At <= at+20 {
+					lines = append(lines, mmss(f.At)+" | tela: "+short(f.Text, 400))
+					break
+				}
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
 	return m.screenWhere(func(s ScreenGroup) bool {
 		for _, at := range moments {
 			if s.End >= at-60 && s.At <= at+20 {

@@ -197,14 +197,19 @@ func TestTheScreenOfAVideoIsReadAsTextForANote(t *testing.T) {
 	}
 }
 
-// the server has no OCR: a screen of the video index, without text, shows what the vision model read on it while transcribing; and the
-// terms the transcription read with certainty go to the glossary
+// a screen without OCR is read in full with LER_TELA when vision is available, and falls back to what transcription read on it when vision returns nothing;
+// terms from transcription still go to the glossary.
 func TestAScreenWithoutOCRShowsWhatTheTranscriptionReadOnIt(t *testing.T) {
 	frames := meetingScreen(t)
 	for n := range frames.index.Screens {
 		frames.index.Screens[n].Texts = nil
 	}
-	ai := &seeingAta{fakeAta: fakeAta{asked: map[string]string{}, answer: ataAnswers}, see: screenAnswers}
+	ai := &seeingAta{fakeAta: fakeAta{asked: map[string]string{}, answer: ataAnswers}, see: func(prompt string) (string, error) {
+		if strings.HasPrefix(prompt, AtaPrompt("LER_TELA")[:30]) {
+			return `{"vazio": true}`, nil
+		}
+		return screenAnswers(prompt)
+	}}
 	rec := meeting()
 	rec.Frames = []transcribe.Frame{{At: 3, Text: "Cronograma do\nProjeto Atlas"}}
 	_, err := BuildAta(context.Background(), AtaRequest{Recording: rec, Parts: []string{"resumo"}, StartedAt: time.Now(), ExactTerms: []string{"Projeto Atlas"},
@@ -218,7 +223,7 @@ func TestAScreenWithoutOCRShowsWhatTheTranscriptionReadOnIt(t *testing.T) {
 			written = user
 		}
 	}
-	for _, want := range []string{"00:00–00:12 | Planilha do orçamento · a coluna de sexta · a fala aponta: o prazo · texto: Cronograma do Projeto Atlas\n", "TERMOS EXATOS DA TELA (lidos no computador com certeza; esta é a grafia certa): Projeto Atlas"} {
+	for _, want := range []string{"00:00–00:12 | texto: Cronograma do Projeto Atlas\n", "TERMOS EXATOS DA TELA (lidos no computador com certeza; esta é a grafia certa): Projeto Atlas"} {
 		if !strings.Contains(written, want) {
 			t.Fatalf("missing %q in\n%s", want, written)
 		}
@@ -322,5 +327,152 @@ func TestACropIsTheBoxOfTheVideoInThePhoto(t *testing.T) {
 	mean, spread, err := PhotoGray(photoOf(t, color.RGBA{15, 15, 15, 255}, 320, 180))
 	if err != nil || mean > 24 || spread > 4 {
 		t.Fatalf("gray %v %v %v", mean, spread, err)
+	}
+}
+
+func TestScreensWithoutOCRAreReadInFullWithLerTelaAndKeepTerms(t *testing.T) {
+	index := ScreenIndex{
+		Width: 1920, Height: 1080,
+		Area: transcribe.Box{X: 100, Y: 100, W: 1600, H: 800},
+		Screens: []transcribe.MarkedScreen{
+			{At: 0, End: 10},  // NOT pointed to by askedMoments ("00:15"), NO OCR
+			{At: 10, End: 20}, // pointed to by askedMoments ("00:15"), NO OCR
+		},
+	}
+	frames := &keptFrames{t: t, index: index, photos: []string{
+		photoOf(t, color.RGBA{230, 230, 230, 255}, 1280, 720),
+		photoOf(t, color.RGBA{40, 90, 200, 255}, 1280, 720),
+	}}
+	sentidoCalled := false
+	lerTelaCalls := 0
+	var mu sync.Mutex
+	ai := &seeingAta{
+		fakeAta: fakeAta{asked: map[string]string{}, answer: func(system, user string) string {
+			if system == prompts.Text("SCREEN_ASKS_PROMPT") {
+				return `{"horas": ["00:15"]}`
+			}
+			return ataAnswers(system, user)
+		}},
+		see: func(prompt string) (string, error) {
+			tiles, _ := screenPrompts()
+			switch {
+			case prompt == tiles.Who:
+				return `{"falando": "Bruno Costa"}`, nil
+			case prompt == tiles.Tiles:
+				return `{"quadros": ["Bruno Costa", "Natália"]}`, nil
+			case strings.HasPrefix(prompt, AtaPrompt("SENTIDO_TELA")[:30]):
+				mu.Lock()
+				sentidoCalled = true
+				mu.Unlock()
+				return `{"tela": "curta", "o_que_mostra": "resumo vago"}`, nil
+			case strings.HasPrefix(prompt, AtaPrompt("LER_TELA")[:30]):
+				mu.Lock()
+				lerTelaCalls++
+				n := lerTelaCalls
+				mu.Unlock()
+				if n == 1 {
+					return `{"programa": "Jira", "endereco": "jira.empresa.com/board", "tela": "Sprint 14", "caminho": "Projetos > Faturamento", "secoes": ["Em andamento"], "campos": [{"rotulo": "Valor", "valor": "R$ 45.000"}], "cartao": {"numero": "#412", "titulo": "Migrar API VGV", "descricao": "Trocar endpoint legado", "responsaveis": ["Natália"], "prazo": "15/12/2026", "status": "Em andamento"}, "lista": ["Item A"], "botoes_e_abas": ["Detalhes"], "resumo": "Cartão #412 de migração da API VGV"}`, nil
+				}
+				return `{"programa": "Excel", "tela": "Orçamento Q4", "campos": [{"rotulo": "Total", "valor": "R$ 120.000"}], "resumo": "Planilha de orçamento Q4"}`, nil
+			case strings.HasPrefix(prompt, AtaPrompt("MARCAR")[:30]):
+				return `{"achou": true, "itens": [{"caixa": [100, 120, 500, 400], "rotulo": "Sexta"}]}`, nil
+			}
+			return "{}", nil
+		},
+	}
+	rec := meeting()
+	rec.Blocks = append(rec.Blocks, transcribe.Block{Speaker: "mic", Start: 19, End: 20, Text: "Vamos ver o VGV e o Jira."})
+	_, err := BuildAta(context.Background(), AtaRequest{
+		Recording: rec, Parts: []string{"resumo"},
+		StartedAt: time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC),
+		Screen:    &AtaScreen{Frames: frames, Index: index, Strict: true},
+	}, ai)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sentidoCalled {
+		t.Fatal("SENTIDO_TELA (which tells the model not to transcribe) must not be called for screens without OCR")
+	}
+	if lerTelaCalls != 2 {
+		t.Fatalf("expected LER_TELA to read both distinct screens without OCR, got %d calls", lerTelaCalls)
+	}
+	var written string
+	for key, user := range ai.asked {
+		if strings.HasPrefix(key, "write|") {
+			written = user
+		}
+	}
+	for _, want := range []string{
+		`CARTÃO #412 "Migrar API VGV"`,
+		`Valor=R$ 45.000`,
+		`Total=R$ 120.000`,
+		`TERMOS EXATOS DA TELA`,
+		`VGV`,
+	} {
+		if !strings.Contains(written, want) {
+			t.Fatalf("missing %q in\n%s", want, written)
+		}
+	}
+}
+
+func TestFindWorkAreaCropsFullFrameIndexForReadsAndPrints(t *testing.T) {
+	index := ScreenIndex{
+		Width: 1920, Height: 1080,
+		Area:    transcribe.Box{X: 0, Y: 0, W: 1920, H: 1080},
+		Screens: []transcribe.MarkedScreen{{At: 0, End: 20, Texts: []transcribe.OcrText{{Text: "Projeto Atlas", Confidence: 0.96}}}},
+	}
+	var croppedBox transcribe.Box
+	var mu sync.Mutex
+	base := &keptFrames{t: t, index: index, photos: []string{photoOf(t, color.RGBA{230, 230, 230, 255}, 1280, 720)}}
+	spy := &spyCropFrames{keptFrames: base, onCrop: func(box transcribe.Box) {
+		mu.Lock()
+		croppedBox = box
+		mu.Unlock()
+	}}
+	ai := &seeingAta{
+		fakeAta: fakeAta{asked: map[string]string{}, answer: ataAnswers},
+		see: func(prompt string) (string, error) {
+			if strings.HasPrefix(prompt, AtaPrompt("AREA")[:30]) {
+				return `{"caixa": [100, 100, 800, 900], "o_que_e": "planilha compartilhada"}`, nil
+			}
+			return screenAnswers(prompt)
+		},
+	}
+	_, err := BuildAta(context.Background(), AtaRequest{
+		Recording: meeting(), Parts: []string{"resumo"},
+		StartedAt: time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC),
+		Screen:    &AtaScreen{Frames: spy, Index: index, Strict: true},
+	}, ai)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// box [100-4, 100-6, 800+4, 900+6] = [96, 94, 804, 906] over 1920x1080 -> W < 1920, H < 1080
+	if croppedBox.W <= 0 || croppedBox.W >= 1920 || croppedBox.H >= 1080 {
+		t.Fatalf("expected cropped work area from AREA prompt, got %+v", croppedBox)
+	}
+}
+
+type spyCropFrames struct {
+	*keptFrames
+	onCrop func(box transcribe.Box)
+}
+
+func (s *spyCropFrames) Crop(ctx context.Context, at float64, box transcribe.Box) (string, error) {
+	s.onCrop(box)
+	return s.keptFrames.Crop(ctx, at, box)
+}
+
+func TestMeetingMaterialTelaEntreAndJanelasFallBackToRecordingFrames(t *testing.T) {
+	rec := meeting()
+	rec.Frames = []transcribe.Frame{
+		{At: 10, Text: "Planilha do orçamento · prazo sexta"},
+		{At: 200, Text: "Slide final"},
+	}
+	m := MeetingMaterial(rec, time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC), nil, "")
+	if got := m.TelaEntre(0, 60); !strings.Contains(got, "Planilha do orçamento") || strings.Contains(got, "Slide final") {
+		t.Fatalf("TelaEntre fallback got %q", got)
+	}
+	if got := m.TelaJanelas([]float64{15}); !strings.Contains(got, "Planilha do orçamento") || strings.Contains(got, "Slide final") {
+		t.Fatalf("TelaJanelas fallback got %q", got)
 	}
 }

@@ -39,20 +39,24 @@ func screenPrompts() (tilePrompts, error) {
 
 const (
 	// MaxLooks are the screens the speech points at that the vision model explains; the marks never count against it.
-	maxLooks       = 40
-	lookTokens     = 600
-	markBeforeS    = 15.0
-	looksAtOnce    = 8
-	printsAtOnce   = 8
-	tilesAtOnce    = 3
-	voteFrames     = 7
-	longBlockS     = 4.0
-	minVotes       = 2
-	nearPrintS     = 25.0
-	markTokens     = 800
-	tileTokens     = 1500
-	recorderVoice  = "Quem gravou"
-	imageDirectory = "imagens/"
+	maxLooks           = 40
+	maxFullScreenReads = 60
+	lookTokens         = 600
+	lerTelaTokens      = 6000
+	areaTokens         = 2000
+	markBeforeS        = 15.0
+	looksAtOnce        = 8
+	areaAtOnce         = 5
+	printsAtOnce       = 8
+	tilesAtOnce        = 3
+	voteFrames         = 7
+	longBlockS         = 4.0
+	minVotes           = 2
+	nearPrintS         = 25.0
+	markTokens         = 800
+	tileTokens         = 1500
+	recorderVoice      = "Quem gravou"
+	imageDirectory     = "imagens/"
 )
 
 // Frames is where the Ata takes the stills of the screen (FrameSource): the photo of the whole screen showing at a moment, or a box of it.
@@ -156,9 +160,17 @@ func askedMoments(ctx context.Context, rec transcribe.Recording, ai AtaAI) ([]fl
 			if !ok {
 				continue
 			}
-			if at, ok := secondsOf(text); ok && !found[at] {
-				found[at] = true
-				out = append(out, at)
+			if at, ok := secondsOf(text); ok {
+				best := at
+				for i, b := range rec.Blocks {
+					if i == 0 || math.Abs(b.Start-at) < math.Abs(best-at) {
+						best = b.Start
+					}
+				}
+				if !found[best] {
+					found[best] = true
+					out = append(out, best)
+				}
 			}
 		}
 	}
@@ -256,9 +268,321 @@ type screenLook struct {
 	mark    *MarkedMoment
 }
 
-// readIndexed reads the distinct screens of the index (readIndexed): their text is the recording's OCR, and the vision model says what a
-// screen means where the speech points at it (at most 40) or a mark was made. A screen the OCR did not read (there is none in the server)
-// shows what the vision model read on it while transcribing (`read`, the frames of the recording).
+type fullLook struct {
+	index int
+	at    float64
+	marks []MarkedMoment
+}
+
+var normScreenRe = regexp.MustCompile(`[^a-z0-9#]+`)
+
+func normScreenPart(v any) string {
+	return normScreenRe.ReplaceAllString(strings.ToLower(orEmpty(v)), "")
+}
+
+func lerTelaKey(l Json) string {
+	end := normScreenPart(l["endereco"])
+	if len(end) > 60 {
+		end = end[:60]
+	}
+	tela := normScreenPart(l["tela"])
+	if len(tela) > 40 {
+		tela = tela[:40]
+	}
+	cardNum := ""
+	if c := asMap(l["cartao"]); c != nil {
+		cardNum = normScreenPart(c["numero"])
+	}
+	return end + "|" + tela + "|" + cardNum
+}
+
+// formatLerTela formats a LER_TELA JSON reading into the rich single-line representation used by ENTENDER/CANDIDATAS/VERIFICAR
+// (exact port of src/lib/generation/meeting-material.ts, screenText).
+func formatLerTela(l Json) string {
+	if l == nil || truthy(l["erro"]) || truthy(l["vazio"]) {
+		return ""
+	}
+	parts := []string{}
+	add := func(s string) {
+		if s != "" {
+			parts = append(parts, s)
+		}
+	}
+	add(short(l["programa"], 40))
+	add(short(l["tela"], 60))
+	if truthy(l["caminho"]) {
+		add(short(l["caminho"], 80))
+	}
+	if truthy(l["endereco"]) {
+		add(short(l["endereco"], 70))
+	}
+	if c := asMap(l["cartao"]); c != nil && (truthy(c["titulo"]) || truthy(c["numero"])) {
+		card := fmt.Sprintf(`CARTÃO %s "%s" · responsáveis: %s · início %s · prazo %s · status %s · homologação/revisor %s · descrição: %s`,
+			orEmpty(c["numero"]), short(c["titulo"], 80), strings.Join(stringsIn(c["responsaveis"]), ", "),
+			orEmpty(c["inicio"]), orEmpty(c["prazo"]), orEmpty(c["status"]), orEmpty(c["revisor_ou_homologacao"]), short(c["descricao"], 300))
+		add(card)
+	}
+	if secoes := stringsIn(l["secoes"]); len(secoes) > 0 {
+		add("seções: " + short(strings.Join(secoes, "; "), 200))
+	}
+	if campos := listOfJSON(l["campos"]); len(campos) > 0 {
+		pairs := []string{}
+		for _, c := range campos {
+			if c["valor"] != nil && jsText(c["valor"]) != "" {
+				pairs = append(pairs, jsText(c["rotulo"])+"="+jsText(c["valor"]))
+			}
+		}
+		if len(pairs) > 0 {
+			add("campos: " + short(strings.Join(pairs, "; "), 700))
+		}
+	}
+	if lista := stringsIn(l["lista"]); len(lista) > 0 {
+		add("lista: " + short(strings.Join(lista, " | "), 300))
+	}
+	if botoes := stringsIn(l["botoes_e_abas"]); len(botoes) > 0 {
+		add("abas/botões: " + short(strings.Join(botoes, ", "), 160))
+	}
+	if len(parts) <= 1 && truthy(l["resumo"]) {
+		add(short(l["resumo"], 200))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// lerTelaOcrTexts turns literal screen text fields from a LER_TELA reading into sure OcrText items so VoteTerms extracts
+// exact acronyms, codes, system names, and person names for the glossary and AccentNames.
+func lerTelaOcrTexts(l Json) []transcribe.OcrText {
+	if l == nil || truthy(l["erro"]) || truthy(l["vazio"]) {
+		return nil
+	}
+	out := []transcribe.OcrText{}
+	add := func(v any) {
+		if line := oneLine(v); line != "" {
+			out = append(out, transcribe.OcrText{Text: line, Confidence: 1.0})
+		}
+	}
+	add(l["programa"])
+	add(l["tela"])
+	add(l["caminho"])
+	if c := asMap(l["cartao"]); c != nil {
+		add(c["numero"])
+		add(c["titulo"])
+		add(c["projeto"])
+		add(c["revisor_ou_homologacao"])
+		for _, r := range stringsIn(c["responsaveis"]) {
+			add(r)
+		}
+	}
+	for _, s := range stringsIn(l["secoes"]) {
+		add(s)
+	}
+	for _, c := range listOfJSON(l["campos"]) {
+		add(c["rotulo"])
+		add(c["valor"])
+	}
+	for _, item := range stringsIn(l["lista"]) {
+		add(item)
+	}
+	for _, item := range stringsIn(l["botoes_e_abas"]) {
+		add(item)
+	}
+	return out
+}
+
+// mergedLerTela accumulates consecutive readings of the same screen (exact port of groupReadings in meeting-material.ts).
+type mergedLerTela struct {
+	key        string
+	at, end    float64
+	ats        []float64
+	l          Json
+	campoOrder []string
+	campos     map[string]string
+	secoes     []string
+	lista      []string
+	botoes     []string
+	resumo     string
+}
+
+func newMergedLerTela(s transcribe.MarkedScreen, l Json) *mergedLerTela {
+	m := &mergedLerTela{
+		key:    lerTelaKey(l),
+		at:     s.At,
+		end:    s.End,
+		ats:    []float64{s.At},
+		l:      copyJSON(l),
+		campos: map[string]string{},
+		resumo: short(l["resumo"], 140),
+	}
+	m.absorb(s, l)
+	return m
+}
+
+func (m *mergedLerTela) absorb(s transcribe.MarkedScreen, l Json) {
+	if s.End > m.end {
+		m.end = s.End
+	}
+	if len(m.ats) == 0 || m.ats[len(m.ats)-1] != s.At {
+		m.ats = append(m.ats, s.At)
+	}
+	for _, c := range listOfJSON(l["campos"]) {
+		label, val := jsText(c["rotulo"]), jsText(c["valor"])
+		if label != "" && c["valor"] != nil && val != "" {
+			if _, ok := m.campos[label]; !ok {
+				m.campoOrder = append(m.campoOrder, label)
+			}
+			m.campos[label] = val
+		}
+	}
+	appendUnique := func(dst []string, src []string) []string {
+		for _, v := range src {
+			if v != "" && !containsString(dst, v) {
+				dst = append(dst, v)
+			}
+		}
+		return dst
+	}
+	m.secoes = appendUnique(m.secoes, stringsIn(l["secoes"]))
+	m.lista = appendUnique(m.lista, stringsIn(l["lista"]))
+	m.botoes = appendUnique(m.botoes, stringsIn(l["botoes_e_abas"]))
+	if c := asMap(l["cartao"]); c != nil && (truthy(c["titulo"]) || truthy(c["numero"])) {
+		m.l["cartao"] = c
+	}
+	for _, k := range []string{"programa", "endereco", "tela", "caminho"} {
+		if truthy(l[k]) {
+			m.l[k] = l[k]
+		}
+	}
+	if m.resumo == "" && truthy(l["resumo"]) {
+		m.resumo = short(l["resumo"], 140)
+	}
+}
+
+func (m *mergedLerTela) group() ScreenGroup {
+	merged := copyJSON(m.l)
+	campos := make([]any, 0, min(45, len(m.campoOrder)))
+	for _, k := range m.campoOrder[:min(45, len(m.campoOrder))] {
+		campos = append(campos, Json{"rotulo": k, "valor": m.campos[k]})
+	}
+	merged["campos"] = campos
+	toAny := func(items []string, limit int) []any {
+		out := make([]any, 0, min(limit, len(items)))
+		for _, item := range items[:min(limit, len(items))] {
+			out = append(out, item)
+		}
+		return out
+	}
+	merged["secoes"] = toAny(m.secoes, 20)
+	merged["lista"] = toAny(m.lista, 25)
+	merged["botoes_e_abas"] = toAny(m.botoes, len(m.botoes))
+	return ScreenGroup{
+		At:     m.at,
+		End:    m.end,
+		Ats:    m.ats,
+		Tela:   short(oneLine(merged["tela"]), 60),
+		Resumo: m.resumo,
+		Text:   formatLerTela(merged),
+	}
+}
+
+func isFullFrame(box transcribe.Box, width, height int) bool {
+	if width <= 0 || height <= 0 {
+		return false
+	}
+	if box.W <= 0 || box.H <= 0 {
+		return true
+	}
+	return box.X <= 0 && box.Y <= 0 && box.W >= width && box.H >= height
+}
+
+// findWorkArea finds the median shared work-area box across up to 9 whole-screen frames (port of findWorkArea in screen-reading.ts).
+func findWorkArea(ctx context.Context, screen AtaScreen, ai AtaAI) (*transcribe.Box, error) {
+	screens := screen.Index.Screens
+	if len(screens) == 0 || screen.Index.Width <= 0 || screen.Index.Height <= 0 {
+		return nil, nil
+	}
+	sample := []float64{}
+	for i := 0; i < 9; i++ {
+		at := screens[min(len(screens)-1, ((i+1)*len(screens))/10)].At
+		if !containsFloat(sample, at) {
+			sample = append(sample, at)
+		}
+	}
+	found, err := pool(sample, areaAtOnce, func(at float64, _ int) ([]float64, error) {
+		photo, err := screen.Frames.Full(ctx, at)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, nil
+		}
+		if photo == "" {
+			return nil, nil
+		}
+		answer, err := ai.See(ctx, []string{photo}, AtaPrompt("AREA"), areaTokens)
+		if err != nil {
+			if cancelled(ctx, err) {
+				return nil, err
+			}
+			return nil, nil
+		}
+		got := JSONIn(answer)
+		rawBox, ok := got["caixa"].([]any)
+		if !ok || len(rawBox) != 4 {
+			return nil, nil
+		}
+		nums := make([]float64, 0, 4)
+		for _, v := range rawBox {
+			n, ok := v.(float64)
+			if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+				return nil, nil
+			}
+			nums = append(nums, n)
+		}
+		if nums[2]-nums[0] > 150 && nums[3]-nums[1] > 150 && nums[2]-nums[0] < 950 {
+			return nums, nil
+		}
+		return nil, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	boxes := [][]float64{}
+	for _, b := range found {
+		if len(b) == 4 {
+			boxes = append(boxes, b)
+		}
+	}
+	if len(boxes) == 0 {
+		return nil, nil
+	}
+	median := func(k int) float64 {
+		vals := make([]float64, len(boxes))
+		for i, b := range boxes {
+			vals[i] = b[k]
+		}
+		sort.Float64s(vals)
+		return vals[len(vals)/2]
+	}
+	clamp := func(v float64) float64 { return math.Min(1000, math.Max(0, v)) }
+	x1, y1, x2, y2 := clamp(median(0)-4), clamp(median(1)-6), clamp(median(2)+4), clamp(median(3)+6)
+	even := func(v float64) int { return int(math.Round(v/2)) * 2 }
+	w, h := float64(screen.Index.Width), float64(screen.Index.Height)
+	box := transcribe.Box{
+		X: even((x1 / 1000) * w),
+		Y: even((y1 / 1000) * h),
+		W: even(((x2 - x1) / 1000) * w),
+		H: even(((y2 - y1) / 1000) * h),
+	}
+	if box.W <= 0 || box.H <= 0 {
+		return nil, nil
+	}
+	return &box, nil
+}
+
+// readIndexed reads the distinct screens of the index:
+// - Screens WITH browser OCR use the fast Visão 4.1 flow (OCR text + SENTIDO_TELA where speech points or marks were made).
+// - Screens WITHOUT OCR (e.g. uploaded videos or un-OCRed screens) use LER_TELA (structured transcription of cards, fields,
+//   sections, lists, URLs, and exact terms) across marked, pointed, and evenly spread remaining screens, falling back to
+//   transcription's `read` frames when a screen was not read by LER_TELA.
 func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame, ai AtaAI, asked *pointing, marks []MarkedMoment, speech func(a, z float64) string, progress func(string)) (screenReading, error) {
 	screens := screen.Index.Screens
 	box := screen.area()
@@ -278,6 +602,7 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 		return image, nil
 	}
 	texts := func(index int) []transcribe.OcrText { return screens[index].Texts }
+	hasOCR := func(index int) bool { return len(texts(index)) > 0 }
 	readOn := map[int][]string{}
 	for _, frame := range read {
 		if line := oneLine(frame.Text); line != "" {
@@ -286,7 +611,7 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 		}
 	}
 	sureOn := func(index int) []string {
-		if len(texts(index)) == 0 {
+		if !hasOCR(index) {
 			return readOn[index]
 		}
 		return ocrLines(texts(index), true)
@@ -338,24 +663,62 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 	if ctx.Err() != nil {
 		return screenReading{}, ctx.Err()
 	}
+	// Separate OCR-backed screens (SENTIDO_TELA) from no-OCR screens (LER_TELA so we never tell vision "não transcreva" without OCR).
 	questions := []screenLook{}
+	fullByIndex := map[int]*fullLook{}
+	fullOrder := []int{}
+	addFull := func(index int, at float64, mark *MarkedMoment) {
+		if existing, ok := fullByIndex[index]; ok {
+			if mark != nil {
+				existing.marks = append(existing.marks, *mark)
+			}
+			return
+		}
+		entry := &fullLook{index: index, at: at}
+		if mark != nil {
+			entry.marks = []MarkedMoment{*mark}
+		}
+		fullByIndex[index] = entry
+		fullOrder = append(fullOrder, index)
+	}
 	if ai.HasVision() {
 		for _, item := range marked {
 			mark := item.mark
-			questions = append(questions, screenLook{screens: item.screens, at: mark.At, falas: speech(mark.At-markBeforeS-5, mark.At+5), mark: &mark})
+			target := item.screens[len(item.screens)-1]
+			if hasOCR(target) {
+				questions = append(questions, screenLook{screens: item.screens, at: mark.At, falas: speech(mark.At-markBeforeS-5, mark.At+5), mark: &mark})
+			} else {
+				addFull(target, mark.At, &mark)
+			}
 		}
 		for _, item := range chosen {
-			lines := []string{}
-			for _, at := range item.ats {
-				lines = append(lines, strings.Split(speech(at-5, at+20), "\n")...)
+			if hasOCR(item.index) {
+				lines := []string{}
+				for _, at := range item.ats {
+					lines = append(lines, strings.Split(speech(at-5, at+20), "\n")...)
+				}
+				kept := []string{}
+				for _, line := range uniqueStrings(lines) {
+					if line != "" {
+						kept = append(kept, line)
+					}
+				}
+				questions = append(questions, screenLook{screens: []int{item.index}, at: item.ats[0], falas: strings.Join(kept, "\n")})
+			} else {
+				addFull(item.index, item.ats[0], nil)
 			}
-			kept := []string{}
-			for _, line := range uniqueStrings(lines) {
-				if line != "" {
-					kept = append(kept, line)
+		}
+		// Remaining distinct screens without OCR: read evenly spread up to maxFullScreenReads so slides/cards not explicitly pointed at are not lost.
+		if room := maxFullScreenReads - len(fullOrder); room > 0 {
+			rest := []int{}
+			for index := range screens {
+				if !hasOCR(index) && fullByIndex[index] == nil {
+					rest = append(rest, index)
 				}
 			}
-			questions = append(questions, screenLook{screens: []int{item.index}, at: item.ats[0], falas: strings.Join(kept, "\n")})
+			for _, index := range spreadOf(rest, room) {
+				addFull(index, screens[index].At, nil)
+			}
 		}
 	}
 	if len(questions) > 0 {
@@ -410,6 +773,34 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 	if err != nil {
 		return screenReading{}, err
 	}
+	fullTargets := make([]*fullLook, 0, len(fullOrder))
+	sort.Ints(fullOrder)
+	for _, index := range fullOrder {
+		fullTargets = append(fullTargets, fullByIndex[index])
+	}
+	if len(fullTargets) > 0 {
+		progress(fmt.Sprintf("Lendo a tela (%d telas)", len(fullTargets)))
+	}
+	fullAnswers, err := pool(fullTargets, looksAtOnce, func(target *fullLook, _ int) (Json, error) {
+		image, err := crop(target.at)
+		if err != nil {
+			return nil, err
+		}
+		if image == "" {
+			return nil, nil
+		}
+		answer, err := ai.See(ctx, []string{image}, AtaPrompt("LER_TELA"), lerTelaTokens)
+		if err != nil {
+			if cancelled(ctx, err) {
+				return nil, err
+			}
+			return nil, nil
+		}
+		return JSONIn(answer), nil
+	})
+	if err != nil {
+		return screenReading{}, err
+	}
 	meaning := map[int]Json{}
 	seenAtMark := map[string]string{}
 	confirmed := []string{}
@@ -436,21 +827,69 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 		}
 		named, _ := got["termos"].([]any)
 		for _, value := range named {
-			if term, ok := value.(string); ok && strings.TrimSpace(term) != "" && transcribe.SeenIn(strings.TrimSpace(term), readTerms) {
-				confirmed = append(confirmed, strings.TrimSpace(term))
+			if term, ok := value.(string); ok && strings.TrimSpace(term) != "" {
+				if len(readTerms) == 0 || transcribe.SeenIn(strings.TrimSpace(term), readTerms) {
+					confirmed = append(confirmed, strings.TrimSpace(term))
+				}
+			}
+		}
+	}
+	fullRead := map[int]Json{}
+	for k, target := range fullTargets {
+		got := fullAnswers[k]
+		if got == nil || formatLerTela(got) == "" {
+			continue
+		}
+		fullRead[target.index] = got
+		said := []string{}
+		for _, value := range []any{got["tela"], got["resumo"]} {
+			if line := oneLine(value); line != "" {
+				said = append(said, line)
+			}
+		}
+		markText := strings.Join(said, " — ")
+		if markText == "" {
+			markText = short(formatLerTela(got), 200)
+		}
+		for _, m := range target.marks {
+			if markText != "" {
+				seenAtMark[m.ID] = markText
 			}
 		}
 	}
 	all := make([][]transcribe.OcrText, len(screens))
 	for index := range screens {
-		all[index] = texts(index)
+		if hasOCR(index) {
+			all[index] = texts(index)
+		} else if got := fullRead[index]; got != nil {
+			all[index] = lerTelaOcrTexts(got)
+		}
 	}
 	terms := transcribe.VoteTerms(all)
 	groups := []ScreenGroup{}
+	var pendingFull *mergedLerTela
+	flushFull := func() {
+		if pendingFull != nil {
+			groups = append(groups, pendingFull.group())
+			pendingFull = nil
+		}
+	}
 	before := map[string]bool{}
 	times := []float64{}
 	for index, s := range screens {
 		times = append(times, s.At)
+		if got := fullRead[index]; got != nil {
+			key := lerTelaKey(got)
+			if pendingFull != nil && key != "||" && pendingFull.key == key {
+				pendingFull.absorb(s, got)
+			} else {
+				flushFull()
+				pendingFull = newMergedLerTela(s, got)
+			}
+			before = map[string]bool{}
+			continue
+		}
+		flushFull()
 		sure := sureOn(index)
 		fresh := []string{}
 		for _, text := range sure {
@@ -488,6 +927,7 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 		}
 		groups = append(groups, ScreenGroup{At: s.At, End: s.End, Ats: []float64{s.At}, Tela: short(title, 60), Resumo: short(oneLine(got["o_que_mostra"]), 140), Text: strings.Join(kept, " · ")})
 	}
+	flushFull()
 	for _, item := range marked {
 		if _, ok := seenAtMark[item.mark.ID]; ok {
 			continue
@@ -512,6 +952,16 @@ func readScreen(ctx context.Context, screen AtaScreen, read []transcribe.Frame, 
 		progress("Usando as telas que a transcrição já separou")
 	} else {
 		progress("Separando as telas diferentes (sem IA)")
+	}
+	if ai.HasVision() && isFullFrame(screen.Index.Area, screen.Index.Width, screen.Index.Height) {
+		progress("Achando a área compartilhada da tela")
+		found, err := findWorkArea(ctx, screen, ai)
+		if err != nil {
+			return screenReading{}, err
+		}
+		if found != nil {
+			screen.Index.Area = *found
+		}
 	}
 	return readIndexed(ctx, screen, read, ai, asked, marks, speech, progress)
 }
@@ -1106,7 +1556,7 @@ func readAtaScreen(ctx context.Context, request AtaRequest, ai AtaAI, progress f
 	// the exact terms the transcription kept count too: the server has no OCR for the screens left without text
 	out.reading.exact = uniqueStrings(append(out.reading.exact, request.ExactTerms...))
 	if looks {
-		area := screen.area()
+		area := out.reading.area
 		out.look = func(ctx context.Context, at float64) string {
 			image, _ := screen.Frames.Crop(ctx, at, area)
 			return image

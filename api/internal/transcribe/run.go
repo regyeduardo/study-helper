@@ -732,6 +732,7 @@ type Usage struct {
 	Input, Output int
 	Estimated     bool
 	Cost          float64
+	Finish        string
 }
 
 // Measured is Asker that also gives back what each answer took.
@@ -801,6 +802,7 @@ func answerWithUsage(raw []byte) (string, Usage, error) {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 		Usage struct {
 			providerCost
@@ -811,7 +813,7 @@ func answerWithUsage(raw []byte) (string, Usage, error) {
 	if err := json.Unmarshal(raw, &answer); err != nil || len(answer.Choices) == 0 {
 		return "", Usage{}, errors.New("a IA respondeu vazio")
 	}
-	usage := Usage{Input: answer.Usage.Prompt, Output: answer.Usage.Completion}
+	usage := Usage{Input: answer.Usage.Prompt, Output: answer.Usage.Completion, Finish: answer.Choices[0].FinishReason}
 	usage.Cost, _ = answer.Usage.said()
 	return answer.Choices[0].Message.Content, usage, nil
 }

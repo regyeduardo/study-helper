@@ -48,3 +48,28 @@ func TestAVisionModelTheServerCannotAskSaysWhy(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestSeeFullKeepsThinkingEnabledAndReportsFinishReason(t *testing.T) {
+	var asked map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&asked)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"tela": "Jira"}`}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"cost": 0.001},
+		})
+	}))
+	defer server.Close()
+	spent := 0.0
+	cfg := Config{Keys: map[string]string{"openrouter": "or"}, Origins: map[string]string{"openrouter": server.URL}}
+	see, err := cfg.SeeFull("openrouter", "google/gemini-3.8-flash", 2000, time.Minute, func(usd float64) { spent += usd })
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, finish, err := see(context.Background(), []string{"data:image/jpeg;base64,AAA"}, "Leia a tela")
+	if err != nil || answer != `{"tela": "Jira"}` || finish != "stop" || spent != 0.001 {
+		t.Fatalf("%q %q %v %v", answer, finish, err, spent)
+	}
+	if _, disabled := asked["reasoning"]; disabled {
+		t.Fatalf("SeeFull must not disable reasoning, got %v", asked["reasoning"])
+	}
+}

@@ -63,7 +63,15 @@ func (a *serverAtaAI) uidFor(pass string) string {
 	return choice.uidFor("ata", "estudo")
 }
 
-var reasoning = regexp.MustCompile(`(?i)flash|qwen|mimo|reason|think|r1`)
+var (
+	reasoning     = regexp.MustCompile(`(?i)flash|qwen|mimo|reason|think|r1|gpt-5|gpt-6|\bo[134](?:\b|-)|gemini-2\.5|gemini-3|deepseek-v4|sonnet-4|opus-4`)
+	ataRetryDelay = 3 * time.Second
+)
+
+const (
+	maxAtaTokens       = 65536
+	maxAtaVisionTokens = 32768
+)
 
 func (a *serverAtaAI) Text(ctx context.Context, pass, system, user string, o generate.TextOptions) (string, error) {
 	choice := a.srv.aiChoice()
@@ -80,24 +88,44 @@ func (a *serverAtaAI) Text(ctx context.Context, pass, system, user string, o gen
 		maxTokens = 6000
 	}
 	if reasoning.MatchString(model) {
-		maxTokens *= 2
+		maxTokens = min(maxAtaTokens, maxTokens*2)
 	}
 	temperature := ataTemperature
 	if o.Temperature != nil {
 		temperature = *o.Temperature
 	}
 	ask := cfg.Measured(provider, model)
+	dropJSONMode := false
 	var last error
 	for attempt := 1; attempt <= 4; attempt++ {
-		text, usage, err := ask(ctx, user, system, transcribe.AskOptions{MaxTokens: maxTokens, Temperature: &temperature})
+		opts := transcribe.AskOptions{MaxTokens: maxTokens, Temperature: &temperature}
+		if dropJSONMode {
+			opts.Extra = map[string]any{"response_format": nil}
+		}
+		text, usage, err := ask(ctx, user, system, opts)
 		if err == nil {
 			a.mu.Lock()
 			a.cost += usage.Cost
 			a.mu.Unlock()
-			if strings.TrimSpace(text) != "" && !(o.JSON && generate.JSONIn(text) == nil) {
+			trimmed := strings.TrimSpace(text)
+			truncated := usage.Finish == "length"
+			validJSON := !o.JSON || generate.JSONIn(text) != nil
+			if truncated && attempt < 4 && maxTokens < maxAtaTokens {
+				// Model hit max_tokens (thinking exhaustion or cut-off JSON/markdown): double budget and retry instead of accepting partial output.
+				spent := maxTokens
+				maxTokens = min(maxAtaTokens, maxTokens*2)
+				if o.JSON && trimmed != "" {
+					dropJSONMode = true
+				}
+				err = errors.New("A IA gastou o limite de " + strconv.Itoa(spent) + " tokens e a resposta foi cortada.")
+			} else if trimmed != "" && validJSON {
 				return text, nil
+			} else {
+				if o.JSON {
+					dropJSONMode = true
+				}
+				err = errors.New("A IA respondeu vazio ou sem JSON legível.")
 			}
-			err = errors.New("A IA respondeu vazio ou sem JSON legível.")
 		} else if ctx.Err() != nil {
 			return "", ctx.Err()
 		} else {
@@ -109,7 +137,7 @@ func (a *serverAtaAI) Text(ctx context.Context, pass, system, user string, o gen
 		last = err
 		if attempt < 4 {
 			select {
-			case <-time.After(time.Duration(3*attempt) * time.Second):
+			case <-time.After(time.Duration(attempt) * ataRetryDelay):
 			case <-ctx.Done():
 				return "", ctx.Err()
 			}

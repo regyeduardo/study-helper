@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/regyeduardo/study-helper/api/internal/generate"
 	"github.com/regyeduardo/study-helper/api/internal/prompts"
@@ -98,6 +99,9 @@ func screenProviders(t *testing.T, answers map[string]string) (*httptest.Server,
 				case strings.HasPrefix(prompt, generate.AtaPrompt("SENTIDO_TELA")[:30]):
 					seen.Store("meaning", prompt)
 					reply(`{"tela": "Planilha do orçamento", "o_que_mostra": "a coluna de sexta", "a_fala_se_refere_a": "o prazo", "termos": []}`)
+				case strings.HasPrefix(prompt, generate.AtaPrompt("LER_TELA")[:30]):
+					seen.Store("meaning", prompt)
+					reply(`{"programa": "Sheets", "tela": "Planilha do orçamento", "campos": [{"rotulo": "Prazo", "valor": "sexta"}], "resumo": "a coluna de sexta"}`)
 				case strings.HasPrefix(prompt, generate.AtaPrompt("MARCAR")[:30]):
 					seen.Store("marked", true)
 					reply(`{"achou": true, "itens": [{"caixa": [100, 120, 500, 400], "rotulo": "Sexta"}]}`)
@@ -274,7 +278,7 @@ func TestAnAulaWithTheScreenAddsTheScreenReadInGoToItsMaterial(t *testing.T) {
 		t.Fatalf("job %v chromium %v", job, *chromium)
 	}
 	asked, _ := seen.Load("Você é o Agente Aula")
-	if !strings.Contains(asked.(string), "Leitura da tela (o que aparecia na tela do vídeo, lido pelos quadros):\n00:00–00:12 | texto: Projeto Atlas\n00:12–00:20 | Planilha do orçamento · a coluna de sexta · a fala aponta: o prazo") {
+	if !strings.Contains(asked.(string), "Leitura da tela (o que aparecia na tela do vídeo, lido pelos quadros):\n00:00–00:12 | texto: Projeto Atlas\n00:12–00:20 | Sheets · Planilha do orçamento · campos: Prazo=sexta") {
 		t.Fatalf("asked %q", asked)
 	}
 	meta := noteMeta(t, h, anaID, id)
@@ -344,7 +348,7 @@ func TestAnAtaWithTheScreenOfAVideoReadsTheIndexOfItsScreens(t *testing.T) {
 	if text := h.srv.readPart(context.Background(), anaID, ata, "text"); !strings.Contains(text, "![a coluna de sexta](imagens/resumo-1.jpg)") {
 		t.Fatalf("ata %s", text)
 	}
-	if asked, _ := seen.Load("Você escreve, em português do Brasil, uma parte"); !strings.Contains(asked.(string), "LEITURA DA TELA:\n00:07–00:20 | Planilha do orçamento · a coluna de sexta · a fala aponta: o prazo") {
+	if asked, _ := seen.Load("Você escreve, em português do Brasil, uma parte"); !strings.Contains(asked.(string), "LEITURA DA TELA:\n00:01–00:20 | Sheets · Planilha do orçamento · campos: Prazo=sexta") {
 		t.Fatalf("asked %q", asked)
 	}
 }
@@ -522,5 +526,106 @@ func TestTheNamesOfTheTilesChangeOnlyTheVoicesOfTheRecording(t *testing.T) {
 		if text := h.srv.readPart(context.Background(), anaID, row, "text"); text != `Bruno Costa [00:01]: Oi \` {
 			t.Fatalf("text %q", text)
 		}
+	}
+}
+
+func TestServerAtaAIDoublesMaxTokensOnLengthTruncationAndRetriesWithoutJSONMode(t *testing.T) {
+	beforeDelay := ataRetryDelay
+	ataRetryDelay = time.Millisecond
+	t.Cleanup(func() { ataRetryDelay = beforeDelay })
+
+	var calls []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		calls = append(calls, body)
+		switch len(calls) {
+		case 1:
+			// reasoning model exhausted max_tokens thinking -> truncated empty reply
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": ""}, "finish_reason": "length"}},
+				"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 12000},
+			})
+		case 2:
+			// truncated JSON cut off mid-response -> must NOT accept salvaged half-JSON when finish_reason == "length"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": `{"assunto":"Parcial","itens":[1,2`}, "finish_reason": "length"}},
+				"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 24000},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": `{"assunto":"Completo"}`}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 500, "cost": 0.01},
+			})
+		}
+	}))
+	defer server.Close()
+
+	h := newHarness(t)
+	h.srv.cfg.AI = AIConfig{Keys: map[string]string{"openrouter": "or"}, Origins: map[string]string{"openrouter": server.URL}}
+	uses := `{"providers":[{"id":"or","type":"openrouter"}],"models":[{"uid":"or::openai/gpt-6-luna","pid":"or","mid":"openai/gpt-6-luna"}],"defaults":{"ata":"or::openai/gpt-6-luna"}}`
+	if _, err := h.db.Exec(`INSERT OR REPLACE INTO app_settings (key, value) VALUES ('ai_uses', ?)`, uses); err != nil {
+		t.Fatal(err)
+	}
+	ai := &serverAtaAI{srv: h.srv, used: map[string]string{}}
+	got, err := ai.Text(context.Background(), "context", "Devolva SOMENTE um JSON", "reunião", generate.TextOptions{Max: 6000, JSON: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != `{"assunto":"Completo"}` {
+		t.Fatalf("got %q", got)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 calls, got %d", len(calls))
+	}
+	// gpt-6-luna is a reasoning model -> starts at 12000, doubles to 24000, then 48000
+	if calls[0]["max_tokens"] != float64(12000) || calls[1]["max_tokens"] != float64(24000) || calls[2]["max_tokens"] != float64(48000) {
+		t.Fatalf("max_tokens progression: %v, %v, %v", calls[0]["max_tokens"], calls[1]["max_tokens"], calls[2]["max_tokens"])
+	}
+	// attempt 2+ on JSON failure should try without response_format
+	if calls[2]["response_format"] != nil {
+		t.Fatalf("expected response_format dropped on retry, got %v", calls[2]["response_format"])
+	}
+}
+
+func TestSeeingAtaAIKeepsThinkingEnabledAndDoublesTokensOnLength(t *testing.T) {
+	beforeDelay := ataRetryDelay
+	ataRetryDelay = time.Millisecond
+	t.Cleanup(func() { ataRetryDelay = beforeDelay })
+
+	var calls []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		calls = append(calls, body)
+		if len(calls) == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": ""}, "finish_reason": "length"}},
+				"usage":   map[string]any{"cost": 0.001},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": `{"tela":"Jira"}`}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"cost": 0.002},
+		})
+	}))
+	defer server.Close()
+
+	h := newHarness(t)
+	h.srv.cfg.AI = AIConfig{Keys: map[string]string{"openrouter": "or"}, Origins: map[string]string{"openrouter": server.URL}}
+	ai := &seeingAtaAI{serverAtaAI: &serverAtaAI{srv: h.srv, used: map[string]string{}}, provider: "openrouter", model: "google/gemini-3.8-flash"}
+	got, err := ai.See(context.Background(), []string{"data:image/jpeg;base64,AAA"}, "Leia a tela", 2000)
+	if err != nil || got != `{"tela":"Jira"}` {
+		t.Fatalf("got %q err %v", got, err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 calls, got %d", len(calls))
+	}
+	if _, has := calls[0]["reasoning"]; has {
+		t.Fatalf("Ata vision must not disable reasoning, got %v", calls[0]["reasoning"])
+	}
+	if calls[0]["max_tokens"] != float64(2000) || calls[1]["max_tokens"] != float64(4000) {
+		t.Fatalf("max_tokens %v -> %v", calls[0]["max_tokens"], calls[1]["max_tokens"])
 	}
 }

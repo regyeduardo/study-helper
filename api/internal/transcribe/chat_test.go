@@ -44,3 +44,21 @@ func TestTheAIIsAskedAsTheAppAsksIt(t *testing.T) {
 		t.Fatalf("%v", bodies[0])
 	}
 }
+
+func TestMeasuredReportsFinishReason(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": ""}, "finish_reason": "length"}},
+			"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 6000},
+		})
+	}))
+	defer server.Close()
+	cfg := Config{Keys: map[string]string{"openrouter": "or"}, Origins: map[string]string{"openrouter": server.URL}}
+	_, usage, err := cfg.Measured("openrouter", "openai/gpt-6-luna")(context.Background(), "nota", "sistema", AskOptions{MaxTokens: 6000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.Finish != "length" {
+		t.Fatalf("finish %q, want length", usage.Finish)
+	}
+}
