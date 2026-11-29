@@ -579,10 +579,10 @@ func findWorkArea(ctx context.Context, screen AtaScreen, ai AtaAI) (*transcribe.
 }
 
 // readIndexed reads the distinct screens of the index:
-// - Screens WITH browser OCR use the fast Visão 4.1 flow (OCR text + SENTIDO_TELA where speech points or marks were made).
-// - Screens WITHOUT OCR (e.g. uploaded videos or un-OCRed screens) use LER_TELA (structured transcription of cards, fields,
-//   sections, lists, URLs, and exact terms) across marked, pointed, and evenly spread remaining screens, falling back to
-//   transcription's `read` frames when a screen was not read by LER_TELA.
+//   - Screens WITH browser OCR use the fast Visão 4.1 flow (OCR text + SENTIDO_TELA where speech points or marks were made).
+//   - Screens WITHOUT OCR (e.g. uploaded videos or un-OCRed screens) use LER_TELA (structured transcription of cards, fields,
+//     sections, lists, URLs, and exact terms) across marked, pointed, and evenly spread remaining screens, falling back to
+//     transcription's `read` frames when a screen was not read by LER_TELA.
 func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame, ai AtaAI, asked *pointing, marks []MarkedMoment, speech func(a, z float64) string, progress func(string)) (screenReading, error) {
 	screens := screen.Index.Screens
 	box := screen.area()
