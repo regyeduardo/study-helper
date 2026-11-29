@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // T207 (FR-084): the generations asked in the account run in Go, without the Chromium.
@@ -211,8 +212,14 @@ func TestALessonAndAnAtaAreWrittenInGoAndKeptAsTheAppKeepsThem(t *testing.T) {
 	if h.srv.readPart(context.Background(), anaID, row, "text") != "# Limites\n\nLimite lateral.\n" || meta["status"] != "ready" || meta["words"] != float64(4) || meta["generation"] == nil || made["instruction"] != "foco nos laterais" || !strings.Contains(h.srv.readPart(context.Background(), anaID, row, "source"), `"pendingExcerpt":null`) {
 		t.Fatalf("meta %v", meta)
 	}
-	if !reflect.DeepEqual(stringsOf(meta["suggestedTags"]), []string{"limites"}) {
-		t.Fatalf("tags %v", meta["suggestedTags"])
+	// the tags are suggested after the job is done (as the app does): wait for them
+	for until := time.Now().Add(10 * time.Second); !reflect.DeepEqual(stringsOf(meta["suggestedTags"]), []string{"limites"}); {
+		if time.Now().After(until) {
+			t.Fatalf("tags %v", meta["suggestedTags"])
+		}
+		time.Sleep(20 * time.Millisecond)
+		row, _ = findRow(h.db, anaID, "n1")
+		_ = json.Unmarshal(row.Meta, &meta)
 	}
 	// "Gerar de novo": from its own text
 	run("regenerate", []any{"n1"})
