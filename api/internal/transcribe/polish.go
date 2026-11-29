@@ -537,3 +537,22 @@ func screenWriting(rec Recording) string {
 	}
 	return out + "\n"
 }
+
+// TermsForGlossary is what the Ata reads of the exact terms of the screen (screen-terms.ts, termsForGlossary): the terms, and the only
+// corrections of the speech by them.
+func TermsForGlossary(exact []string, speech string) string {
+	if len(exact) == 0 {
+		return ""
+	}
+	pairs := closePairs(speech, exact)
+	fixes := "nenhuma"
+	if len(pairs) > 0 {
+		items := []string{}
+		for _, p := range pairs {
+			items = append(items, p.heard+" → "+p.term)
+		}
+		fixes = strings.Join(items, "; ")
+	}
+	return "TERMOS EXATOS DA TELA (lidos no computador com certeza; esta é a grafia certa): " + strings.Join(exact[:min(len(exact), maxScreenTerms)], ", ") + "\n" +
+		"CORREÇÕES DA FALA PELA TELA, só estas (som ou grafia quase iguais); fora delas, mantenha o que foi dito: " + fixes
+}

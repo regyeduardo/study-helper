@@ -1,0 +1,301 @@
+{
+ "fonte": "roteiro.txt, dito pelo Kokoro-82M (DeepInfra)",
+ "vozes": {
+  "Mariana": {
+   "voz": "pf_dora",
+   "tom": 1
+  },
+  "Rafael": {
+   "voz": "pm_alex",
+   "tom": 1
+  },
+  "Joaquim": {
+   "voz": "pm_santa",
+   "tom": 0.9
+  }
+ },
+ "falas": [
+  {
+   "pessoa": "Mariana",
+   "inicio": 0,
+   "fim": 13.32,
+   "texto": "Bom dia, pessoal. Vamos começar? Hoje é a reunião de acompanhamento da migração do ERP, e eu queria fechar três assuntos: o cronograma da virada, o orçamento com o Joaquim e o plano de testes com o Rafael."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 13.82,
+   "fim": 24.52,
+   "texto": "Bom dia, Mariana. Pode ser. Só um aviso antes: o Tiago Barros não vai conseguir entrar, ele está em Campinas resolvendo o problema do banco de dados da filial."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 25.02,
+   "fim": 30.03,
+   "texto": "Bom dia. Eu tenho até as onze, depois tenho a reunião da DRE com a Letícia."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 30.53,
+   "fim": 36.5,
+   "texto": "Combinado, a gente termina antes. Rafael, começa pelo cronograma. Onde a gente está?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 37,
+   "fim": 52.28,
+   "texto": "Então, das 12 integrações que a gente mapeou, 9 já estão prontas e testadas. Faltam três: a da nota fiscal eletrônica, a do CRM e a da folha de pagamento. A da nota fiscal é a mais chata, porque a API da Sefaz mudou o layout em outubro."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 52.78,
+   "fim": 55.88,
+   "texto": "E isso atrasa a virada do dia 14 de dezembro?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 56.38,
+   "fim": 67.9,
+   "texto": "Se a gente mantiver a equipe que temos hoje, sim. Eu estimo mais 3 sprints para fechar as três integrações com segurança. Cada sprint tem duas semanas, então a gente cairia no fim de janeiro."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 68.4,
+   "fim": 74.73,
+   "texto": "Fim de janeiro é complicado. A Letícia Nogueira já avisou a diretoria que a virada seria em dezembro."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 75.23,
+   "fim": 87.57,
+   "texto": "E tem outro ponto. O contrato de manutenção do sistema antigo vence no dia 31 de dezembro. Se a gente passar disso, a Totvs cobra mais um trimestre inteiro, que dá 87 mil reais."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 88.07,
+   "fim": 102.79,
+   "texto": "Eu sei, Joaquim. Por isso eu queria propor uma virada em duas fases. Na primeira fase, no dia 14 de dezembro, a gente vira o financeiro, o estoque e as compras. Na segunda fase, em janeiro, entram a nota fiscal, o CRM e a folha."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 103.29,
+   "fim": 108.34,
+   "texto": "E a nota fiscal fica no sistema antigo até janeiro? Isso não quebra o contrato?"
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 108.84,
+   "fim": 122.41,
+   "texto": "Não necessariamente. Eu li o contrato ontem. A cláusula sete permite manter um módulo isolado por até 60 dias, pagando só o proporcional. Seria mais ou menos 18% do valor do trimestre."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 122.91,
+   "fim": 126.44,
+   "texto": "Dezoito por cento de 87 mil dá uns 15 mil e pouco."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 126.94,
+   "fim": 130.25,
+   "texto": "15 mil e 660 reais, para ser exato."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 130.75,
+   "fim": 136.67,
+   "texto": "Bem melhor que 87 mil. Rafael, e o risco técnico de rodar dois sistemas ao mesmo tempo?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 137.17,
+   "fim": 154,
+   "texto": "O risco principal é a conciliação. O estoque vai estar no SAP novo e a nota fiscal no sistema antigo, então toda venda precisa passar pelas duas pontas. A gente teria que montar uma ponte temporária, uma fila que manda os pedidos do SAP para o sistema antigo emitir a nota."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 154.5,
+   "fim": 156.42,
+   "texto": "Quanto tempo leva essa ponte?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 156.92,
+   "fim": 162.5,
+   "texto": "Uma sprint, mais ou menos. E ela vai para o lixo em janeiro, então não é trabalho que fica."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 163,
+   "fim": 173.35,
+   "texto": "Mas ainda é mais barato. Uma sprint da equipe custa em torno de 42 mil reais. Somando com os 15 mil do contrato, fica abaixo dos 87 mil."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 173.85,
+   "fim": 181.15,
+   "texto": "Certo. Então a gente leva para a Letícia a proposta das duas fases. Joaquim, você monta a conta com os números?"
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 181.65,
+   "fim": 190.01,
+   "texto": "Monto. Eu coloco o comparativo: a virada única em janeiro, com o trimestre inteiro de contrato, contra as duas fases com a ponte."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 190.51,
+   "fim": 195.21,
+   "texto": "Ótimo. Agora o orçamento geral. Joaquim, como está a execução?"
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 195.71,
+   "fim": 212.05,
+   "texto": "O orçamento aprovado do projeto foi de 2,5 milhões. Até ontem, a gente executou um milhão e 900 mil, o que dá 76%. O que preocupa é a linha de consultoria: a gente gastou 410 mil contra 300 mil previstos."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 212.55,
+   "fim": 220.65,
+   "texto": "Isso foi a consultoria da Oracle para a migração do banco, não foi? Aquilo saiu do plano porque a gente descobriu as tabelas duplicadas."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 221.15,
+   "fim": 230.84,
+   "texto": "Exatamente. E não tem como recuperar. Mas eu queria uma regra daqui para frente: nenhuma hora extra de consultoria sem aprovação do PMO."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 231.34,
+   "fim": 234.84,
+   "texto": "Concordo. Eu formalizo isso hoje no e-mail da ata."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 235.34,
+   "fim": 242.84,
+   "texto": "Pode ser. Só peço que a aprovação seja rápida, porque às vezes o problema é de produção e não dá para esperar dois dias."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 243.34,
+   "fim": 253.34,
+   "texto": "Justo. Para incidente de produção, eu aprovo direto pelo celular, e a gente registra depois. Terceiro assunto: testes. Rafael, como está o plano?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 253.84,
+   "fim": 270.29,
+   "texto": "A gente tem 340 casos de teste escritos. Rodamos 260 até agora, e 31 falharam. Desses 31, 22 já foram corrigidos e 9 estão abertos. Os 9 abertos são quase todos do módulo de compras, na aprovação por alçada."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 270.79,
+   "fim": 273.77,
+   "texto": "Alçada é aquela regra de quem aprova cada valor?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 274.27,
+   "fim": 284.87,
+   "texto": "Isso. Pedido até 5 mil reais, o gerente aprova. Acima disso, vai para o diretor. O SAP está mandando tudo para o diretor, até pedido de 200 reais."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 285.37,
+   "fim": 291.17,
+   "texto": "Isso trava a operação inteira. Os diretores vão receber centenas de pedidos por dia."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 291.67,
+   "fim": 299.02,
+   "texto": "Por isso está como prioridade. O Tiago acha que é uma configuração errada na tabela de centros de custo, não é código."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 299.52,
+   "fim": 304.4,
+   "texto": "E a LGPD? A gente tinha a pendência dos dados dos funcionários na folha."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 304.9,
+   "fim": 316.57,
+   "texto": "Ainda está pendente, e é um dos motivos de a folha ir para a segunda fase. Os dados de saúde dos funcionários precisam de um acesso separado, e a Fernanda do RH ainda não definiu quem pode ver."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 317.07,
+   "fim": 320.85,
+   "texto": "Vou cobrar a Fernanda. Qual é o prazo que você precisa?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 321.35,
+   "fim": 325.3,
+   "texto": "Até o dia 20 de dezembro, para dar tempo de configurar em janeiro."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 325.8,
+   "fim": 331.4,
+   "texto": "Fechado. E o SLA de suporte depois da virada? A diretoria vai perguntar."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 331.9,
+   "fim": 341.77,
+   "texto": "A proposta é atender incidente crítico em até duas horas, e o resto em até um dia útil. A meta de disponibilidade é 99,5% no primeiro mês."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 342.27,
+   "fim": 346.08,
+   "texto": "99,5% não é pouco para um sistema novo?"
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 346.58,
+   "fim": 355.08,
+   "texto": "É realista. Em sistemas assim, o primeiro mês sempre tem ajuste. A gente sobe para 99,9% a partir de março."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 355.58,
+   "fim": 378.68,
+   "texto": "Tudo bem. Vamos para os encaminhamentos. Primeiro: o Joaquim monta o comparativo da virada em duas fases até quinta-feira. Segundo: o Rafael e o Tiago corrigem a alçada de compras no SAP. Terceiro: eu falo com a Fernanda sobre o acesso aos dados da folha, com prazo até o dia 20. Quarto: eu formalizo a regra de consultoria passando pelo PMO."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 379.18,
+   "fim": 382.35,
+   "texto": "E eu mando para a Letícia antes da reunião da DRE."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 382.85,
+   "fim": 391.95,
+   "texto": "Mariana, só mais uma coisa. A gente precisa de um CNPJ de teste da filial de Recife para homologar a nota fiscal com a Sefaz de Pernambuco."
+  },
+  {
+   "pessoa": "Mariana",
+   "inicio": 392.45,
+   "fim": 401.67,
+   "texto": "Peço para a contabilidade hoje. Mais alguma coisa? Não? Então obrigada, pessoal. Próxima reunião na segunda, mesmo horário."
+  },
+  {
+   "pessoa": "Joaquim",
+   "inicio": 402.17,
+   "fim": 404.49,
+   "texto": "Obrigado. Até segunda."
+  },
+  {
+   "pessoa": "Rafael",
+   "inicio": 404.99,
+   "fim": 406.34,
+   "texto": "Valeu, até mais."
+  }
+ ]
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/regyeduardo/study-helper/api/internal/blobs"
 	"github.com/regyeduardo/study-helper/api/internal/langs"
+	"github.com/regyeduardo/study-helper/api/internal/sources"
 	"github.com/regyeduardo/study-helper/api/internal/speech"
 )
 
@@ -54,10 +55,13 @@ type Config struct {
 	PartSize int64
 	// AI is the app's AI (spec 006): the providers' keys, from the env only.
 	AI AIConfig
+	// Sources is where a link, a YouTube legenda and a video's title are read (the app's services when empty; T207); the tests give fakes.
+	Sources sources.Config
 	// PartTimeout bounds the sending of one upload part to the storage (2 minutes when zero); the tests use a few milliseconds.
 	PartTimeout time.Duration
 	// LanguagesAI, Voice and LeadIn replace, in the tests, the AI that writes the cards, the model voice and the silence before it (spec 004).
-	// JobRunner runs a job of generating in the account (spec 007, R10b); nil opens the app in a headless Chromium. The tests give a fake.
+	// JobRunner runs a job of the account that has no runner in Go (spec 007, R10b); nil fails it saying so (T207: no Chromium). The
+	// tests give a fake, to see that no job falls to it.
 	JobRunner func(ctx context.Context, start JobStart) error
 	// Generators is how many jobs run at the same time on the server (ESTUDO_GERADORES, 3 when zero); MediaGenerators, how many of them
 	// may open the media of their note (ESTUDO_GERADORES_MIDIA, 1 when zero; T190).
@@ -65,13 +69,9 @@ type Config struct {
 	MediaGenerators int
 	// FFmpegPath is the ffmpeg of the thumbnails of the screens ("ffmpeg" when empty; T197).
 	FFmpegPath string
-	// ChromiumPath is the Chromium of the jobs ("chromium" when empty); WorkerAppURL, where the app's job page is (the app's address when empty).
-	ChromiumPath string
+	// WorkerAppURL is where the app's job page is (the app's address when empty)
 	WorkerAppURL string
-	// ChromiumHosts maps names for the jobs' Chromium (dev in Docker: "MAP localhost host.docker.internal" reaches the app and the API of
-	// the host machine with the same addresses, so the cookie and the origin stay the app's)
-	ChromiumHosts string
-	// Logf writes a line to the service's log (log.Printf when nil); the tests read what the jobs' Chromium wrote.
+	// Logf writes a line to the service's log (log.Printf when nil).
 	Logf func(format string, args ...any)
 	// ReadDB is the read-only pool of the same database (spec 007, research R5); nil reads from the writing connection, as before.
 	ReadDB      *sql.DB
@@ -107,6 +107,8 @@ type Server struct {
 	live *hub
 	// one thumbnail extraction of ffmpeg at a time (T197)
 	thumbsGate chan struct{}
+	// the index of the screens of each video kept in the App, made in the background (T211)
+	screenIndexes *screenIndexState
 	// the short access tokens, JWT (T210)
 	tokens *accessTokens
 	// the languages mode (spec 004)
@@ -128,7 +130,7 @@ func New(db *sql.DB, cfg Config) *Server {
 	if cfg.Blobs != nil {
 		cfg.Blobs = timedBlobs{inner: cfg.Blobs}
 	}
-	srv := &Server{db: db, read: db, cfg: cfg, keys: &jwksCache{}, live: newHub(), jobs: newJobsState(), thumbsGate: newThumbsGate(), tokens: newAccessTokens(cfg.TokenKey)}
+	srv := &Server{db: db, read: db, cfg: cfg, keys: &jwksCache{}, live: newHub(), jobs: newJobsState(), thumbsGate: newThumbsGate(), screenIndexes: newScreenIndexState(), tokens: newAccessTokens(cfg.TokenKey)}
 	if cfg.ReadDB != nil {
 		srv.read = cfg.ReadDB
 	}

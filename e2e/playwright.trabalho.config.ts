@@ -7,9 +7,9 @@ import path from 'node:path'
 import { defineConfig } from '@playwright/test'
 
 /**
- * Generating in the account, end to end (spec 007, história 2, research R10b, T076): the Go service opens the system's Chromium for
- * each job, and that Chromium runs the job's page of the production app, which talks to a fake AI provider (tests/trabalho-conta.spec.ts
- * starts it on E2E_AI_PORT); no paid AI is called. A backend and an app of their own, with a small test library seeded at start.
+ * Generating in the account, end to end (spec 007, história 2, research R10b, T076, T207): the Go service runs each job itself and
+ * talks to a fake AI provider (tests/trabalho-conta.spec.ts starts it on E2E_AI_PORT); no paid AI is called. The Chromium here is the
+ * person's browser only. A backend and an app of their own, with a small test library seeded at start.
  * Run: cd e2e && npx playwright test -c playwright.trabalho.config.ts
  */
 const root = path.resolve(__dirname, '..')
@@ -65,8 +65,7 @@ export default defineConfig({
         BLOBS: 'memory',
         ESTUDO_DEV: '1',
         ESTUDO_SEMEAR: `--email pessoa@teste.local --senha senha-de-teste-123 --pastas 2 --notas 3 --transcricoes 0 --midias 1 --midia-curta ${short}`,
-        // the jobs: the system's Chromium opens the job's page of this app
-        ESTUDO_CHROMIUM: chromium,
+        // the jobs run in the Go (spec 007, T207: no Chromium in the server); the browser here is only the person's
         ESTUDO_APP_TRABALHO: APP,
         ESTUDO_GERADORES: '2',
         DEEPINFRA_API_KEY: 'chave-falsa-e2e',

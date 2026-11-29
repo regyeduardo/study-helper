@@ -1,6 +1,7 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 
 import type { RecordingData, RecordingMark } from '@/types/domain'
+import { TranscriptEditModal } from '@/components/dialogs/TranscriptEditModal'
 import { MediaPlayer, type MeetingMedia, playAt } from '@/components/reader/MediaPlayer'
 import { MinutesTab } from '@/components/reader/MinutesTab'
 import { TranscriptTab } from '@/components/reader/TranscriptTab'
@@ -15,6 +16,7 @@ export interface SecondTab {
 }
 
 interface MeetingTabsProps {
+  fileId?: string
   recording: RecordingData
   media: MeetingMedia
   name?: string
@@ -29,15 +31,18 @@ interface MeetingTabsProps {
   startAt?: number
   /** The transcription's warning closed for good (dono, 27/11). */
   onCloseWarning?(): void
+  /** Saves batch manual edits to the transcription (FR-087); omitted on read-only live shares. */
+  onSaveTranscript?(nextTexts: string[]): Promise<boolean>
 }
 
 type TabId = 'transcript' | 'second' | 'ata'
 
-export function MeetingTabs({ recording, media, name, second, ata, onChooseParts, onRename, onGenerate, onRedo, onRedoTranscript, onMarks, startAt, onCloseWarning }: MeetingTabsProps) {
+export function MeetingTabs({ fileId, recording, media, name, second, ata, onChooseParts, onRename, onGenerate, onRedo, onRedoTranscript, onMarks, startAt, onCloseWarning, onSaveTranscript }: MeetingTabsProps) {
   const player = useRef<HTMLMediaElement | null>(null)
   const [tab, setTab] = useState<TabId>(startAt !== undefined ? 'transcript' : ata ? 'ata' : second ? 'second' : 'transcript')
   const [time, setTime] = useState<number | null>(startAt ?? null)
   const [waiting, setWaiting] = useState<number | null>(startAt ?? null)
+  const [editingTranscript, setEditingTranscript] = useState(false)
   const marking = useMarks(recording.marks, onMarks)
   // a mark made at the player lives in the transcription: that is where its field opens
   const addMark = marking.add
@@ -131,7 +136,17 @@ export function MeetingTabs({ recording, media, name, second, ata, onChooseParts
       ) : shown === 'second' && second ? (
         <MinutesTab frames={recording.frames} onMoment={playFrom}>{second.node}</MinutesTab>
       ) : (
-        <TranscriptTab recording={recording} name={name} time={time} onPlay={media.available ? playFrom : undefined} onRename={onRename} onMarks={onMarks} editing={marking.editing} onEditing={marking.setEditing} onRedo={onRedoTranscript} onCloseWarning={onCloseWarning} />
+        <TranscriptTab recording={recording} name={name} time={time} onPlay={media.available ? playFrom : undefined} onRename={onRename} onMarks={onMarks} editing={marking.editing} onEditing={marking.setEditing} onRedo={onRedoTranscript} onCloseWarning={onCloseWarning} onEditTranscript={fileId && onSaveTranscript ? () => setEditingTranscript(true) : undefined} />
+      )}
+      {editingTranscript && fileId && onSaveTranscript && (
+        <TranscriptEditModal
+          fileId={fileId}
+          name={name ?? 'reunião'}
+          recording={recording}
+          onPlay={media.available ? playFrom : undefined}
+          onConfirm={onSaveTranscript}
+          onClose={() => setEditingTranscript(false)}
+        />
       )}
       {media.available && (
         <div className="meeting-dock">

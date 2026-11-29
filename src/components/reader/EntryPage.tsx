@@ -6,6 +6,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom'
 import type { ArtifactKind, FileMeta, SourceMeta, SourceStorage } from '@/types/domain'
 import { entryKind } from '@/components/library/EntryList'
 import { DownloadMedia } from '@/components/library/DownloadMedia'
+import { TranscriptEditModal } from '@/components/dialogs/TranscriptEditModal'
 import { SaveToDrive } from '@/components/library/SaveToDrive'
 import { SharedBadge } from '@/components/library/SharedBadge'
 import { MarkList } from '@/components/reader/Markers'
@@ -24,6 +25,7 @@ import { isSourceNote, mediaLength, mediaOf } from '@/lib/file-types'
 import { courseOf } from '@/lib/generation/course-lesson'
 import { paths } from '@/lib/paths'
 import { downloadStoredSource, sourceExpired } from '@/lib/storage/source-storage'
+import { saveTranscriptEditsOnConfirm } from '@/lib/transcription/edit-transcript'
 import { renameSpeakerOnClick } from '@/lib/transcription/rename-everywhere'
 import { working } from '@/lib/working'
 import { SyncLocalBanner } from '@/components/library/SyncLocal'
@@ -447,6 +449,7 @@ function EntryView({ fileId }: { fileId: string }) {
   const navigate = useNavigate()
   const pathName = usePathName()
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
+  const [editingTranscript, setEditingTranscript] = useState(false)
   const family = useMemo(() => descendantsOf(files, fileId), [files, fileId])
   const childrenOf = useMemo(() => {
     const found = new Map<string, FileMeta[]>()
@@ -592,7 +595,15 @@ function EntryView({ fileId }: { fileId: string }) {
           </section>
           {isMedia && (
             <section className="ep-card ep-trans" aria-label="Transcrição">
-              <h2>Transcrição</h2>
+              <div className="ep-card-head">
+                <h2>Transcrição</h2>
+                {!readOnly && spoken && !transcribing && (
+                  <button type="button" className="btn ep-edit-tr" onClick={() => setEditingTranscript(true)}>
+                    <Icon name="pen" />
+                    Editar transcrição
+                  </button>
+                )}
+              </div>
               <div className="ep-card-body">
                 <Transcript entry={entry} opened={opened} canPlay={canPlay} canTranscribe={canPlay && !readOnly} playback={playback} marking={marking} />
               </div>
@@ -641,6 +652,16 @@ function EntryView({ fileId }: { fileId: string }) {
           </section>
         </div>
       </article>
+      {editingTranscript && !readOnly && spoken && (
+        <TranscriptEditModal
+          fileId={entry.id}
+          name={entry.name}
+          recording={withRecorder(spoken, recorderName(useAccountStore.getState().active()))}
+          onPlay={canPlay ? playback.playFrom : undefined}
+          onConfirm={nextTexts => saveTranscriptEditsOnConfirm(entry.id, nextTexts)}
+          onClose={() => setEditingTranscript(false)}
+        />
+      )}
     </div>
   )
 }

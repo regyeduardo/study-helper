@@ -1,0 +1,9 @@
+{
+  "prompts": {
+    "OUVIR": "O material é a gravação em áudio acima, no lugar da transcrição: ouça do começo ao fim e use tudo o que foi dito, com os nomes que as pessoas dizem. Os minutos [▸ mm:ss] são os do áudio.",
+    "OUVIR_E_LER": "O material é a gravação em áudio acima e, abaixo dela, a transcrição dessa gravação: ouça do começo ao fim e use as duas, os nomes e termos como a transcrição os escreve e o que ela tiver errado como se ouve. Os minutos [▸ mm:ss] são os do áudio.",
+    "TAREFAS": "Modelo LEVANTAMENTO DE TAREFAS. Uma linha por pedido ou compromisso dito: \"- [ ] **o que fazer** · dono (ou \"sem dono\") · prazo dito (ou \"sem prazo\")\", e embaixo a prova [▸ mm:ss] Nome: \"literal\".",
+    "PARTES": "Escreva estas partes, nesta ordem, cada uma abrindo com o título \"## \" dela (o título \"# \" de cada modelo vira \"### \"):"
+  },
+  "maxAudioBytes": 14000000
+}

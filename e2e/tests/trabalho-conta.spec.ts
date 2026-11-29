@@ -109,7 +109,12 @@ function startProvider(): Promise<void> {
       const messages = (asked.at(-1)?.body.messages ?? []) as { role: string; content: unknown }[]
       const text = (content: unknown) => (typeof content === 'string' ? content : Array.isArray(content) ? content.map(part => (part as { text?: string }).text ?? '').join('') : '')
       const answer = answerFor(text(messages.find(message => message.role === 'system')?.content))
+      const usage = { prompt_tokens: 50, completion_tokens: 12 }
       setTimeout(() => {
+        // as the real provider: the whole answer when not asked for a stream (the jobs in Go, T207), server events when asked (the app)
+        if (asked.at(-1)?.body.stream !== true) {
+          return void response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: answer }, finish_reason: 'stop' }], usage }))
+        }
         response.writeHead(200, { 'Content-Type': 'text/event-stream' })
         response.write(`data: ${JSON.stringify({ choices: [{ delta: { content: answer } }] })}\n\n`)
         response.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 50, completion_tokens: 12 } })}\n\n`)

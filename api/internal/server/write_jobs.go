@@ -303,6 +303,12 @@ type writing struct {
 	inside bool
 	// recording: the recording the note is written from (an Ata of another note); nil: the note's own
 	recording *transcribe.Recording
+	// look: the screen of the video read before writing, added to the material ("Transcrição + quadros do vídeo", ata_screen_job.go)
+	look func(ctx context.Context, say func(string)) (string, error)
+	// heard: the media the writer hears in ONE call, in place of the material (media_jobs.go); nil: the material
+	heard []transcribe.ContentPart
+	// read: the material read from the note's source when the writing starts (its link, sources_jobs.go); nil: `content` as it is
+	read func(ctx context.Context, start JobStart) (string, error)
 }
 
 // writeNote writes the note and keeps it; a failure leaves it "Pendente" with its material, saying why (runOnFile).
@@ -314,6 +320,16 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 			return errors.New("A nota não está mais lá.")
 		}
 		return srv.jobFailed(start, userID, "A nota não está mais lá.")
+	}
+	if w.read != nil {
+		material, err := w.read(ctx, start)
+		if err != nil && w.inside {
+			return errors.New(notStartedText + upper(err))
+		}
+		if err != nil {
+			return srv.notStarted(ctx, start, userID, err)
+		}
+		w.content = material
 	}
 	lib := srv.libraryOf(userID)
 	activity := srv.startActivity(ctx, userID, map[string]any{"kind": w.agent, "label": w.label + ": " + row.Name, "origin": w.origin, "destination": destinationOf(lib.folders, row.FolderID), "fileId": fileID})
@@ -358,21 +374,33 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 	if session == nil {
 		return fail("Nenhum modelo de IA do servidor escreve " + strings.ToLower(agentLabel[w.agent]) + ": escolha um em Configurações › Inteligência artificial.")
 	}
-	var recording *transcribe.Recording
-	var transcript struct {
-		Recording *transcribe.Recording `json:"recording"`
-	}
-	if json.Unmarshal([]byte(srv.readPart(ctx, userID, row, "transcript")), &transcript) == nil {
-		recording = transcript.Recording
-	}
+	recording, _ := srv.readRecording(ctx, userID, row)
 	if w.recording != nil {
 		recording = w.recording
 	}
+	content, looked := w.content, []transcribe.Stage{}
+	if w.look != nil {
+		lookedAt := time.Now()
+		seen, err := w.look(ctx, func(message string) { srv.jobSays(start.ID, userID, message, nil) })
+		if err != nil {
+			return fail(err.Error())
+		}
+		looked = append(looked, transcribe.Stage{Name: "Ler a tela do vídeo", MS: time.Since(lookedAt).Milliseconds()})
+		if seen != "" {
+			content += "\n\n" + seen
+		}
+	}
 	writingAt := time.Now()
 	markdown, name := "", ""
-	if w.agent == "meeting" && w.system == "" {
+	if w.heard != nil {
+		written, err := srv.writeHeard(ctx, start, userID, session, w)
+		if err != nil {
+			return fail(upper(err))
+		}
+		markdown = written
+	} else if w.agent == "meeting" && w.system == "" {
 		srv.jobSays(start.ID, userID, "Escrevendo a ata (duas passadas)", nil)
-		written, subject, err := generate.Minutes(ctx, session.chat, w.content, recording, w.instruction)
+		written, subject, err := generate.Minutes(ctx, session.chat, content, recording, w.instruction)
 		if err != nil {
 			return fail(upper(err))
 		}
@@ -387,13 +415,13 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 		if system == "" {
 			system = prompts.Text(agentPrompt[w.agent])
 		}
-		written, err := generate.Content(ctx, session.chat, generate.WithInstruction(w.content, w.instruction), system)
+		written, err := generate.Content(ctx, session.chat, generate.WithInstruction(content, w.instruction), system)
 		if err != nil {
 			return fail(upper(err))
 		}
 		markdown = written
 	}
-	stages := []transcribe.Stage{{Name: "Escrever", MS: time.Since(writingAt).Milliseconds()}}
+	stages := append(looked, transcribe.Stage{Name: writeStage(w), MS: time.Since(writingAt).Milliseconds()})
 	srv.jobSays(start.ID, userID, "Salvando", nil)
 	if _, err := srv.writePart(ctx, userID, fileID, "text", []byte(markdown)); err != nil {
 		return fail("A nota não foi guardada: " + err.Error())
@@ -528,8 +556,8 @@ func (srv *Server) pendingPlan(ctx context.Context, userID, fileID, pick string,
 			return plan
 		}
 	}
-	// a link is read by the app (pages, PDFs, videos)
-	return nil
+	plan.read = srv.noteSourceReader(userID, fileID, source, plan.made)
+	return plan
 }
 
 // regeneratePlan is "Gerar de novo" of a written note (regenerate): the note written again from its own text.
@@ -568,9 +596,9 @@ func (srv *Server) secondTabPlan(ctx context.Context, userID, fileID, agent, pic
 		return nil
 	}
 	var transcript struct {
-		Recording *transcribe.Recording `json:"recording"`
+		Recording *transcribe.Recording
 	}
-	if json.Unmarshal([]byte(srv.readPart(ctx, userID, row, "transcript")), &transcript) != nil || transcript.Recording == nil {
+	if transcript.Recording, _ = srv.readRecording(ctx, userID, row); transcript.Recording == nil {
 		return nil
 	}
 	var meta map[string]any

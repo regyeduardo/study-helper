@@ -45,6 +45,9 @@ type Config struct {
 	Retries int
 	// Progress says the stage and, when counted, how many of how many parts.
 	Progress func(stage string, done, total int)
+	// Heard, when set, gets the transcription as soon as the text of every part is known, before the voices are split (nobody known
+	// yet): the screen is read meanwhile (T208, R33).
+	Heard func(rec Recording)
 }
 
 // Stage is how long a step of the transcription took (the "Etapas" of the note).
@@ -149,7 +152,9 @@ func ListenerInstruction(language, terms string) string {
 	if len(list) > 0 {
 		known = " Se forem ditos, escreva estes termos assim: " + strings.Join(list, ", ") + "."
 	}
-	return "Transcreva exatamente o que é dito neste áudio, " + spoken + ", palavra por palavra, do começo ao fim, sem resumir, sem traduzir, sem nomes de quem fala e sem comentários. Responda só com o texto falado." + known
+	// T208 (FR-083): asked only "palavra por palavra", the listener cleaned the speech (short words, repetitions) and spelled the numbers
+	// out without the decimal comma ("2,5 milhões" as "dois cinco milhões"); listener_test.go
+	return "Transcreva literalmente o que é dito neste áudio, " + spoken + ", palavra por palavra, do começo ao fim, exatamente como foi falado: mantenha as repetições, as palavras de apoio, as hesitações, as frases interrompidas e os recomeços. Não corrija, não resuma, não traduza, sem nomes de quem fala e sem comentários. Escreva os números com algarismos. Responda só com o texto falado." + known
 }
 
 // Run transcribes the recording at `media` (a file on disk), with the volume of each channel the recording kept (nil: none), working in
@@ -188,6 +193,14 @@ func Run(ctx context.Context, cfg Config, media string, volumes *Volumes, workdi
 		return Result{}, err
 	}
 	since("Enviar e transcrever", started)
+	if cfg.Heard != nil {
+		early := []Word{}
+		for k, part := range cut.Parts {
+			early = append(early, AlignWords(heard[k].times, heard[k].text, part.Start, part.Start+float64(cfg.PartSeconds))...)
+		}
+		blocks := BlocksFromWords(early, nil, volumes)
+		cfg.Heard(Recording{Blocks: blocks, Speakers: SpeakersOf(blocks, cfg.Recorder)})
+	}
 	cfg.Progress("Separando quem fala", 0, 0)
 	started = time.Now()
 	voices := <-split
@@ -212,12 +225,27 @@ func Run(ctx context.Context, cfg Config, media string, volumes *Volumes, workdi
 			warning = "Os falantes não foram separados: " + voices.err.Error()
 		}
 	}
+	// T208: the model that hears refusing (a 402 of an OpenRouter balance under US$ 0.50, on 28/11) is said, never a worse text in silence
+	refused, why := 0, ""
+	for _, part := range heard {
+		if part.refused != "" {
+			refused++
+			if why == "" {
+				why = part.refused
+			}
+		}
+	}
+	if refused > 0 {
+		warning = strings.TrimSpace(warning + " " + fmt.Sprintf("O modelo que ouve recusou %d de %d partes (%s); nelas, o texto é só o do Whisper.", refused, len(heard), why))
+	}
 	return Result{Blocks: blocks, Speakers: speakers, Text: strings.TrimSpace(TranscriptText(blocks, speakers)), Warning: warning, Cost: spent.usd, Duration: cut.Duration, Stages: stages}, nil
 }
 
 type heardPart struct {
 	times []Word
 	text  string
+	// refused is why the model that hears refused the part (its words are Whisper's)
+	refused string
 }
 
 // hearParts sends every part at once; the late one is asked again (T200).
@@ -326,19 +354,25 @@ func (c Config) racePart(ctx context.Context, cut Cutting, k int, lateAfter func
 // hearPart: the times of each word by Whisper and, beside it, the text by the listener, which has a grace after Whisper answered (T198).
 func (c Config) hearPart(ctx context.Context, cut Cutting, k int, spent *spending) (heardPart, error) {
 	part := cut.Parts[k]
-	texts := make(chan string, 1)
+	type listened struct{ text, refused string }
+	texts := make(chan listened, 1)
 	listenCtx, stopListening := context.WithCancel(ctx)
 	defer stopListening()
 	if c.Listener != "-" && c.Keys["openrouter"] != "" {
 		go func() {
 			text, err := c.listen(listenCtx, part, cut.Format, spent)
 			if err != nil {
-				text = ""
+				refused := ""
+				if listenCtx.Err() == nil {
+					refused = err.Error()
+				}
+				texts <- listened{"", refused}
+				return
 			}
-			texts <- text
+			texts <- listened{text, ""}
 		}()
 	} else {
-		texts <- ""
+		texts <- listened{}
 	}
 	times, err := c.whisper(ctx, part, k, len(cut.Parts), spent)
 	if err != nil {
@@ -348,10 +382,10 @@ func (c Config) hearPart(ctx context.Context, cut Cutting, k int, spent *spendin
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
-	case text := <-texts:
-		return heardPart{times, text}, nil
+	case got := <-texts:
+		return heardPart{times, got.text, got.refused}, nil
 	case <-timer.C:
-		return heardPart{times, ""}, nil
+		return heardPart{times: times}, nil
 	case <-ctx.Done():
 		return heardPart{}, ctx.Err()
 	}
@@ -769,18 +803,16 @@ func answerWithUsage(raw []byte) (string, Usage, error) {
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
-			Prompt     int      `json:"prompt_tokens"`
-			Completion int      `json:"completion_tokens"`
-			Cost       *float64 `json:"cost"`
+			providerCost
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil || len(answer.Choices) == 0 {
 		return "", Usage{}, errors.New("a IA respondeu vazio")
 	}
 	usage := Usage{Input: answer.Usage.Prompt, Output: answer.Usage.Completion}
-	if answer.Usage.Cost != nil {
-		usage.Cost = *answer.Usage.Cost
-	}
+	usage.Cost, _ = answer.Usage.said()
 	return answer.Choices[0].Message.Content, usage, nil
 }
 

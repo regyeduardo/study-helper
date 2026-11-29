@@ -1,16 +1,12 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
-	"os"
-	"os/exec"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -103,6 +99,8 @@ type jobsState struct {
 	cancels map[string]context.CancelFunc
 	paces   map[string]*jobPace
 	wake    chan struct{}
+	// every runs all the jobs whatever they call: the tests of the queue itself (jobs_test.go); nil in the service
+	every func(ctx context.Context, start JobStart) error
 }
 
 // jobPace is the moving average of the time per unit of fraction (recent steps count more).
@@ -218,9 +216,10 @@ func (srv *Server) startJob(id, userID string) {
 	srv.jobs.mu.Unlock()
 	srv.notifyJob(userID, id)
 	start := JobStart{ID: id, UserID: userID, EnterURL: strings.TrimRight(srv.cfg.PublicURL, "/") + "/v1/jobs/" + id + "/entrar?ticket=" + token}
+	// T207 (FR-084; dono: "0 chromium"): every job runs in Go; a call without a runner in Go fails saying so, never in a browser
 	runner := srv.cfg.JobRunner
 	if runner == nil {
-		runner = srv.runChromium
+		runner = srv.refused(userID, unreadable)
 	}
 	// T206 (FR-084): a transcription the backend in Go can make runs here, without the Chromium
 	if plan := srv.goTranscriptionOf(id, userID); plan != nil {
@@ -229,6 +228,9 @@ func (srv *Server) startJob(id, userID string) {
 	// T207: a generation already in Go runs here too
 	if run := srv.goGenerationOf(id, userID); run != nil {
 		runner = run
+	}
+	if srv.jobs.every != nil {
+		runner = srv.jobs.every
 	}
 	go func() {
 		err := runner(ctx, start)
@@ -248,92 +250,6 @@ func (srv *Server) startJob(id, userID string) {
 		}
 		srv.wakeJobs()
 	}()
-}
-
-// runChromium opens the app of the job in a headless Chromium, with a new profile, until the page says the end (then the job's context
-// is cancelled and the process goes) or the time limit.
-func (srv *Server) runChromium(ctx context.Context, start JobStart) error {
-	profile, err := os.MkdirTemp("", "estudo-trabalho-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(profile)
-	path := srv.cfg.ChromiumPath
-	if path == "" {
-		path = "chromium"
-	}
-	// --enable-logging=stderr: the console of the app's page (its errors, the reason a call failed) comes out with Chromium's own lines
-	args := []string{"--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run",
-		"--no-default-browser-check", "--autoplay-policy=no-user-gesture-required", "--mute-audio", "--enable-logging=stderr", "--v=0",
-		"--user-data-dir=" + profile}
-	if srv.cfg.ChromiumHosts != "" {
-		args = append(args, "--host-resolver-rules="+srv.cfg.ChromiumHosts)
-	}
-	cmd := exec.CommandContext(ctx, path, append(args, start.EnterURL)...)
-	cmd.WaitDelay = 5 * time.Second
-	out := &jobLog{srv: srv, id: start.ID}
-	cmd.Stdout, cmd.Stderr = out, out
-	err = cmd.Run()
-	out.flush()
-	return err
-}
-
-// What the jobs' Chromium writes goes to the service's log (24/11: a job that failed or never ended in production left no trace): line
-// by line with the job's id, at most chromiumLogLines lines of chromiumLineMax bytes per job, and never the ticket of the job's page.
-const (
-	chromiumLogLines = 300
-	chromiumLineMax  = 1000
-)
-
-var ticketInLog = regexp.MustCompile(`ticket=[^&\s"']+`)
-
-type jobLog struct {
-	srv     *Server
-	id      string
-	mu      sync.Mutex
-	pending []byte
-	lines   int
-}
-
-func (l *jobLog) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.pending = append(l.pending, p...)
-	for {
-		end := bytes.IndexByte(l.pending, '\n')
-		if end < 0 {
-			break
-		}
-		l.line(string(l.pending[:end]))
-		l.pending = l.pending[end+1:]
-	}
-	return len(p), nil
-}
-
-func (l *jobLog) flush() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.line(string(l.pending))
-	l.pending = nil
-}
-
-func (l *jobLog) line(text string) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return
-	}
-	l.lines++
-	if l.lines > chromiumLogLines {
-		if l.lines == chromiumLogLines+1 {
-			l.srv.logf("jobs: %s chromium: (o resto foi cortado)", l.id)
-		}
-		return
-	}
-	text = ticketInLog.ReplaceAllString(text, "ticket=…")
-	if len(text) > chromiumLineMax {
-		text = strings.ToValidUTF8(text[:chromiumLineMax], "") + "…"
-	}
-	l.srv.logf("jobs: %s chromium: %s", l.id, text)
 }
 
 func (srv *Server) logf(format string, args ...any) {

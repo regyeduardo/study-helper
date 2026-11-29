@@ -26,6 +26,7 @@ import { usePathName } from '@/hooks/use-library-view'
 import { MEDIA_LABEL, mediaOf, readsAsTranscript } from '@/lib/file-types'
 import { newId, nowIso } from '@/lib/ids'
 import { paths } from '@/lib/paths'
+import { saveTranscriptEditsOnConfirm } from '@/lib/transcription/edit-transcript'
 import { renameSpeakerOnClick } from '@/lib/transcription/rename-everywhere'
 import { SyncLocalBanner } from '@/components/library/SyncLocal'
 import { withRecorder } from '@/lib/transcription/turns'
@@ -485,6 +486,7 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
       ) : recording && transcribed ? (
         <MeetingTabs
           key={fileId}
+          fileId={fileId}
           recording={recording}
           media={media}
           name={meta.name}
@@ -495,6 +497,7 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
           onMarks={readOnly ? undefined : keepMarks}
           startAt={startAt}
           onCloseWarning={readOnly ? undefined : () => forgetWarning(fileId)}
+          onSaveTranscript={readOnly || job ? undefined : nextTexts => saveTranscriptEditsOnConfirm(fileId, nextTexts)}
           onGenerate={readOnly || job || meta.status !== 'ready' || !readsAsTranscript(meta) ? undefined : agent => ui.open({ kind: 'generate', fileId: meta.id, agent })}
           onRedoTranscript={readOnly || job ? undefined : (instruction, model) => void redoTranscript(meta.id, instruction, model)}
           onRedo={readOnly || job || meta.status !== 'ready' || (meta.type !== 'meeting' && meta.type !== 'class') ? undefined : () => ui.open({ kind: 'generate', fileId: meta.id, agent: meta.type === 'meeting' ? 'meeting' : 'lesson', redo: true })}

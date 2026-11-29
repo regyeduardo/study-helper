@@ -2,9 +2,11 @@ package transcribe
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -39,11 +41,29 @@ type MarkedScreens struct {
 	Photo   func(ctx context.Context, n int) (string, error)
 }
 
-// Shot is the screen at a moment: its photo (a JPEG data URL), its signature (gray, to tell screens apart) and what an OCR read on it.
+// Shot is the screen at a moment: its photo (a JPEG data URL, or the JPEG file it waits in), its signature (gray, to tell screens apart)
+// and what an OCR read on it.
 type Shot struct {
 	Image     string
+	Path      string
 	Signature []float64
 	Texts     []OcrText
+}
+
+// Photo is the data URL of the shot, read from its file when it waits on disk.
+func (s Shot) Photo() (string, error) {
+	if s.Image != "" || s.Path == "" {
+		return s.Image, nil
+	}
+	photo, err := os.ReadFile(s.Path)
+	if err != nil {
+		return "", err
+	}
+	return jpegURL(photo), nil
+}
+
+func jpegURL(photo []byte) string {
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(photo)
 }
 
 // Screens gives the screen at each moment: from the marks of the recording, or from the frames of a video. The error says why none came.
@@ -84,7 +104,8 @@ type See func(ctx context.Context, images []string, prompt string) (string, erro
 
 const (
 	sameScreen    = 8
-	seeAtOnce     = 4
+	// T208: 8 looks at once in the server (the browser asks 4): ~117 looks of a 1h30 meeting
+	seeAtOnce     = 8
 	sure          = 0.9
 	chunkOverlap  = 800
 	noVisionWarn  = "A tela gravada não foi usada: escolha um modelo de Leitura de tela (ou de Vídeo e áudio) em Configurações › Inteligência artificial › Padrões por uso para o agente ler os nomes e os slides."
@@ -132,10 +153,12 @@ func signatureDistance(a, b []float64) float64 {
 
 type grabbed struct {
 	at        float64
-	image     string
+	shot      Shot
 	texts     []OcrText
 	signature []float64
 }
+
+func (g grabbed) photo() (string, error) { return g.shot.Photo() }
 
 func distinctFrames(frames []grabbed) []grabbed {
 	kept := []grabbed{}
@@ -273,48 +296,214 @@ func field(answer, name string) string {
 // LookAtScreen reads the screen of the recording from its marks. `see` nil: no vision model (the terms only). `strict`: the person
 // chose the screen, so what keeps it from being read is an error (*ScreenUnread), never a transcription that goes on without it.
 func LookAtScreen(ctx context.Context, rec Recording, screens Screens, chat Chat, see See, strict bool) (Recording, error) {
-	unread := func(reason string) (Recording, error) {
-		if strict {
-			return rec, &ScreenUnread{Reason: reason}
-		}
-		rec.Warning = strings.TrimSpace(rec.Warning + " " + fmt.Sprintf(readFailedFmt, reason))
-		return rec, nil
+	read, err := ReadScreen(ctx, rec, screens, chat, see, strict)
+	if err != nil {
+		return rec, err
 	}
+	return read.Finish(ctx, rec, screens, see, strict)
+}
+
+// ScreenRead is the screen read where the speech points, before the voices are known (ReadScreen); Finish ends it with the voices.
+type ScreenRead struct {
+	reason   string // why the screen could not be read ("": it was)
+	frames   []grabbed
+	found    []grabbed // the looks the vision model read text on: their moment and the frame
+	texts    []string
+	asks     int
+	failures []error
+	last     error // why a frame did not come
+}
+
+func (r *ScreenRead) unread(rec Recording, strict bool, reason string) (Recording, error) {
+	if strict {
+		return rec, &ScreenUnread{Reason: reason}
+	}
+	rec.Warning = strings.TrimSpace(rec.Warning + " " + fmt.Sprintf(readFailedFmt, reason))
+	return rec, nil
+}
+
+// asking runs the questions to the vision model, at most seeAtOnce at a time, while the next frames are taken.
+type asking struct {
+	ctx      context.Context
+	see      See
+	slots    chan struct{}
+	wg       sync.WaitGroup
+	mu       sync.Mutex
+	asks     int
+	failures []error
+}
+
+func (a *asking) ask(shots []grabbed, prompt string, done func(answer string)) {
+	a.mu.Lock()
+	a.asks++
+	a.mu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.slots <- struct{}{}
+		defer func() { <-a.slots }()
+		images := make([]string, 0, len(shots))
+		for _, shot := range shots {
+			image, err := shot.photo()
+			if err != nil {
+				a.fail(err)
+				return
+			}
+			images = append(images, image)
+		}
+		answer, err := a.see(a.ctx, images, prompt)
+		if err != nil {
+			a.fail(err)
+			return
+		}
+		a.mu.Lock()
+		done(answer)
+		a.mu.Unlock()
+	}()
+}
+
+func (a *asking) fail(err error) {
+	a.mu.Lock()
+	a.failures = append(a.failures, err)
+	a.mu.Unlock()
+}
+
+// ReadScreen reads the screen where the speech points (the moments the AI finds in the text): each moment's frames, and the vision model
+// looking at it while the next frames are taken. The voices do not matter here, so it runs while they are split (T208): `rec` may be the
+// text before them. The error is the context's, or the screen chosen that could not be read (strict).
+func ReadScreen(ctx context.Context, rec Recording, screens Screens, chat Chat, see See, strict bool) (*ScreenRead, error) {
+	read := &ScreenRead{}
 	asked, err := askedMoments(ctx, rec, chat)
 	if err != nil {
 		if ctx.Err() != nil {
-			return rec, ctx.Err()
+			return nil, ctx.Err()
 		}
-		return unread(err.Error())
+		if strict {
+			return nil, &ScreenUnread{Reason: err.Error()}
+		}
+		read.reason = err.Error()
+		return read, nil
 	}
 	moments := screenMoments(rec, asked)
-	times := map[float64]bool{}
+	starts := []float64{}
+	seenStart := map[float64]bool{}
 	for _, m := range moments {
-		times[m.at] = true
+		if m.kind == "tela" && !seenStart[m.from] {
+			seenStart[m.from] = true
+			starts = append(starts, m.from)
+		}
 	}
-	ordered := []float64{}
-	for at := range times {
-		ordered = append(ordered, at)
+	asking := &asking{ctx: ctx, see: see, slots: make(chan struct{}, seeAtOnce)}
+	looked := []grabbed{}
+	for _, start := range starts {
+		times := []float64{}
+		for _, m := range moments {
+			if m.kind == "tela" && m.from == start {
+				times = append(times, m.at)
+			}
+		}
+		taken, err := screens.Shots(ctx, times)
+		if err != nil {
+			if ctx.Err() != nil {
+				asking.wg.Wait()
+				return nil, ctx.Err()
+			}
+			read.last = err
+			continue
+		}
+		candidates := []grabbed{}
+		for _, at := range times {
+			if shot, ok := taken[at]; ok {
+				frame := grabbed{at: at, shot: shot, texts: shot.Texts, signature: shot.Signature}
+				candidates = append(candidates, frame)
+				read.frames = append(read.frames, frame)
+			}
+		}
+		if see == nil {
+			continue
+		}
+		fresh := []grabbed{}
+		for _, shot := range distinctFrames(candidates) {
+			repeated := false
+			for _, other := range looked {
+				if signatureDistance(other.signature, shot.signature) < sameScreen {
+					repeated = true
+				}
+			}
+			if !repeated {
+				fresh = append(fresh, shot)
+			}
+		}
+		if len(fresh) == 0 {
+			continue
+		}
+		looked = append(looked, fresh...)
+		at, last := start, fresh[len(fresh)-1]
+		asking.ask(fresh, prompts.Text("SCREEN_TEXT_PROMPT"), func(answer string) {
+			if text := field(answer, "texto"); text != "" {
+				read.found = append(read.found, grabbed{at: at, shot: last.shot})
+				read.texts = append(read.texts, text)
+			}
+		})
 	}
-	sort.Float64s(ordered)
-	taken, err := screens.Shots(ctx, ordered)
-	if err != nil {
-		if ctx.Err() != nil {
+	asking.wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	read.asks, read.failures = asking.asks, asking.failures
+	return read, nil
+}
+
+// Finish ends the reading with the voices known: each voice looked at by its first speech (named by its lit tile), the terms voted over
+// every frame taken, and what was found written into the recording.
+func (r *ScreenRead) Finish(ctx context.Context, rec Recording, screens Screens, see See, strict bool) (Recording, error) {
+	if r.reason != "" {
+		return r.unread(rec, strict, r.reason)
+	}
+	speakers := append([]Speaker(nil), rec.Speakers...)
+	frames := append([]grabbed(nil), r.frames...)
+	type face struct {
+		shot  grabbed
+		index int
+	}
+	faces := []face{}
+	falantes := []moment{}
+	for _, m := range screenMoments(rec, nil) {
+		if m.kind == "falante" {
+			falantes = append(falantes, m)
+		}
+	}
+	if len(falantes) > 0 {
+		times := []float64{}
+		for _, m := range falantes {
+			times = append(times, m.at)
+		}
+		taken, err := screens.Shots(ctx, times)
+		if err != nil && ctx.Err() != nil {
 			return rec, ctx.Err()
 		}
-		return unread(err.Error())
-	}
-	shots := map[float64]grabbed{}
-	for at, shot := range taken {
-		shots[at] = grabbed{at: at, image: shot.Image, texts: shot.Texts, signature: shot.Signature}
-	}
-	frames := make([]grabbed, 0, len(shots))
-	for _, at := range ordered {
-		if shot, ok := shots[at]; ok {
-			frames = append(frames, shot)
+		if err != nil {
+			r.last = err
+		}
+		for _, m := range falantes {
+			shot, ok := taken[m.at]
+			if !ok {
+				continue
+			}
+			frame := grabbed{at: m.at, shot: shot, texts: shot.Texts, signature: shot.Signature}
+			frames = append(frames, frame)
+			for i, s := range speakers {
+				if s.ID == m.speaker {
+					faces = append(faces, face{frame, i})
+				}
+			}
 		}
 	}
+	if len(frames) == 0 && r.last != nil {
+		return r.unread(rec, strict, r.last.Error())
+	}
 	// the terms: what the OCR read on the screens looked at, while recording
+	sort.SliceStable(frames, func(i, j int) bool { return frames[i].at < frames[j].at })
 	reading := [][]OcrText{}
 	for _, frame := range distinctFrames(frames) {
 		reading = append(reading, frame.texts)
@@ -329,119 +518,33 @@ func LookAtScreen(ctx context.Context, rec Recording, screens Screens, chat Chat
 		rec.Warning = strings.TrimSpace(rec.Warning + " " + warning)
 		return rec, nil
 	}
-	type look struct {
-		at    float64
-		shots []grabbed
+	asking := &asking{ctx: ctx, see: see, slots: make(chan struct{}, seeAtOnce)}
+	names := make([]string, len(faces))
+	for k, f := range faces {
+		k := k
+		asking.ask([]grabbed{f.shot}, strings.ReplaceAll(prompts.Text("SCREEN_NAME_PROMPT"), "{nome}", speakers[f.index].Name), func(answer string) {
+			names[k] = field(answer, "nome")
+		})
 	}
-	looks := []look{}
-	read := []grabbed{}
-	starts := []float64{}
-	seenStart := map[float64]bool{}
-	for _, m := range moments {
-		if m.kind == "tela" && !seenStart[m.from] {
-			seenStart[m.from] = true
-			starts = append(starts, m.from)
-		}
-	}
-	for _, start := range starts {
-		candidates := []grabbed{}
-		for _, m := range moments {
-			if m.kind == "tela" && m.from == start {
-				if shot, ok := shots[m.at]; ok {
-					candidates = append(candidates, shot)
-				}
-			}
-		}
-		fresh := []grabbed{}
-		for _, shot := range distinctFrames(candidates) {
-			repeated := false
-			for _, other := range read {
-				if signatureDistance(other.signature, shot.signature) < sameScreen {
-					repeated = true
-				}
-			}
-			if !repeated {
-				fresh = append(fresh, shot)
-			}
-		}
-		if len(fresh) == 0 {
-			continue
-		}
-		read = append(read, fresh...)
-		looks = append(looks, look{at: start, shots: fresh})
-	}
-	type face struct {
-		shot  grabbed
-		index int
-	}
-	speakers := append([]Speaker(nil), rec.Speakers...)
-	faces := []face{}
-	for _, m := range moments {
-		if m.kind != "falante" {
-			continue
-		}
-		shot, ok := shots[m.at]
-		if !ok {
-			continue
-		}
-		for i, s := range speakers {
-			if s.ID == m.speaker {
-				faces = append(faces, face{shot, i})
-			}
-		}
-	}
-	type ask struct {
-		images []string
-		prompt string
-	}
-	asks := []ask{}
-	for _, l := range looks {
-		images := []string{}
-		for _, s := range l.shots {
-			images = append(images, s.image)
-		}
-		asks = append(asks, ask{images, prompts.Text("SCREEN_TEXT_PROMPT")})
-	}
-	for _, f := range faces {
-		asks = append(asks, ask{[]string{f.shot.image}, strings.ReplaceAll(prompts.Text("SCREEN_NAME_PROMPT"), "{nome}", speakers[f.index].Name)})
-	}
-	answers := make([]string, len(asks))
-	failures := []error{}
-	var mu sync.Mutex
-	slots := make(chan struct{}, seeAtOnce)
-	var wg sync.WaitGroup
-	for i, a := range asks {
-		wg.Add(1)
-		go func(i int, a ask) {
-			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			answer, err := see(ctx, a.images, a.prompt)
-			if err != nil {
-				mu.Lock()
-				failures = append(failures, err)
-				mu.Unlock()
-				return
-			}
-			answers[i] = answer
-		}(i, a)
-	}
-	wg.Wait()
+	asking.wg.Wait()
 	if ctx.Err() != nil {
 		return rec, ctx.Err()
 	}
-	if len(asks) > 0 && len(failures) == len(asks) {
-		return unread(failures[0].Error())
+	asks, failures := r.asks+asking.asks, append(append([]error(nil), r.failures...), asking.failures...)
+	if asks > 0 && len(failures) == asks {
+		return r.unread(rec, strict, failures[0].Error())
 	}
 	found := []Frame{}
-	for i, l := range looks {
-		if text := field(answers[i], "texto"); text != "" {
-			found = append(found, Frame{At: l.at, Image: l.shots[len(l.shots)-1].image, Text: text})
+	for k, look := range r.found {
+		image, err := look.photo()
+		if err != nil {
+			continue
 		}
+		found = append(found, Frame{At: look.at, Image: image, Text: r.texts[k]})
 	}
-	for i, f := range faces {
-		if name := field(answers[len(looks)+i], "nome"); name != "" {
-			speakers[f.index] = Speaker{ID: speakers[f.index].ID, Name: name}
+	for k, f := range faces {
+		if names[k] != "" {
+			speakers[f.index] = Speaker{ID: speakers[f.index].ID, Name: names[k]}
 		}
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].At < found[j].At })
@@ -453,7 +556,7 @@ func LookAtScreen(ctx context.Context, rec Recording, screens Screens, chat Chat
 		rec.ScreenTerms = terms
 	}
 	if len(failures) > 0 {
-		rec.Warning = strings.TrimSpace(rec.Warning + " " + fmt.Sprintf("%d de %d olhadas da tela não vieram (%s).", len(failures), len(asks), failures[0].Error()))
+		rec.Warning = strings.TrimSpace(rec.Warning + " " + fmt.Sprintf("%d de %d olhadas da tela não vieram (%s).", len(failures), asks, failures[0].Error()))
 	}
 	return rec, nil
 }

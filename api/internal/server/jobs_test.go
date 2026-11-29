@@ -65,7 +65,8 @@ func jobsHarness(t *testing.T, generators int) (*harness, *fakeChromium) {
 	t.Helper()
 	h := newHarness(t)
 	fake := &fakeChromium{h: h}
-	h.srv.cfg.JobRunner = fake.run
+	// T207: these test the queue, not the calls (a job of a note that is not there fails at once, in Go)
+	h.srv.jobs.every = fake.run
 	h.srv.cfg.Generators = generators
 	h.srv.cfg.WorkerAppURL = appOrigin
 	return h, fake
@@ -549,7 +550,7 @@ func TestJobsOfTheSameNoteRunInTurn(t *testing.T) {
 func TestAPageThatNeverEntersFailsWithTheReason(t *testing.T) {
 	h, _ := jobsHarness(t, 2)
 	stopped := make(chan struct{})
-	h.srv.cfg.JobRunner = func(ctx context.Context, start JobStart) error {
+	h.srv.jobs.every = func(ctx context.Context, start JobStart) error {
 		<-ctx.Done()
 		close(stopped)
 		return ctx.Err()

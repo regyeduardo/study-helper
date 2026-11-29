@@ -55,7 +55,9 @@ jobs:
         working-directory: pr
         env:
           CHROMIUM_PATH: /usr/bin/google-chrome
+        # specs/** stays out of the repository: the folder of the measures exists only on the machines that keep the spec
         run: |
+          mkdir -p specs/007-desempenho-gerar-compartilhar/medidas
           cp "$RUNNER_TEMP/referencia.json" specs/007-desempenho-gerar-compartilhar/medidas/referencia.json
           node e2e/perf/run.mjs --perfil computador --rodadas 5 --saida "$RUNNER_TEMP/pr.json" --guarda
       - uses: actions/upload-artifact@v4

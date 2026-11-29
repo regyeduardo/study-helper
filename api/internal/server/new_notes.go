@@ -349,18 +349,18 @@ func (srv *Server) fromNotePlan(ctx context.Context, userID string, args []json.
 		return out
 	}
 	fileID, agent, model, instruction, analyze := text(0), text(1), text(2), text(4), text(5)
-	if agentLabel[agent] == "" {
-		return nil
+	if agentPrompt[agent] == "" {
+		return srv.refused(userID, unknownAgent(agent))
 	}
 	source, err := findRow(srv.db, userID, fileID)
 	if err != nil || source == nil || source.RemovedAt != nil {
-		return nil
+		return srv.refused(userID, noteGone)
 	}
 	var meta map[string]any
 	_ = json.Unmarshal(source.Meta, &meta)
 	origin, _ := meta["origin"].(map[string]any)
-	if origin["input"] == "youtube" {
-		return nil
+	if origin["input"] == "youtube" && textOf(origin, "url") != "" {
+		return srv.youtubeFromNote(userID, source, agent, model, instruction, analyze, placementOf(args, 3))
 	}
 	kind := mediaOf(meta)
 	asked := ""
@@ -370,16 +370,21 @@ func (srv *Server) fromNotePlan(ctx context.Context, userID string, args []json.
 	case "video":
 		asked = analyze
 	}
-	// the media itself to the AI, or the screen of the video read step by step: still the app's
+	// T207: the media itself to the writer ("Só o vídeo", "Transcrição + vídeo", a kept video without a choice): media_jobs.go
+	if run := srv.heardNotePlan(ctx, userID, args); run != nil {
+		return run
+	}
+	// "quadros": the transcription and the screen of the video read step by step before writing (ata_screen_job.go)
 	inHand := kind != "text" && source.Media != nil && source.Media.Status == "stored"
-	if asked == "quadros" || !(asked == "transcricao" || (asked == "" && !inHand)) {
-		return nil
+	if !(asked == "quadros" || asked == "transcricao" || (asked == "" && !inHand)) {
+		return srv.refused(userID, unknownAnalysis(asked))
 	}
+	steps := srv.stepModels(args, 6, agentUse[agent], model)
 	var transcript struct {
-		Recording  *transcribe.Recording `json:"recording"`
-		Transcript *string               `json:"transcript"`
+		Recording  *transcribe.Recording
+		Transcript *string
 	}
-	_ = json.Unmarshal([]byte(srv.readPart(ctx, userID, source, "transcript")), &transcript)
+	transcript.Recording, transcript.Transcript = srv.readRecording(ctx, userID, source)
 	var recording *transcribe.Recording
 	held := ""
 	if transcript.Recording != nil && len(transcript.Recording.Blocks) > 0 {
@@ -390,9 +395,21 @@ func (srv *Server) fromNotePlan(ctx context.Context, userID string, args []json.
 	} else if transcript.Transcript != nil {
 		held = *transcript.Transcript
 	}
-	// nothing written yet: a transcription to make first, or a source to read
-	if strings.TrimSpace(held) == "" {
-		return nil
+	// T207: a recording not yet transcribed is transcribed in Go first, in this job, as the app's transcribeNote does before writing
+	// ("Só a transcrição": the screen not read); what the entrada does not hold as text is read from its source (sources_jobs.go)
+	var first *goTranscription
+	var reading func(ctx context.Context, start JobStart) (string, error)
+	unheard := (transcript.Recording == nil || len(transcript.Recording.Blocks) == 0) && (transcript.Transcript == nil || strings.TrimSpace(*transcript.Transcript) == "")
+	if inHand && (asked == "transcricao" || asked == "quadros") && unheard {
+		read, vision := asked == "quadros", ""
+		if read {
+			vision = steps.Video
+		}
+		if first = srv.goTranscriptionFor(userID, fileID, "", "", &read, vision); first == nil {
+			return srv.refused(userID, srv.whyNotTranscribed(userID, fileID, ""))
+		}
+	} else if strings.TrimSpace(held) == "" {
+		reading = srv.entryReader(userID, source, meta)
 	}
 	material := "# Conteúdo\n\n" + held
 	var place struct {
@@ -407,9 +424,33 @@ func (srv *Server) fromNotePlan(ctx context.Context, userID string, args []json.
 	if kind == "video" && analyze != "" {
 		made["analyze"] = analyze
 	}
+	if asked == "quadros" {
+		made["steps"] = srv.stepsOf(steps)
+	}
 	return func(ctx context.Context, start JobStart) error {
 		_, _ = srv.db.Exec(`UPDATE jobs SET device_id = ? WHERE id = ?`, serverDevice, start.ID)
+		if first != nil {
+			heard, err := srv.transcribeInGo(ctx, start, first)
+			if err != nil {
+				return err
+			}
+			if len(heard.Blocks) == 0 {
+				return srv.jobFailed(start, userID, "Esta nota não tem transcrição, e a mídia não pôde ser transcrita.")
+			}
+			recording = heard
+			material = "# Conteúdo\n\n" + transcribe.TranscriptText(heard.Blocks, heard.Speakers)
+		}
+		if reading != nil {
+			read, err := reading(ctx, start)
+			if err != nil {
+				return srv.notStarted(ctx, start, userID, err)
+			}
+			material = read
+		}
 		plan := writing{agent: agent, content: material, label: agentLabel[agent], origin: source.Name, pick: model, instruction: instruction, recording: recording, made: made}
+		if asked == "quadros" {
+			plan.look = srv.lookAtVideo(userID, fileID, recording, steps, meetingStart(source, meta))
+		}
 		if place.Replace != nil {
 			replaced, err := findRow(srv.db, userID, *place.Replace)
 			if err != nil || replaced == nil || replaced.RemovedAt != nil {

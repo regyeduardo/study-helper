@@ -276,8 +276,8 @@ func videoNote(t *testing.T, h *harness, userID, color string) {
 	}
 }
 
-// T205: a video from outside, without marks, has its screen read in Go too, by frames the ffmpeg of the server takes.
-func TestTheScreenOfAVideoFromOutsideIsReadInGoByTheFramesOfTheFFmpeg(t *testing.T) {
+// T205, T211: a video from outside, without marks, has its screen read in Go too, from the index of its screens.
+func TestTheScreenOfAVideoFromOutsideIsReadInGoFromTheIndexOfItsScreens(t *testing.T) {
 	h := newHarness(t)
 	providers, seen := fakeProviders(t)
 	h.srv.cfg.AI = AIConfig{Keys: map[string]string{"deepinfra": "di", "openrouter": "or"}, Origins: map[string]string{"deepinfra": providers.URL, "openrouter": providers.URL}}

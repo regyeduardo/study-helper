@@ -286,6 +286,8 @@ func (srv *Server) completeUpload(w http.ResponseWriter, r *http.Request, s *Ses
 	}
 	srv.notifyMap(s.User.ID, seq)
 	srv.notifySpace(s.User.ID)
+	// T211: the screens of a video are indexed in the background as soon as it is kept
+	srv.indexScreensSoon(s.User.ID, u.ItemID)
 	writeJSON(w, http.StatusOK, map[string]any{"key": u.Key, "bytes": total, "mime": u.Mime})
 }
 

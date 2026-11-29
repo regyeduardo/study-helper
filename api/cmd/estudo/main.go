@@ -67,9 +67,7 @@ func main() {
 		// spec 007, história 2: the jobs of generating in the account, in a headless Chromium (R10b)
 		Generators:      generators("ESTUDO_GERADORES"),
 		MediaGenerators: generators("ESTUDO_GERADORES_MIDIA"),
-		ChromiumPath:    env("ESTUDO_CHROMIUM", "chromium"),
 		WorkerAppURL:    env("ESTUDO_APP_TRABALHO", env("APP_ORIGIN", "https://study.ryns.me")),
-		ChromiumHosts:   os.Getenv("ESTUDO_CHROMIUM_HOSTS"),
 		// spec 007: ESTUDO_AGORA moves the clock, only with ESTUDO_DEV=1
 		Now: server.ClockFromEnv(os.Getenv("ESTUDO_DEV"), os.Getenv("ESTUDO_AGORA")),
 	})

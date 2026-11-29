@@ -374,3 +374,35 @@ func TestAnAtaFromATranscribedRecordingIsWrittenInGoInTheNotesFolder(t *testing.
 		t.Fatalf("asked %q", asked)
 	}
 }
+
+func TestTheAtaByStepsIsWrittenInGoFromTheTranscription(t *testing.T) {
+	h := newHarness(t)
+	ana, anaID, _, chromium := writerAccount(t, h, map[string]string{
+		"Você prepara o CONTEXTO de uma reunião":          `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`,
+		"Você monta a LINHA DO TEMPO INTERNA":             `{"assuntos": [{"assunto": "Planilha", "estado_final": "fica para sexta"}]}`,
+		"Você escreve, em português do Brasil, uma parte": "# Orçamento do trimestre\n\n- A planilha fica para sexta [▸ 00:05]",
+	})
+	noteIn(t, h, anaID, "g1", "Reunião 28-11-2026, 14-05-00", `{"id":"g1","name":"Reunião 28-11-2026, 14-05-00","type":"audio","origin":{"input":"recording","name":"Reunião 28-11-2026, 14-05-00.webm","mime":"audio/webm"}}`, "")
+	transcript := `{"recording":{"blocks":[{"speaker":"speaker_0","start":5,"end":9,"text":"A planilha fica para sexta."}],"speakers":[{"id":"speaker_0","name":"Ana"}],"marks":[]},"transcript":null}`
+	if _, err := h.srv.writePart(context.Background(), anaID, "g1", "transcript", []byte(transcript)); err != nil {
+		t.Fatal(err)
+	}
+	_, body := h.do(ana, call{method: http.MethodPost, path: "/v1/jobs", body: map[string]any{"call": "generateAta", "args": []any{"g1", []string{"resumo"}, nil, map[string]any{}, "home", ""}, "fileId": "g1", "title": "Ata"}})
+	job := waitJob(t, h, ana, body["id"].(string))
+	id, _ := job["result"].(string)
+	if job["state"] != "done" || *chromium || id == "" {
+		t.Fatalf("job %v chromium %v", job, *chromium)
+	}
+	ata, _ := findRow(h.db, anaID, id)
+	text := h.srv.readPart(context.Background(), anaID, ata, "text")
+	documents := h.srv.readPart(context.Background(), anaID, ata, "documents")
+	var meta map[string]any
+	_ = json.Unmarshal(ata.Meta, &meta)
+	made, _ := meta["made"].(map[string]any)
+	if ata.Name != "Ata: Reunião 28-11-2026, 14-05-00" || !strings.Contains(text, "# Orçamento do trimestre") || !strings.Contains(text, "## Resumo") || !strings.Contains(text, "[▸ 00:05](#t=5)") || !strings.Contains(documents, `"kind":"ata"`) || !strings.Contains(documents, `"parts":["resumo"]`) || made["parts"] == nil {
+		t.Fatalf("ata %+v\n%s\n%s\n%v", ata, text, documents, meta)
+	}
+	if !strings.Contains(text, "> Participantes: Ana.") {
+		t.Fatalf("%s", text)
+	}
+}

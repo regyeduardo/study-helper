@@ -389,3 +389,15 @@ func Map(ctx context.Context, chat Chat, content, instruction string) (string, *
 	}
 	return whole.name, &MapDiagram{Form: whole.form, Root: linked(whole.root, moved)}, nil
 }
+
+// marshalIndent is JSON.stringify(value, null, 1).
+func marshalIndent(value any) (string, error) {
+	var out strings.Builder
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", " ")
+	if err := encoder.Encode(value); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(out.String(), "\n"), nil
+}

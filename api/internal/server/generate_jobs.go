@@ -14,20 +14,22 @@ import (
 )
 
 // T207 (dono, 28/11: "Desapareça com esse node do backend"; FR-084): the generations asked in the account run in the backend in Go, one
-// call at a time as each one passes its tests; the calls not yet here still go to the Chromium.
+// call at a time as each one passed its tests; since the last one, none goes to a browser ("0 chromium").
 
-// goGenerationOf is the runner in Go of a job's call, or nil.
+// goGenerationOf is the runner in Go of a job's call; what the Go cannot make is a runner that fails at once saying why (fallbacks.go),
+// never nil.
 func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, start JobStart) error {
 	var call, request string
 	if err := srv.db.QueryRow(`SELECT call, request FROM jobs WHERE id = ?`, id).Scan(&call, &request); err != nil {
-		return nil
+		return srv.refused(userID, unreadable)
 	}
 	var asked struct {
 		Args []json.RawMessage `json:"args"`
 	}
 	if json.Unmarshal([]byte(request), &asked) != nil {
-		return nil
+		return srv.refused(userID, unreadable)
 	}
+	asked.Args = withoutUndefined(asked.Args)
 	text := func(index int) string {
 		var out string
 		if index < len(asked.Args) {
@@ -45,13 +47,10 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 			_ = json.Unmarshal(asked.Args[0], &req)
 		}
 		if req.Artifact != "mapa" && req.Artifact != "cartoes" {
-			return nil
+			return srv.refused(userID, unknownArtifact(req.Artifact))
 		}
-		// the old single map or deck of a note (the part `documents`) is migrated by the app, which still makes these
-		if row, err := findRow(srv.db, userID, req.FileID); err == nil && row != nil && row.Parts["documents"] != "" {
-			return nil
-		}
-		return func(ctx context.Context, start JobStart) error { return srv.runArtifact(ctx, start, userID, req) }
+		// the old single map or deck of a note (the part `documents`) becomes an artifact first (old_artifacts.go)
+		return func(ctx context.Context, start JobStart) error { return srv.runArtifactOfOld(ctx, start, userID, req) }
 	case "generatePending":
 		fileID, model := text(0), text(1)
 		var instruction *string
@@ -61,7 +60,7 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		}
 		plan := srv.pendingPlan(context.Background(), userID, fileID, model, instruction)
 		if plan == nil {
-			return nil
+			return srv.refused(userID, noteGone)
 		}
 		return func(ctx context.Context, start JobStart) error {
 			return srv.writeNote(ctx, start, userID, fileID, *plan)
@@ -73,7 +72,7 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 			plan = srv.pendingPlan(context.Background(), userID, fileID, "", nil)
 		}
 		if plan == nil {
-			return nil
+			return srv.refused(userID, noteGone)
 		}
 		return func(ctx context.Context, start JobStart) error {
 			return srv.writeNote(ctx, start, userID, fileID, *plan)
@@ -81,8 +80,8 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 	case "generateSecondTab":
 		fileID, agent, model, instruction := text(0), text(1), text(2), text(3)
 		plan := srv.secondTabPlan(context.Background(), userID, fileID, agent, model, instruction)
-		if plan == nil {
-			return nil
+		if plan == nil || agentPrompt[agent] == "" {
+			return srv.secondTabRefused(userID, fileID, agent)
 		}
 		return func(ctx context.Context, start JobStart) error {
 			return srv.writeNote(ctx, start, userID, fileID, *plan)
@@ -103,8 +102,8 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		for _, file := range srv.libraryOf(userID).remainingIn(folderID) {
 			plan := srv.pendingPlan(context.Background(), userID, file.ID, model, instruction)
 			if plan == nil {
-				// a lesson the app has to read first: the whole job goes to it
-				return nil
+				// gone meanwhile
+				continue
 			}
 			plans[file.ID] = *plan
 		}
@@ -125,15 +124,22 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		return func(ctx context.Context, start JobStart) error { return srv.runExplain(ctx, start, userID, req) }
 	case "generateFromSelection":
 		fileID, excerpt, agent, model, instruction := text(0), text(1), text(2), text(3), text(5)
-		// a link is read by the app (the page, the PDF, the video)
-		if linkIn(excerpt) != "" || agentLabel[agent] == "" {
-			return nil
+		if agentPrompt[agent] == "" {
+			return srv.refused(userID, unknownAgent(agent))
 		}
 		var place *struct {
 			FolderID *string `json:"folderId"`
 		}
 		if len(asked.Args) > 4 {
 			_ = json.Unmarshal(asked.Args[4], &place)
+		}
+		// a link is read first: the page, the PDF, the video (sources_jobs.go)
+		if link := linkIn(excerpt); link != "" {
+			var folderID *string
+			if place != nil {
+				folderID = place.FolderID
+			}
+			return srv.selectionLinkPlan(userID, fileID, link, agent, model, instruction, text(6), place != nil, folderID)
 		}
 		return func(ctx context.Context, start JobStart) error {
 			return srv.runFromSelection(ctx, start, userID, fileID, excerpt, agent, model, place != nil, func() *string {
@@ -145,6 +151,8 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		}
 	case "generateFromNote":
 		return srv.fromNotePlan(context.Background(), userID, asked.Args)
+	case "generateAta":
+		return srv.ataPlan(context.Background(), userID, asked.Args)
 	case "createQuestions":
 		fileID, model, instruction := text(0), text(2), text(3)
 		var wrong []generate.Wrong
@@ -154,8 +162,10 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		return func(ctx context.Context, start JobStart) error {
 			return srv.runExam(ctx, start, userID, fileID, wrong, model, instruction)
 		}
+	case "transcribeNote":
+		return srv.transcriptionRun(id, userID, asked.Args)
 	}
-	return nil
+	return srv.refused(userID, "Chamada desconhecida: "+call)
 }
 
 // spending adds up what a job cost, from calls made at once.
@@ -195,11 +205,8 @@ func (srv *Server) noteText(ctx context.Context, userID string, row *libraryRow)
 	if text := strings.TrimSpace(srv.readPart(ctx, userID, row, "text")); text != "" {
 		return text
 	}
-	var transcript struct {
-		Recording *transcribe.Recording `json:"recording"`
-	}
-	if json.Unmarshal([]byte(srv.readPart(ctx, userID, row, "transcript")), &transcript) == nil && transcript.Recording != nil {
-		return transcribe.TranscriptText(transcript.Recording.Blocks, transcript.Recording.Speakers)
+	if rec, _ := srv.readRecording(ctx, userID, row); rec != nil {
+		return transcribe.TranscriptText(rec.Blocks, rec.Speakers)
 	}
 	return ""
 }
@@ -357,11 +364,8 @@ var brazil = func() *time.Location {
 
 // studyText is what a map or a deck is made from: the transcription of a recording, else the note's text.
 func (srv *Server) studyText(ctx context.Context, userID string, row *libraryRow) string {
-	var transcript struct {
-		Recording *transcribe.Recording `json:"recording"`
-	}
-	if json.Unmarshal([]byte(srv.readPart(ctx, userID, row, "transcript")), &transcript) == nil && transcript.Recording != nil && len(transcript.Recording.Blocks) > 0 {
-		return transcribe.TranscriptText(transcript.Recording.Blocks, transcript.Recording.Speakers)
+	if rec, _ := srv.readRecording(ctx, userID, row); rec != nil && len(rec.Blocks) > 0 {
+		return transcribe.TranscriptText(rec.Blocks, rec.Speakers)
 	}
 	return srv.readPart(ctx, userID, row, "text")
 }

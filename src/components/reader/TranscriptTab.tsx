@@ -30,6 +30,8 @@ interface TranscriptTabProps {
   tools?: boolean
   /** The warning closed for good, kept so (dono, 27/11: "Não permite fechar a mensagem"); without it, it closes only here. */
   onCloseWarning?(): void
+  /** Opens the manual transcript editor modal (FR-087); omitted on read-only live shares. */
+  onEditTranscript?(): void
 }
 
 /** The transcription as a .txt or a .srt, named after the note: the buttons here and the "⋯" of the entrada. */
@@ -170,7 +172,7 @@ function RedoBox({ onRedo, onClose }: { onRedo(instruction: string, model: strin
   )
 }
 
-export function TranscriptTab({ recording, name = 'reunião', time = null, onPlay, onRename, onMarks, editing: keptEditing, onEditing, onRedo, found = null, tools = true, onCloseWarning }: TranscriptTabProps) {
+export function TranscriptTab({ recording, name = 'reunião', time = null, onPlay, onRename, onMarks, editing: keptEditing, onEditing, onRedo, found = null, tools = true, onCloseWarning, onEditTranscript }: TranscriptTabProps) {
   const [ownEditing, setOwnEditing] = useState<string | null>(null)
   const editing = onEditing ? (keptEditing ?? null) : ownEditing
   const setEditing = onEditing ?? setOwnEditing
@@ -220,6 +222,12 @@ export function TranscriptTab({ recording, name = 'reunião', time = null, onPla
             <Icon name="download" />
             Exportar .srt
           </button>
+          {onEditTranscript && (
+            <button className="btn" onClick={onEditTranscript}>
+              <Icon name="pen" />
+              Editar transcrição
+            </button>
+          )}
           {onRedo && (
             <button className="btn" aria-expanded={redoing} onClick={() => setRedoing(open => !open)}>
               <Icon name="sync" />

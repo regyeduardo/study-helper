@@ -15,11 +15,14 @@ export const MAX_AUDIO_BYTES = 14_000_000
 
 export type MediaParts = Record<string, unknown>[]
 
-const OUVIR = 'O material é a gravação em áudio acima, no lugar da transcrição: ouça do começo ao fim e use tudo o que foi dito, com os nomes que as pessoas dizem. Os minutos [▸ mm:ss] são os do áudio.'
+export const OUVIR = 'O material é a gravação em áudio acima, no lugar da transcrição: ouça do começo ao fim e use tudo o que foi dito, com os nomes que as pessoas dizem. Os minutos [▸ mm:ss] são os do áudio.'
 
-const OUVIR_E_LER = 'O material é a gravação em áudio acima e, abaixo dela, a transcrição dessa gravação: ouça do começo ao fim e use as duas, os nomes e termos como a transcrição os escreve e o que ela tiver errado como se ouve. Os minutos [▸ mm:ss] são os do áudio.'
+export const OUVIR_E_LER = 'O material é a gravação em áudio acima e, abaixo dela, a transcrição dessa gravação: ouça do começo ao fim e use as duas, os nomes e termos como a transcrição os escreve e o que ela tiver errado como se ouve. Os minutos [▸ mm:ss] são os do áudio.'
 
-const TAREFAS = 'Modelo LEVANTAMENTO DE TAREFAS. Uma linha por pedido ou compromisso dito: "- [ ] **o que fazer** · dono (ou "sem dono") · prazo dito (ou "sem prazo")", e embaixo a prova [▸ mm:ss] Nome: "literal".'
+export const TAREFAS = 'Modelo LEVANTAMENTO DE TAREFAS. Uma linha por pedido ou compromisso dito: "- [ ] **o que fazer** · dono (ou "sem dono") · prazo dito (ou "sem prazo")", e embaixo a prova [▸ mm:ss] Nome: "literal".'
+
+/** The Ata from the audio with the parts checked: how the writer lays them out. */
+export const PARTES = 'Escreva estas partes, nesta ordem, cada uma abrindo com o título "## " dela (o título "# " de cada modelo vira "### "):'
 
 const MP3_KBPS = 24
 
@@ -62,7 +65,7 @@ export function withTranscript(media: MediaParts, transcript: string): MediaPart
 export function ataPrompt(model: AtaModelId | undefined, parts: AtaPart[], instruction = ''): string {
   if (model) return withInstruction(ATA_MODELS[model].prompt, instruction)
   const asked = chosenParts(parts).map(part => `## ${PART_LABEL[part]}\n${part === 'tarefas' ? TAREFAS : PART_PROMPTS[part]}`)
-  return withInstruction(`${P.BASE}\n\nEscreva estas partes, nesta ordem, cada uma abrindo com o título "## " dela (o título "# " de cada modelo vira "### "):\n\n${asked.join('\n\n')}`, instruction)
+  return withInstruction(`${P.BASE}\n\n${PARTES}\n\n${asked.join('\n\n')}`, instruction)
 }
 
 /** No thinking or fences; no print slots (no frames here); the minutes of the parts become links that play the media. */
