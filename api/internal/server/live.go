@@ -27,7 +27,7 @@ type StreamSnapshot struct {
 }
 
 type outboundMsg struct {
-	raw      []byte
+	raw       []byte
 	droppable bool // intermediate note_stream frames can coalesce under slow-client backpressure
 }
 

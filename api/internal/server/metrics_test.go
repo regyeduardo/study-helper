@@ -306,10 +306,10 @@ func TestLanguagesRecordsMetricsAndRealAIUsage(t *testing.T) {
 				"finish_reason": "stop",
 			}},
 			"usage": map[string]any{
-				"prompt_tokens":        800,
-				"completion_tokens":    320,
+				"prompt_tokens":         800,
+				"completion_tokens":     320,
 				"prompt_tokens_details": map[string]any{"cached_tokens": 450},
-				"cost":                 0.0025,
+				"cost":                  0.0025,
 			},
 		})
 	}))

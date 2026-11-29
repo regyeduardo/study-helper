@@ -4,10 +4,10 @@ import "strings"
 
 // RecommendedModel represents one rung in the app's built-in fallback ladder for a use.
 type RecommendedModel struct {
-	Provider        string  `json:"provider"`
-	Model           string  `json:"model"`
-	Name            string  `json:"name"`
-	InputPricePer1M float64 `json:"-"`
+	Provider         string  `json:"provider"`
+	Model            string  `json:"model"`
+	Name             string  `json:"name"`
+	InputPricePer1M  float64 `json:"-"`
 	OutputPricePer1M float64 `json:"-"`
 }
 

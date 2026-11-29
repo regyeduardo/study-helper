@@ -359,12 +359,12 @@ func (srv *Server) adminMetrics(w http.ResponseWriter, r *http.Request, _ *Sessi
 
 	type rawMetric struct {
 		id, jobID, userID, email, kind, useName, stage, provider, model, status, finish, degrad, createdAt string
-		isFallback                                                                                        bool
-		attempts                                                                                          int
-		durationMs                                                                                        int64
-		ttftMs                                                                                            *int64
-		inTok, outTok, cacheTok                                                                           int64
-		cost                                                                                              float64
+		isFallback                                                                                         bool
+		attempts                                                                                           int
+		durationMs                                                                                         int64
+		ttftMs                                                                                             *int64
+		inTok, outTok, cacheTok                                                                            int64
+		cost                                                                                               float64
 	}
 	var all []rawMetric
 	for rows.Next() {

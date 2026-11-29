@@ -484,11 +484,11 @@ func TestGenerateStripsThinkBlocksAndProse(t *testing.T) {
 }
 
 type fakeSystemAI struct {
-	mu          sync.Mutex
-	systems     []string
-	users       []string
-	chatCalled  int
-	answer      func(n int, model ai.Model, system, user string) (string, error)
+	mu         sync.Mutex
+	systems    []string
+	users      []string
+	chatCalled int
+	answer     func(n int, model ai.Model, system, user string) (string, error)
 }
 
 func (f *fakeSystemAI) Chat(_ context.Context, _ ai.Model, _ string, _ bool) (string, error) {
