@@ -10,6 +10,7 @@
 .ex-table.gen-table .gen-what{white-space:nowrap}
 .ex-table.gen-table .gen-status{width:34%}
 .gen-ic.failed{color:var(--bad)}
+.gen-ic.dismissed{color:var(--fg-faint)}
 .gen-ic.ready{color:var(--ok)}
 .gen-progress{display:grid;gap:6px;min-width:0}
 .gen-progress b{font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums}

@@ -61,6 +61,12 @@ describe('Gerações com os trabalhos da conta', () => {
     expect(line()).toBeUndefined()
   })
 
+  it('dispensada na conta: a linha fica, com o motivo e quando falhou (dono, 29/11)', () => {
+    const finishedAt = new Date(Date.now() - 60_000).toISOString()
+    act(() => useAccountJobsStore.getState().apply(job({ state: 'dismissed', error: 'A IA do app está fora do ar agora.', finishedAt })))
+    expect(line()).toMatchObject({ state: 'dismissed', error: 'A IA do app está fora do ar agora.', endedAt: Date.parse(finishedAt) })
+  })
+
   it('Cancelar, Tentar de novo e Dispensar vão para a conta', async () => {
     server.jobs.set('j1', job({}))
     act(() => useAccountJobsStore.getState().apply(job({})))

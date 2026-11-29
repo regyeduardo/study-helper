@@ -346,6 +346,79 @@ func TestARunThatDiesFailsAndRetryRunsAgain(t *testing.T) {
 	}
 }
 
+// The history of the failures (dono, 29/11: "dispensando ela some e não dá pra saber mais o que ocorreu"): a failure dismissed or tried
+// again stays in the list, with its reason and when it failed, for 30 days.
+func TestAFailureStaysInTheListAfterRetryOrDismiss(t *testing.T) {
+	h, fake := jobsHarness(t, 2)
+	runs := 0
+	fake.behave = func(w *worker, ctx context.Context) error {
+		runs++
+		if runs == 1 {
+			return nil // the run went away without a word
+		}
+		w.post("/finish", map[string]any{"result": "ok"})
+		return nil
+	}
+	client, _ := h.account("enabled", true, "ana@exemplo.com")
+	_, job := newJob(t, h, client, "generateFromNote", "n1")
+	id := job["id"].(string)
+	failed := waitState(t, h, client, id, "failed")
+	listed := func() []map[string]any {
+		_, body := h.do(client, call{path: "/v1/jobs"})
+		raw, _ := body["jobs"].([]any)
+		out := []map[string]any{}
+		for _, item := range raw {
+			out = append(out, item.(map[string]any))
+		}
+		return out
+	}
+	// "Tentar de novo": the same job runs again, and its failure stays apart, dismissed
+	if res, _ := h.do(client, call{method: http.MethodPost, path: "/v1/jobs/" + id + "/retry"}); res.StatusCode != http.StatusAccepted {
+		t.Fatalf("retry %d", res.StatusCode)
+	}
+	waitState(t, h, client, id, "done")
+	var kept map[string]any
+	for _, item := range listed() {
+		if item["state"] == "dismissed" {
+			kept = item
+		}
+	}
+	if kept == nil || kept["id"] == id || kept["error"] != failed["error"] || kept["errorCode"] != failed["errorCode"] || kept["title"] != failed["title"] || kept["fileId"] != "n1" || kept["finishedAt"] != failed["finishedAt"] {
+		t.Fatalf("the failure tried again: %v (was %v)", kept, failed)
+	}
+	// "Dispensar": it stays in the list, with its reason
+	fake.behave = func(w *worker, ctx context.Context) error {
+		w.post("/fail", map[string]any{"error": "A IA do app está fora do ar agora.", "code": "ai_unavailable"})
+		return nil
+	}
+	_, other := newJob(t, h, client, "generateFromNote", "n2")
+	otherID := other["id"].(string)
+	waitState(t, h, client, otherID, "failed")
+	h.do(client, call{method: http.MethodPost, path: "/v1/jobs/" + otherID + "/dismiss"})
+	found := false
+	for _, item := range listed() {
+		found = found || (item["id"] == otherID && item["state"] == "dismissed" && item["error"] == "A IA do app está fora do ar agora.")
+	}
+	if !found {
+		t.Fatalf("the dismissed failure left the list: %v", listed())
+	}
+	// for 30 days from the failure, beyond the 7 of the ready ones
+	at := func(days int) string { return ts(h.srv.now().Add(-time.Duration(days) * 24 * time.Hour)) }
+	if _, err := h.db.Exec(`UPDATE jobs SET created_at = ?, finished_at = ? WHERE id = ?`, at(20), at(20), otherID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.Exec(`UPDATE jobs SET created_at = ?, finished_at = ? WHERE id = ?`, at(31), at(31), kept["id"]); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[any]bool{}
+	for _, item := range listed() {
+		seen[item["id"]] = true
+	}
+	if !seen[otherID] || seen[kept["id"]] {
+		t.Fatalf("20 days: %v, 31 days: %v", seen[otherID], seen[kept["id"]])
+	}
+}
+
 func TestEstimateAndStall(t *testing.T) {
 	h, fake := jobsHarness(t, 2)
 	steps := make(chan float64)

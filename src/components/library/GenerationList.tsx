@@ -1,4 +1,5 @@
 // Gerações (003, FR-065): tabs Gerando, Falharam and Prontas, with the count; each line with the note, what is being made, how far it is and what to do.
+// Under Falharam, the failures dismissed or tried again in the last 30 days, with their reason and when (dono, 29/11).
 import type { CSSProperties } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 
@@ -12,14 +13,16 @@ import { useUiStore } from '@/stores/ui'
 import type { FileMeta, FileType } from '@/types/domain'
 import '@/styles/generations.css'
 
+type TabState = Exclude<GenerationState, 'dismissed'>
+
 /** Each tab with its name and its address (`?aba=`), so a link or "Voltar" lands on the same tab. */
-const TABS: [GenerationState, string, string][] = [
+const TABS: [TabState, string, string][] = [
   ['running', 'Gerando', 'gerando'],
   ['failed', 'Falharam', 'falharam'],
   ['ready', 'Prontas', 'prontas'],
 ]
 
-const STATUS_HEAD: Record<GenerationState, string> = { running: 'Andamento', failed: 'Motivo', ready: 'Quando' }
+const STATUS_HEAD: Record<GenerationState, string> = { running: 'Andamento', failed: 'Motivo', ready: 'Quando', dismissed: 'Motivo' }
 
 /** The start of a job title that says what is made ("Ata: Reunião de 03/11"). */
 const BY_PREFIX: Record<string, string> = {
@@ -74,6 +77,12 @@ function when(at: number, timeZone: string): string {
 function Status({ item }: { item: Generation }) {
   const timeZone = useLibraryStore(state => state.index.settings.timezone)
   if (item.state === 'failed') return <span className="gen-reason">{item.error || item.message}</span>
+  if (item.state === 'dismissed')
+    return (
+      <span className="gen-reason">
+        {item.error || item.message} · <span className="gen-when">{when(item.endedAt ?? item.startedAt, timeZone)}</span>
+      </span>
+    )
   if (item.state === 'ready') return <span className="gen-when">{when(item.endedAt ?? item.startedAt, timeZone)}</span>
   // spec 007 (FR-060): what happens, how much, when it ends and that it did not freeze, the same as every wait of the app
   if (item.wait) return <WaitStatus wait={item.wait} />
@@ -106,6 +115,7 @@ function Actions({ item, file }: { item: Generation; file: FileMeta | undefined 
       </button>
     )
   }
+  if (item.state === 'dismissed') return null
   if (item.state === 'ready') {
     if (!file) return null
     // a map or a deck opens on the note, in itself
@@ -133,7 +143,7 @@ function Actions({ item, file }: { item: Generation; file: FileMeta | undefined 
   )
 }
 
-const STATE_ICON: Record<GenerationState, Parameters<typeof Icon>[0]['name']> = { running: 'sync', failed: 'warn', ready: 'check' }
+const STATE_ICON: Record<GenerationState, Parameters<typeof Icon>[0]['name']> = { running: 'sync', failed: 'warn', ready: 'check', dismissed: 'warn' }
 
 function Row({ item, narrow }: { item: Generation; narrow: boolean }) {
   const file = useLibraryStore(state => (item.fileId ? state.files.find(entry => entry.id === item.fileId && !entry.deletedAt) : undefined))
@@ -208,13 +218,13 @@ function Table({ state, label, items }: { state: GenerationState; label: string;
   )
 }
 
-const EMPTY: Record<GenerationState, [string, string]> = {
+const EMPTY: Record<TabState, [string, string]> = {
   running: ['Nada gerando agora', 'O que você pedir à IA aparece aqui enquanto é feito.'],
   failed: ['Nenhuma falha', 'Uma falha fica aqui até você tentar de novo ou dispensar.'],
   ready: ['Nada pronto nos últimos 7 dias', 'O que a IA terminar fica aqui por 7 dias.'],
 }
 
-function Empty({ state }: { state: GenerationState }) {
+function Empty({ state }: { state: TabState }) {
   const [title, text] = EMPTY[state]
   return (
     <div className="empty gen-empty">
@@ -234,6 +244,7 @@ export function GenerationList() {
   const of = (state: GenerationState) => items.filter(item => item.state === state).sort(newestFirst(state))
   const shown = of(tab)
   const failed = of('failed')
+  const dismissed = of('dismissed')
   return (
     <>
       <div className="libhead">
@@ -257,6 +268,15 @@ export function GenerationList() {
               Falharam <span>{failed.length}</span>
             </h3>
             <Table state="failed" label="Falharam" items={failed} />
+          </section>
+        )}
+        {/* what was dismissed or tried again: its reason stays readable for 30 days */}
+        {tab === 'failed' && dismissed.length > 0 && (
+          <section className="gen-failed gen-dismissed">
+            <h3 className="blk-h">
+              Dispensadas <span>{dismissed.length} · últimos 30 dias</span>
+            </h3>
+            <Table state="dismissed" label="Dispensadas" items={dismissed} />
           </section>
         )}
       </div>

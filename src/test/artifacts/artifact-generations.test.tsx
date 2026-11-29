@@ -153,7 +153,8 @@ describe('um mapa ou um baralho é uma geração', () => {
     expect(await screen.findByRole('dialog', { name: 'Novo mapa mental' })).toBeInTheDocument()
     expect(screen.getByLabelText('Modelo da IA')).toHaveValue(B.uid)
     expect(screen.getByLabelText('Instrução extra para a IA (opcional)')).toHaveValue('só as decisões')
-    expect(lineOf('Mapa: Limites')).toBeUndefined()
+    // the failure leaves Falharam and stays in Dispensadas, with its reason (dono, 29/11)
+    expect(lineOf('Mapa: Limites')).toMatchObject({ state: 'dismissed', error: 'A IA não devolveu um mapa. Tente de novo.' })
   })
 
   it('"Gerar de novo" com "Substituir este" que falhou: "Tentar de novo" volta com "Substituir este" marcado', async () => {
@@ -189,7 +190,7 @@ describe('um mapa ou um baralho é uma geração', () => {
     expect(screen.getByRole('button', { name: 'Gerar' })).toBeEnabled()
   })
 
-  it('gerar de novo o mesmo mapa da nota tira a falha anterior de Falharam', async () => {
+  it('gerar de novo o mesmo mapa da nota tira a falha anterior de Falharam (ela fica em Dispensadas)', async () => {
     installFetch(() => openAiStream('não sei'))
     const { id } = await note()
     render(<ArtifactGenerateDialog fileId={id} artifact="mapa" />)
@@ -199,7 +200,8 @@ describe('um mapa ou um baralho é uma geração', () => {
 
     answers()
     fireEvent.click(screen.getByRole('button', { name: 'Gerar' }))
-    await waitFor(() => expect(lineOf('Mapa: Limites')).toMatchObject({ state: 'ready' }))
+    await waitFor(() => expect(lines().filter(item => item.title === 'Mapa: Limites' && item.state === 'ready')).toHaveLength(1))
     expect(lines().filter(item => item.state === 'failed')).toHaveLength(0)
+    expect(lines().filter(item => item.state === 'dismissed')).toHaveLength(1)
   })
 })

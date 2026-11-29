@@ -362,8 +362,12 @@ func (srv *Server) createJob(w http.ResponseWriter, r *http.Request, s *Session)
 
 func (srv *Server) listJobs(w http.ResponseWriter, r *http.Request, s *Session) {
 	since := ts(srv.now().Add(-7 * 24 * time.Hour))
-	rows, err := srv.db.Query(`SELECT `+jobColumns+` FROM jobs WHERE user_id = ? AND state != 'dismissed' AND (state IN ('queued', 'running') OR created_at >= ?)
-		ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, created_at DESC`, s.User.ID, since)
+	// a failure, dismissed or not, stays for the days the jobs are kept: its history (dono, 29/11: "dispensando ela some e não dá pra
+	// saber mais o que ocorreu")
+	failures := ts(srv.now().Add(-jobsKeptDays * 24 * time.Hour))
+	rows, err := srv.db.Query(`SELECT `+jobColumns+` FROM jobs WHERE user_id = ? AND (state IN ('queued', 'running') OR created_at >= ?
+		OR (state IN ('failed', 'dismissed') AND COALESCE(finished_at, created_at) >= ?))
+		ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'failed' THEN 2 ELSE 3 END, created_at DESC`, s.User.ID, since, failures)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return
@@ -391,8 +395,9 @@ func (srv *Server) getJob(w http.ResponseWriter, r *http.Request, s *Session) {
 	writeJSON(w, http.StatusOK, srv.jobOut(job))
 }
 
-// changeJob moves a job from one of `from` to `to` (with the extra columns); it gives back the job after, or answers itself.
-func (srv *Server) changeJob(w http.ResponseWriter, r *http.Request, s *Session, from []string, to string, refusal string, set string, args ...any) *jobRow {
+// changeJob moves a job from one of `from` to `to` (with the extra columns); it gives back the job after, or answers itself. `first`,
+// when given, runs in the same transaction just before the move, and is undone when the job is not moved.
+func (srv *Server) changeJob(w http.ResponseWriter, r *http.Request, s *Session, first func(tx *sql.Tx, job *jobRow) error, from []string, to string, refusal string, set string, args ...any) *jobRow {
 	job, err := srv.findJob(r.PathValue("id"), s.User.ID)
 	if err != nil || job == nil {
 		fail(w, http.StatusNotFound, "not_found", nil)
@@ -409,7 +414,27 @@ func (srv *Server) changeJob(w http.ResponseWriter, r *http.Request, s *Session,
 	query := `UPDATE jobs SET state = ?, updated_at = ?` + set + ` WHERE id = ? AND state = ?`
 	values := append([]any{to, ts(srv.now())}, args...)
 	values = append(values, job.ID, job.State)
-	if _, err := srv.db.Exec(query, values...); err != nil {
+	tx, err := srv.db.Begin()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error", nil)
+		return nil
+	}
+	defer tx.Rollback()
+	if first != nil {
+		if err := first(tx, job); err != nil {
+			fail(w, http.StatusInternalServerError, "internal_error", nil)
+			return nil
+		}
+	}
+	moved, err := tx.Exec(query, values...)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error", nil)
+		return nil
+	}
+	// one connection to the database: the transaction ends before the job is read again
+	if n, _ := moved.RowsAffected(); n != 1 {
+		_ = tx.Rollback()
+	} else if err := tx.Commit(); err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return nil
 	}
@@ -419,7 +444,7 @@ func (srv *Server) changeJob(w http.ResponseWriter, r *http.Request, s *Session,
 }
 
 func (srv *Server) cancelJob(w http.ResponseWriter, r *http.Request, s *Session) {
-	job := srv.changeJob(w, r, s, []string{"queued", "running"}, "cancelled", "already_finished", `, finished_at = ?, error_code = 'cancelled'`, ts(srv.now()))
+	job := srv.changeJob(w, r, s, nil, []string{"queued", "running"}, "cancelled", "already_finished", `, finished_at = ?, error_code = 'cancelled'`, ts(srv.now()))
 	if job == nil {
 		return
 	}
@@ -429,18 +454,34 @@ func (srv *Server) cancelJob(w http.ResponseWriter, r *http.Request, s *Session)
 }
 
 func (srv *Server) retryJob(w http.ResponseWriter, r *http.Request, s *Session) {
-	job := srv.changeJob(w, r, s, []string{"failed", "cancelled"}, "queued", "not_failed",
+	// the failure stays in the list, dismissed, with its reason and when it failed; the same job runs again (dono, 29/11: "não dá pra
+	// saber mais o que ocorreu")
+	kept := ""
+	keep := func(tx *sql.Tx, job *jobRow) error {
+		if job.State != "failed" {
+			return nil
+		}
+		kept = newID()
+		_, err := tx.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, request, state, error, error_code, attempt, created_at, started_at, finished_at, updated_at)
+			SELECT ?, user_id, call, kind, file_id, title, request, 'dismissed', error, error_code, attempt, created_at, started_at, finished_at, ? FROM jobs WHERE id = ?`,
+			kept, ts(srv.now()), job.ID)
+		return err
+	}
+	job := srv.changeJob(w, r, s, keep, []string{"failed", "cancelled"}, "queued", "not_failed",
 		`, attempt = attempt + 1, error = NULL, error_code = NULL, result = NULL, stage = NULL, fraction = NULL, eta_at = NULL, eta_basis = NULL, last_progress_at = NULL,
 		last_progress = NULL, stalled_since = NULL, started_at = NULL, finished_at = NULL, device_id = NULL, ticket_hash = NULL`)
 	if job == nil {
 		return
+	}
+	if kept != "" && job.State == "queued" {
+		srv.notifyJob(s.User.ID, kept)
 	}
 	srv.wakeJobs()
 	writeJSON(w, http.StatusAccepted, srv.jobOut(job))
 }
 
 func (srv *Server) dismissJob(w http.ResponseWriter, r *http.Request, s *Session) {
-	job := srv.changeJob(w, r, s, []string{"failed"}, "dismissed", "not_failed", "")
+	job := srv.changeJob(w, r, s, nil, []string{"failed"}, "dismissed", "not_failed", "")
 	if job == nil {
 		return
 	}

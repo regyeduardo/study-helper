@@ -1,5 +1,7 @@
 // Gerações (003, FR-065): what the AI is making for the account, what failed and what came out, followed from Tarefas (the jobs store).
 // A failure stays on this device, per account, until "Tentar de novo" or "Dispensar", even after a reload; what was running when the tab closed comes back failed.
+// A failure dismissed or tried again stays as "dismissed", with its reason and when, for 30 days (dono, 29/11: "dispensando ela some e não dá pra
+// saber mais o que ocorreu").
 import { create } from 'zustand'
 
 import { useAccountStore } from '@/stores/account'
@@ -11,7 +13,7 @@ import { useLibraryStore } from '@/stores/library'
 import { type Overlay, useUiStore } from '@/stores/ui'
 import type { FileMeta } from '@/types/domain'
 
-export type GenerationState = 'running' | 'failed' | 'ready'
+export type GenerationState = 'running' | 'failed' | 'ready' | 'dismissed'
 
 export interface Generation {
   /** The id of the job it follows. */
@@ -51,6 +53,7 @@ export const TAB_CLOSED = 'A aba fechou antes de terminar.'
 const STEP_DONE = 'Material lido.'
 const READY_KEPT = 50
 const READY_DAYS = 7
+const DISMISSED_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
 
 const keyOf = (accountId: string) => `${KEY}:${accountId}`
@@ -71,14 +74,14 @@ function plain(value: unknown): boolean {
   return false
 }
 
-/** The ready ones of the last days, the newest first, up to the limit; running and failed always stay. */
+/** The ready ones of the last days, the newest first, up to the limit; the dismissed ones of the last 30 days; running and failed always stay. */
 function pruned(items: Generation[], now = Date.now()): Generation[] {
   const ready = items
     .filter(item => item.state === 'ready' && now - (item.endedAt ?? item.startedAt) <= READY_DAYS * DAY_MS)
     .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))
     .slice(0, READY_KEPT)
   const kept = new Set(ready.map(item => item.id))
-  return items.filter(item => item.state !== 'ready' || kept.has(item.id))
+  return items.filter(item => (item.state === 'ready' ? kept.has(item.id) : item.state !== 'dismissed' || now - (item.endedAt ?? item.startedAt) <= DISMISSED_DAYS * DAY_MS))
 }
 
 /** The wait of a job of this device, moved at each change of its message or fraction. */
@@ -93,8 +96,8 @@ const ACCOUNT = 'conta:'
 
 /** A job of the account as a line of Gerações (spec 007, história 2). */
 function fromAccountJob(job: AccountJob): Generation | null {
-  if (job.state === 'cancelled' || job.state === 'dismissed') return null
-  const state: GenerationState = job.state === 'queued' || job.state === 'running' ? 'running' : job.state === 'failed' ? 'failed' : 'ready'
+  if (job.state === 'cancelled') return null
+  const state: GenerationState = job.state === 'queued' || job.state === 'running' ? 'running' : job.state === 'failed' || job.state === 'dismissed' ? job.state : 'ready'
   const at = (value: string | null) => (value ? Date.parse(value) : undefined)
   const startedAt = at(job.startedAt) ?? at(job.createdAt) ?? Date.now()
   const percent = job.fraction === null ? undefined : Math.round(job.fraction * 100)
@@ -155,7 +158,7 @@ function fromJob(job: Job, before: Generation | undefined): Generation | null {
 
 function isGeneration(value: unknown): value is Generation {
   const item = value as Generation
-  return Boolean(item) && typeof item.id === 'string' && typeof item.title === 'string' && (item.state === 'running' || item.state === 'failed' || item.state === 'ready')
+  return Boolean(item) && typeof item.id === 'string' && typeof item.title === 'string' && (item.state === 'running' || item.state === 'failed' || item.state === 'ready' || item.state === 'dismissed')
 }
 
 /** What was kept for the account; a line still "running" whose job is not in this tab stopped when the tab closed. */
@@ -222,13 +225,14 @@ export const useGenerationsStore = create<GenerationsState>((set, get) => ({
   dismiss: id => {
     const account = get().items.find(entry => entry.id === id)?.accountJob
     if (account) void useAccountJobsStore.getState().dismiss(account).catch(() => undefined)
-    set(state => ({ items: state.items.filter(item => item.id !== id) }))
+    // it leaves Falharam and stays as dismissed, with its reason
+    set(state => ({ items: state.items.flatMap(item => (item.id !== id ? [item] : item.state === 'failed' ? [{ ...item, state: 'dismissed' as const }] : [])) }))
     if (useJobsStore.getState().jobs.some(job => job.id === id)) useJobsStore.getState().dismiss(id)
   },
 }))
 
-/** Tarefas changed: each job becomes (or stops being) a line. A job that left Tarefas takes its line along, unless it came out:
- *  a "Preparando" line gives way to the real job, and a failure dismissed elsewhere (the note's own "Tentar de novo") is handled. */
+/** Tarefas changed: each job becomes (or stops being) a line. A job that left Tarefas takes its line along, unless it came out or failed:
+ *  a "Preparando" line gives way to the real job, and a failure dismissed elsewhere (the note's own "Tentar de novo") stays as dismissed. */
 function follow(jobs: Job[], previous: Job[]) {
   useGenerationsStore.setState(state => {
     const lines = new Map(state.items.map(item => [item.id, item]))
@@ -238,7 +242,11 @@ function follow(jobs: Job[], previous: Job[]) {
       else lines.delete(job.id)
     }
     const now = new Set(jobs.map(job => job.id))
-    for (const job of previous) if (!now.has(job.id) && lines.get(job.id)?.state !== 'ready') lines.delete(job.id)
+    for (const job of previous) {
+      const line = now.has(job.id) ? undefined : lines.get(job.id)
+      if (line?.state === 'failed') lines.set(job.id, { ...line, state: 'dismissed' })
+      else if (line?.state === 'running') lines.delete(job.id)
+    }
     return { items: pruned([...lines.values()]) }
   })
 }

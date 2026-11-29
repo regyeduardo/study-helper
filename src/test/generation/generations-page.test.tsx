@@ -1,4 +1,5 @@
 // FR-065 (003): the page "Gerações" in the side bar: what is generating, what failed (kept on this device until "Tentar de novo" or "Dispensar") and what came out.
+// A failure dismissed or tried again stays in "Dispensadas", with its reason and when, for 30 days (dono, 29/11: "dispensando ela some e não dá pra saber mais o que ocorreu").
 import '@/test/account/storage-shim'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
@@ -148,7 +149,7 @@ describe('a página', () => {
     expect(tab('Falharam')).toHaveTextContent('Falharam0')
   })
 
-  it('Falharam: o motivo, "Tentar de novo" abre a janela com o que foi pedido e tira da lista', () => {
+  it('Falharam: o motivo, "Tentar de novo" abre a janela com o que foi pedido e a falha desce para Dispensadas', () => {
     setJobs([FAILED])
     renderAt()
     fireEvent.click(tab('Falharam'))
@@ -157,9 +158,10 @@ describe('a página', () => {
     expect(row).toHaveTextContent('O modelo não respondeu')
     fireEvent.click(within(row).getByRole('button', { name: 'Tentar de novo' }))
     expect(useUiStore.getState().overlay).toEqual(RETRY)
-    expect(useGenerationsStore.getState().items).toEqual([])
+    expect(useGenerationsStore.getState().items).toEqual([expect.objectContaining({ id: 'fail-exp', state: 'dismissed', error: 'O modelo não respondeu' })])
     expect(useJobsStore.getState().jobs).toEqual([])
     expect(tab('Falharam')).toHaveTextContent('Falharam0')
+    expect(rowOf('Dispensadas', 'Derivadas pela definição')).toHaveTextContent('O modelo não respondeu')
   })
 
   it('a aba fica no endereço: um link para ?aba=falharam abre em Falharam', () => {
@@ -177,14 +179,30 @@ describe('a página', () => {
     expect(rowOf('Falharam', 'Derivadas pela definição')).toHaveTextContent('O modelo não respondeu')
   })
 
-  it('Falharam: "Dispensar" tira da lista', () => {
+  it('Falharam: "Dispensar" tira de Falharam e deixa em Dispensadas, com o motivo e quando falhou', () => {
     setJobs([FAILED])
     renderAt()
     fireEvent.click(tab('Falharam'))
     fireEvent.click(within(rowOf('Falharam', 'Derivadas pela definição')).getByRole('button', { name: 'Dispensar' }))
     expect(screen.queryByRole('table', { name: 'Falharam' })).toBeNull()
-    expect(useGenerationsStore.getState().items).toEqual([])
+    expect(tab('Falharam')).toHaveTextContent('Falharam0')
+    const row = rowOf('Dispensadas', 'Derivadas pela definição')
+    expect(row).toHaveTextContent('Explicação')
+    expect(row).toHaveTextContent('O modelo não respondeu')
+    expect(row).toHaveTextContent(/Hoje, \d\d:\d\d/)
+    expect(within(row).queryByRole('button')).toBeNull()
     expect(useJobsStore.getState().jobs).toEqual([])
+    // no red dot, and nothing of it under "Gerando"
+    expect(within(sideBar().getByRole('button', { name: /^Gerações/ })).queryByTitle('Uma geração falhou')).toBeNull()
+    fireEvent.click(tab('Gerando'))
+    expect(screen.queryByRole('table', { name: 'Falharam' })).toBeNull()
+    expect(screen.queryByRole('table', { name: 'Dispensadas' })).toBeNull()
+  })
+
+  it('"Tentar de novo" na própria nota (a falha sai de Tarefas) também deixa a falha em Dispensadas', () => {
+    setJobs([FAILED])
+    act(() => useJobsStore.getState().dismiss('fail-exp'))
+    expect(useGenerationsStore.getState().items).toEqual([expect.objectContaining({ id: 'fail-exp', state: 'dismissed', error: 'O modelo não respondeu' })])
   })
 
   it('uma nota que falhou ao escrever, sem janela guardada: "Tentar de novo" abre a escolha de modelo dela', () => {
@@ -257,7 +275,7 @@ describe('guardada na conta, neste aparelho', () => {
     expect(kept).toMatchObject({ id: 'fail-exp', state: 'failed', error: 'O modelo não respondeu', title: FAILED.title, fileId: 'derivadas', retry: RETRY })
     store.getState().retry('fail-exp')
     expect(ui.getState().overlay).toEqual(RETRY)
-    expect(store.getState().items).toEqual([])
+    expect(store.getState().items).toEqual([expect.objectContaining({ id: 'fail-exp', state: 'dismissed' })])
   })
 
   it('o que estava gerando quando a aba fechou vira falha: "A aba fechou antes de terminar"', async () => {
@@ -272,11 +290,25 @@ describe('guardada na conta, neste aparelho', () => {
     expect(store.getState().items).toEqual([expect.objectContaining({ id: 'done-map', state: 'ready', fileId: 'limites', open: MAP_READY.open })])
   })
 
-  it('"Dispensar" não volta ao recarregar', async () => {
+  it('a dispensada continua dispensada ao recarregar, com o motivo', async () => {
     setJobs([FAILED])
     act(() => useGenerationsStore.getState().dismiss('fail-exp'))
     const { store } = await reload()
-    expect(store.getState().items).toEqual([])
+    expect(store.getState().items).toEqual([expect.objectContaining({ id: 'fail-exp', state: 'dismissed', error: 'O modelo não respondeu', title: FAILED.title })])
+  })
+
+  it('as dispensadas: só as dos últimos 30 dias', async () => {
+    const day = 24 * 60 * 60 * 1000
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() - 31 * day)
+    setJobs([{ ...FAILED, id: 'velha' }])
+    act(() => useGenerationsStore.getState().dismiss('velha'))
+    vi.setSystemTime(Date.now() + 11 * day)
+    setJobs([{ ...FAILED, id: 'recente' }])
+    act(() => useGenerationsStore.getState().dismiss('recente'))
+    vi.useRealTimers()
+    const { store } = await reload()
+    expect(store.getState().items.map(item => [item.id, item.state])).toEqual([['recente', 'dismissed']])
   })
 
   it('uma janela que não cabe no aparelho (um arquivo escolhido) não é guardada; a falha fica, sem ela', async () => {
