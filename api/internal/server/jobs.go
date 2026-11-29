@@ -56,16 +56,16 @@ type JobStart struct {
 }
 
 type jobRow struct {
-	ID, UserID, Call, Kind, Title, State, Scope       string
-	FileID, Stage, EtaAt, EtaBasis                    *string
-	LastProgressAt, LastProgress                      *string
-	StalledSince, Error, ErrorCode                    *string
-	DeviceID, StartedAt, FinishedAt                   *string
-	TempUploadID, ResultExpiresAt, ResultAckedAt      *string
-	Fraction                                          *float64
-	Request, Result                                   json.RawMessage
-	Attempt                                           int
-	CreatedAt                                         string
+	ID, UserID, Call, Kind, Title, State, Scope  string
+	FileID, Stage, EtaAt, EtaBasis               *string
+	LastProgressAt, LastProgress                 *string
+	StalledSince, Error, ErrorCode               *string
+	DeviceID, StartedAt, FinishedAt              *string
+	TempUploadID, ResultExpiresAt, ResultAckedAt *string
+	Fraction                                     *float64
+	Request, Result                              json.RawMessage
+	Attempt                                      int
+	CreatedAt                                    string
 }
 
 const jobColumns = `id, user_id, call, kind, file_id, title, COALESCE(scope, 'account'), temp_upload_id, result_expires_at, result_acked_at, request, state, stage, fraction, eta_at, eta_basis, last_progress_at, last_progress, stalled_since, result, error, error_code, attempt, device_id, created_at, started_at, finished_at`
