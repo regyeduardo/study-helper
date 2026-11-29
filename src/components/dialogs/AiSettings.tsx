@@ -2,6 +2,7 @@ import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, 
 import { createPortal } from 'react-dom'
 
 import type { AiConfig, AiProvider, AiProviderId, AiStep, AiUse } from '@/types/domain'
+import type { RecommendedFallback } from '@/controllers/api.controller'
 import { RecommendationsTab } from '@/components/dialogs/RecommendationsTab'
 import { Icon } from '@/components/ui/Icon'
 import { type CatalogModel, fetchModelList, type ModelPrice, ReadError } from '@/controllers/models.controller'
@@ -40,6 +41,8 @@ export interface AiConfigSourceValue {
   save(next: AiConfig): void
   /** The providers with a key on the server; only them can be added. */
   available: string[]
+  /** Built-in recommended fallback ladder per use, filtered by active server providers (spec 009). */
+  recommendedFallbacks?: Record<string, RecommendedFallback[]>
 }
 
 export const AiConfigSource = createContext<AiConfigSourceValue | null>(null)
@@ -826,6 +829,7 @@ function TestButton({ busy, onClick }: { busy: boolean; onClick(): void }) {
 }
 
 function DefaultsTab({ config, save }: { config: AiConfig; save(next: AiConfig): void }) {
+  const appMode = useAppMode()
   const live = useModelsStore(state => state.live)
   const probes = useModelsStore(state => state.probes)
   const read = useModelsStore(state => state.read)
@@ -849,11 +853,25 @@ function DefaultsTab({ config, save }: { config: AiConfig; save(next: AiConfig):
     const next = { ...config[box] } as Record<string, string>
     if (value) next[id] = value
     else delete next[id]
-    save({ ...config, [box]: next })
+    let nextFallbacks = config.fallbacks
+    if (box === 'defaults' && value && config.fallbacks?.[id as AiUse]?.includes(value)) {
+      const cleaned = config.fallbacks[id as AiUse]!.filter(uid => uid !== value)
+      nextFallbacks = { ...config.fallbacks }
+      if (cleaned.length) nextFallbacks[id as AiUse] = cleaned
+      else delete nextFallbacks[id as AiUse]
+    }
+    save({ ...config, [box]: next, ...(nextFallbacks ? { fallbacks: nextFallbacks } : {}) })
     const model = modelByUid(config, value)
     const state = model ? live[model.pid] : undefined
     const provider = model ? providerById(config, model.pid) : undefined
     if (provider && (!state || (state.state !== 'reading' && Date.now() - state.at > FRESH_MS))) void read(provider, false)
+  }
+
+  const updateFallbacks = (useId: AiUse, list: string[]) => {
+    const nextFallbacks: Partial<Record<AiUse, string[]>> = { ...(config.fallbacks ?? {}) }
+    if (list.length) nextFallbacks[useId] = list
+    else delete nextFallbacks[useId]
+    save({ ...config, fallbacks: nextFallbacks })
   }
 
   const testMedia = (id: string | undefined, keys: ProbeKey[]) => {
@@ -963,6 +981,29 @@ function DefaultsTab({ config, save }: { config: AiConfig; save(next: AiConfig):
     const id = `use-${step ? 'step-' : ''}${use.id}`
     const value = (config[box] as Record<string, string | undefined>)[use.id]
     const current = modelByUid(config, value) ? value! : ''
+    const useKey = use.id as AiUse
+    const reserves = !step && appMode ? (config.fallbacks?.[useKey] ?? []).filter(uid => Boolean(modelByUid(config, uid)) && uid !== current) : []
+    const addableReserves = !step && appMode ? options.filter(uid => uid !== current && !reserves.includes(uid)) : []
+    const recommended = !step && appMode ? (appMode.recommendedFallbacks?.[use.id] ?? []) : []
+
+    const addReserve = (uid: string) => {
+      if (!uid || reserves.includes(uid) || reserves.length >= 5) return
+      updateFallbacks(useKey, [...reserves, uid])
+    }
+    const moveReserve = (index: number, delta: -1 | 1) => {
+      const target = index + delta
+      if (target < 0 || target >= reserves.length) return
+      const next = [...reserves]
+      ;[next[index], next[target]] = [next[target], next[index]]
+      updateFallbacks(useKey, next)
+    }
+    const removeReserve = (uid: string) => {
+      updateFallbacks(
+        useKey,
+        reserves.filter(item => item !== uid),
+      )
+    }
+
     return (
       <div key={use.id} className={`use${use.main ? ' main' : ''}`} data-use={use.id} data-step={step ? '1' : undefined}>
         <label htmlFor={id}>{use.label}</label>
@@ -976,6 +1017,62 @@ function DefaultsTab({ config, save }: { config: AiConfig; save(next: AiConfig):
         </select>
         <div className="hint" aria-live="polite">
           {kids}
+          {!step && appMode && (reserves.length > 0 || addableReserves.length > 0 || recommended.length > 0) && (
+            <div className={`ias-fallbacks${reserves.length === 0 ? ' is-auto' : ''}`} data-fallbacks-use={use.id}>
+              <div className="ias-fb-head">
+                <span className="ias-fb-label">Modelos de reserva</span>
+                {reserves.length === 0 && <span className="ias-fb-auto">Automático (escada recomendada do app)</span>}
+              </div>
+              {reserves.length > 0 ? (
+                <ol className="ias-fb-list" aria-label={`Modelos de reserva de ${use.label}`}>
+                  {reserves.map((uid, index) => (
+                    <li key={uid} className="ias-fb-item">
+                      <span className="ias-fb-rank">{index + 1}º</span>
+                      <span className="ias-fb-name">{optionLabel(uid)}</span>
+                      <span className="ias-fb-actions">
+                        <button type="button" className="btn quiet ias-fb-btn" aria-label={`Subir reserva ${optionLabel(uid)}`} disabled={index === 0} onClick={() => moveReserve(index, -1)}>
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="btn quiet ias-fb-btn"
+                          aria-label={`Descer reserva ${optionLabel(uid)}`}
+                          disabled={index === reserves.length - 1}
+                          onClick={() => moveReserve(index, 1)}
+                        >
+                          ↓
+                        </button>
+                        <button type="button" className="btn quiet ias-fb-btn" aria-label={`Remover reserva ${optionLabel(uid)}`} onClick={() => removeReserve(uid)}>
+                          ×
+                        </button>
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                recommended.length > 0 && (
+                  <small className="ias-fb-rec">
+                    Escada padrão: {recommended.map(item => item.name).join(' → ')}
+                  </small>
+                )
+              )}
+              {reserves.length < 5 && addableReserves.length > 0 && (
+                <select
+                  className="input ias-fb-add"
+                  aria-label={`Adicionar modelo de reserva para ${use.label}`}
+                  value=""
+                  onChange={event => addReserve(event.target.value)}
+                >
+                  <option value="">+ Adicionar modelo de reserva…</option>
+                  {addableReserves.map(uid => (
+                    <option key={uid} value={uid}>
+                      {optionLabel(uid)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
         </div>
       </div>
     )

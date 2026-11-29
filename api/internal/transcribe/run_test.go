@@ -91,6 +91,7 @@ func (f *fake) server(t *testing.T) *httptest.Server {
 				value, _ := io.ReadAll(part)
 				fields[part.FormName()] = string(value)
 			}
+			_, _ = io.Copy(io.Discard, r.Body)
 			f.mu.Lock()
 			f.whisper[name]++
 			first := f.whisper[name] == 1
@@ -107,6 +108,7 @@ func (f *fake) server(t *testing.T) *httptest.Server {
 		case strings.HasSuffix(r.URL.Path, "/api/v1/chat/completions"):
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, _ = io.Copy(io.Discard, r.Body)
 			f.mu.Lock()
 			f.listened = append(f.listened, body)
 			f.mu.Unlock()

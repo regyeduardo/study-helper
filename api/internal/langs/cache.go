@@ -51,6 +51,8 @@ type ItemCache struct {
 
 var errNoCache = errors.New("no cache")
 
+const cacheConcurrency = 6
+
 func itemKey(code, id string) string { return "lang/items/" + code + "/" + id + ".json" }
 func indexKey(code string) string    { return "lang/items/" + code + "/index.json" }
 
@@ -75,6 +77,50 @@ func (c *ItemCache) Get(ctx context.Context, code, id string) (CachedItem, error
 	var item CachedItem
 	err := c.read(ctx, itemKey(code, id), &item)
 	return item, err
+}
+
+// GetMany reads multiple ready items concurrently (bounded concurrency = 6).
+// Items missing from the cache are simply omitted from the returned map.
+func (c *ItemCache) GetMany(ctx context.Context, code string, ids []string) (map[string]CachedItem, error) {
+	if c == nil || c.Blobs == nil {
+		return nil, errNoCache
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	out := make(map[string]CachedItem, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	workers := min(cacheConcurrency, len(unique))
+	jobs := make(chan string, len(unique))
+	for _, id := range unique {
+		jobs <- id
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				if stored, err := c.Get(ctx, code, id); err == nil {
+					mu.Lock()
+					out[id] = stored
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out, nil
 }
 
 // Index is every ready item of the language.
@@ -114,6 +160,103 @@ func (c *ItemCache) Put(ctx context.Context, code string, item CachedItem) error
 	sort.Slice(index, func(a, b int) bool { return index[a].ID < index[b].ID })
 	rawIndex, _ := json.Marshal(index)
 	return c.Blobs.Put(ctx, indexKey(code), rawIndex, "application/json", nil)
+}
+
+// PutMany stores new items concurrently (bounded concurrency = 6), skipping items already present in the index
+// without per-item Get calls, and commits index.json once under c.mu.Lock().
+func (c *ItemCache) PutMany(ctx context.Context, code string, items []CachedItem) error {
+	if c == nil || c.Blobs == nil {
+		return errNoCache
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	existing := c.Index(ctx, code)
+	present := make(map[string]bool, len(existing))
+	for _, entry := range existing {
+		present[entry.ID] = true
+	}
+	type pending struct {
+		item CachedItem
+		raw  []byte
+	}
+	toWrite := make([]pending, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if item.ID == "" || present[item.ID] || seen[item.ID] {
+			continue
+		}
+		raw, err := json.Marshal(item)
+		if err != nil {
+			return err
+		}
+		seen[item.ID] = true
+		toWrite = append(toWrite, pending{item: item, raw: raw})
+	}
+	if len(toWrite) == 0 {
+		return nil
+	}
+
+	workers := min(cacheConcurrency, len(toWrite))
+	jobs := make(chan pending, len(toWrite))
+	for _, p := range toWrite {
+		jobs <- p
+	}
+	close(jobs)
+
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		uploaded = make([]CachedItem, 0, len(toWrite))
+		firstErr error
+	)
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for p := range jobs {
+				if err := c.Blobs.Put(ctx, itemKey(code, p.item.ID), p.raw, "application/json", nil); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					continue
+				}
+				mu.Lock()
+				uploaded = append(uploaded, p.item)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(uploaded) == 0 {
+		return firstErr
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	index := c.Index(ctx, code)
+	byID := make(map[string]int, len(index))
+	for n := range index {
+		byID[index[n].ID] = n
+	}
+	for _, item := range uploaded {
+		line := ReadyItem{ID: item.ID, Label: item.Item.Label, Kind: item.Item.Kind, Word: item.Item.Word}
+		if pos, ok := byID[item.ID]; ok {
+			index[pos] = line
+		} else {
+			byID[item.ID] = len(index)
+			index = append(index, line)
+		}
+	}
+	sort.Slice(index, func(a, b int) bool { return index[a].ID < index[b].ID })
+	rawIndex, _ := json.Marshal(index)
+	if err := c.Blobs.Put(ctx, indexKey(code), rawIndex, "application/json", nil); err != nil {
+		return err
+	}
+	return firstErr
 }
 
 // inPiece are the ready items whose words are all in the piece (only those go to the AI).

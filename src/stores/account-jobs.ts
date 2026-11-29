@@ -2,6 +2,7 @@ import { create } from 'zustand'
 
 import { type AccountJob, ackJob, cancelJob, createJob, dismissJob, getJob, listJobs, retryJob } from '@/controllers/jobs.controller'
 import { OFFLINE_APP_ON_MESSAGE } from '@/lib/generation/account-routing'
+import type { Wait } from '@/lib/wait'
 import type { Job } from '@/stores/jobs'
 
 /**
@@ -102,7 +103,7 @@ export function writingJob(jobs: AccountJob[], fileId: string): AccountJob | nul
   return jobs.find(job => (job.state === 'queued' || job.state === 'running') && ((WRITES_ITSELF.has(job.call) && job.fileId === fileId) || job.result === fileId)) ?? null
 }
 
-/** An account job in the shape of a job made here, for the same progress and failure on the note's page. */
+/** An account job in the shape of a job made here, preserving full Constitution IV wait metadata. */
 export function asNoteJob(job: AccountJob, kind: Job['kind']): Job {
   const queued = job.state === 'queued'
   return {
@@ -115,6 +116,32 @@ export function asNoteJob(job: AccountJob, kind: Job['kind']): Job {
     fraction: queued ? null : job.fraction,
     error: job.state === 'failed' ? (job.error ?? 'Não terminou na conta.') : null,
     startedAt: Date.parse(job.startedAt ?? job.createdAt),
+    etaAt: queued ? null : job.etaAt,
+    etaBasis: queued ? null : job.etaBasis,
+    lastProgress: queued ? null : job.lastProgress,
+    lastProgressAt: queued ? null : job.lastProgressAt,
+    stalledSince: queued ? null : job.stalledSince,
+  }
+}
+
+/** Converts a note Job (local or server-backed) into a Constitution IV Wait object for <WaitStatus>. */
+export function waitOfNoteJob(job: Job): Wait {
+  const startedAt = Number.isFinite(job.startedAt) ? job.startedAt : Date.now()
+  const percent = job.fraction === null ? undefined : Math.round(job.fraction * 100)
+  const lastAt = job.lastProgressAt ? Date.parse(job.lastProgressAt) : undefined
+  const etaAt = job.etaAt ? Date.parse(job.etaAt) : undefined
+  const stalledSince = job.stalledSince ? Date.parse(job.stalledSince) : undefined
+  return {
+    what: job.message || job.title,
+    unit: percent === undefined ? undefined : '%',
+    ...(percent === undefined ? {} : { total: 100, done: percent }),
+    startedAt,
+    lastProgressAt: lastAt && Number.isFinite(lastAt) ? lastAt : startedAt,
+    lastProgress: job.lastProgress ?? undefined,
+    normalStepMs: 3 * 60_000,
+    paces: [],
+    ...(etaAt && Number.isFinite(etaAt) ? { etaAt, etaBasis: job.etaBasis ?? 'parts' } : {}),
+    ...(stalledSince && Number.isFinite(stalledSince) ? { stalledSince } : {}),
   }
 }
 

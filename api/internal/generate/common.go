@@ -16,22 +16,9 @@ const chunkOverlap = 800
 // InstructionHead marks the "Instrução extra para a IA" at the end of what the model reads (src/lib/generation/instruction.ts).
 const InstructionHead = "## Instrução de quem pediu (siga com prioridade, sem inventar nada)"
 
-// Chunks are the pieces of a long text, as the browser cuts them (transcriptChunks), counted in letters as JavaScript counts them.
+// Chunks splits long text along natural boundaries (headings, turns, paragraphs, code/tables intact).
 func Chunks(text string) []string {
-	runes := []rune(text)
-	if len(runes) <= chunkChars {
-		return []string{text}
-	}
-	pieces := []string{}
-	for start := 0; start < len(runes); {
-		end := min(start+chunkChars, len(runes))
-		pieces = append(pieces, string(runes[start:end]))
-		if end == len(runes) {
-			break
-		}
-		start = end - chunkOverlap
-	}
-	return pieces
+	return SplitNatural(text, DefaultSplitOptions())
 }
 
 // WithInstruction is the request with the instruction of whoever asked below it; an empty one leaves it as it was.
@@ -61,13 +48,19 @@ const namePrompt = `Você dá nome a um material de estudo feito a partir de uma
 var kindLabels = map[string]string{"mapa": "mapa mental", "cartoes": "cartões de memorização", "tutor": "conversa com o tutor"}
 
 // NameArtifact is a short, specific name for an artifact from its own content (src/lib/generation/artifact-name.ts); "" when the AI
-// fails or has none.
+// fails or has none. Uses 512 tokens + minimal reasoning + low temperature so reasoning models never return empty.
 func NameArtifact(ctx context.Context, chat Chat, content, kind, instruction string) (string, error) {
 	opening := Chunks(strings.TrimSpace(content))[0]
 	if opening == "" {
 		return "", nil
 	}
-	answer, err := chat(ctx, WithInstruction("Tipo: "+kindLabels[kind]+"\n\nConteúdo:\n"+opening, instruction), namePrompt, 200)
+	callCtx := WithCallProfile(ctx, CallProfile{
+		Stage:           "artifact_name",
+		Temperature:     floatPtr(0.15),
+		ReasoningEffort: "none",
+		JSONMode:        true,
+	})
+	answer, err := chat(callCtx, WithInstruction("Tipo: "+kindLabels[kind]+"\n\nConteúdo:\n"+opening, instruction), namePrompt, 512)
 	if err != nil {
 		if cancelled(ctx, err) {
 			return "", err

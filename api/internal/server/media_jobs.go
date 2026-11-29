@@ -223,7 +223,16 @@ func (srv *Server) transcribedFirst(ctx context.Context, start JobStart, ask *he
 
 // chatHeard asks the session's model with the parts (the audio and the texts), counting what it took as the session's other calls.
 func (s *genSession) chatHeard(ctx context.Context, cfg transcribe.Config, parts []transcribe.ContentPart, system string, maxTokens int) (string, error) {
+	started := time.Now()
 	text, usage, err := cfg.MeasuredParts(s.provider, s.model)(ctx, parts, system, transcribe.AskOptions{MaxTokens: maxTokens})
+	usage.Provider = s.provider
+	usage.Model = s.model
+	if usage.DurationMs == 0 {
+		usage.DurationMs = time.Since(started).Milliseconds()
+	}
+	if s.srv != nil {
+		s.srv.metrics.RecordUsage(withStage(ctx, "write_heard"), usage, fallbackInfo{}, nil, err)
+	}
 	if err != nil {
 		return "", err
 	}

@@ -160,6 +160,12 @@ func (c Config) TakesNoVideo(ctx context.Context, provider, model string) bool {
 	if provider != "openrouter" {
 		return false
 	}
+	if c.Catalog != nil {
+		capInfo := c.Catalog.Lookup(ctx, provider, model)
+		if capInfo.SupportsVideo != nil {
+			return !*capInfo.SupportsVideo
+		}
+	}
 	c = c.withDefaults()
 	ctx, cancel := context.WithTimeout(ctx, catalogTimeout)
 	defer cancel()

@@ -217,7 +217,7 @@ func (srv *Server) moveItemAppToDrive(ctx context.Context, userID, refresh strin
 		}
 		ref.TextID = id
 	}
-	if idx := srv.readPart(ctx, userID, row, "screen-index"); idx != "" {
+	if idx := srv.readPart(ctx, userID, row, screenIndexPart); idx != "" {
 		if id, err := srv.drive.SaveScreenIndex(ctx, userID, refresh, row.ID, []byte(idx)); err == nil {
 			ref.ScreenIndexID = id
 		}

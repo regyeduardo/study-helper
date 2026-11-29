@@ -8,13 +8,48 @@ import (
 	"strings"
 )
 
-// The diagrams of the app (src/lib/generation/mermaid.ts): the AI gives the data, the Mermaid code is written here.
+// The diagrams of the app (src/lib/generation/mermaid.ts + Spec 009 fixes):
+// the AI gives structured data, and valid Mermaid code is generated deterministically here.
 
 var (
 	flowchartShapes = map[string][2]string{"rounded": {"(", ")"}, "stadium": {"([", "])"}, "diam": {"{", "}"}, "circle": {"((", "))"}, "cyl": {"[(", ")]"}, "hex": {"{{", "}}"}, "parallelogram": {"[/", "/]"}}
 	linkStyles      = map[string]string{"dotted": "-.->", "thick": "==>", "invisible": "~~~"}
 	sequenceArrows  = map[string]string{"solid": "->>", "dashed": "-->>", "dotted": "-x", "async": "-)"}
 	classRelations  = map[string]string{"inheritance": "--|>", "composition": "--*", "aggregation": "--o", "association": "-->"}
+	erCardinalities = map[string]bool{
+		"||--||": true, "||--o|": true, "||--|{": true, "||--o{": true,
+		"|o--||": true, "|o--o|": true, "|o--|{": true, "|o--o{": true,
+		"}|--||": true, "}|--o|": true, "}|--|{": true, "}|--o{": true,
+		"}o--||": true, "}o--o|": true, "}o--|{": true, "}o--o{": true,
+		"||..||": true, "||..o{": true, "}o..o{": true, "}|..|{": true,
+	}
+	mermaidReserved = map[string]bool{
+		"end":       true,
+		"subgraph":  true,
+		"graph":     true,
+		"flowchart": true,
+		"class":     true,
+		"state":     true,
+		"click":     true,
+		"style":     true,
+		"direction": true,
+		"linkstyle": true,
+		"classdef":  true,
+	}
+	labelReplacer = strings.NewReplacer(
+		"\r\n", " ",
+		"\n", " ",
+		"\r", " ",
+		"[", " ",
+		"]", " ",
+		"{", " ",
+		"}", " ",
+		"|", " ",
+		";", ",",
+		`"`, "'",
+		"(", " ",
+		")", " ",
+	)
 )
 
 // DiagramError is data the diagram cannot be drawn from.
@@ -72,18 +107,88 @@ func or(value, fallback any) any {
 	return fallback
 }
 
+// dataList extracts only non-nil map objects from a JSON array, skipping non-object entries.
 func dataList(value any) []map[string]any {
 	list, _ := value.([]any)
 	out := make([]map[string]any, 0, len(list))
 	for _, item := range list {
-		row, _ := item.(map[string]any)
+		row, ok := item.(map[string]any)
+		if !ok || row == nil {
+			continue
+		}
 		out = append(out, row)
 	}
 	return out
 }
 
+func foldLatinRune(r rune) rune {
+	switch r {
+	case 'á', 'à', 'â', 'ã', 'ä', 'å':
+		return 'a'
+	case 'Á', 'À', 'Â', 'Ã', 'Ä', 'Å':
+		return 'A'
+	case 'é', 'è', 'ê', 'ë':
+		return 'e'
+	case 'É', 'È', 'Ê', 'Ë':
+		return 'E'
+	case 'í', 'ì', 'î', 'ï':
+		return 'i'
+	case 'Í', 'Ì', 'Î', 'Ï':
+		return 'I'
+	case 'ó', 'ò', 'ô', 'õ', 'ö', 'ø':
+		return 'o'
+	case 'Ó', 'Ò', 'Ô', 'Õ', 'Ö', 'Ø':
+		return 'O'
+	case 'ú', 'ù', 'û', 'ü':
+		return 'u'
+	case 'Ú', 'Ù', 'Û', 'Ü':
+		return 'U'
+	case 'ç':
+		return 'c'
+	case 'Ç':
+		return 'C'
+	case 'ñ':
+		return 'n'
+	case 'Ñ':
+		return 'N'
+	case 'ý', 'ÿ':
+		return 'y'
+	case 'Ý', 'Ÿ':
+		return 'Y'
+	default:
+		return r
+	}
+}
+
+// sanitizeID normalizes accents, spaces, and punctuation to [a-zA-Z0-9_] and prefixes
+// reserved Mermaid keywords (end, subgraph, graph, flowchart, class, state, click, style, ...) with n_.
+func sanitizeID(raw string) string {
+	var b strings.Builder
+	prevUnderscore := false
+	for _, r := range strings.TrimSpace(raw) {
+		r = foldLatinRune(r)
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevUnderscore = false
+		} else if b.Len() > 0 && !prevUnderscore {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return ""
+	}
+	if mermaidReserved[strings.ToLower(out)] {
+		return "n_" + out
+	}
+	return out
+}
+
+// cleanLabel removes/escapes characters that break Mermaid label parsing (\n, [, ], {, }, |, ;, ", (, )).
 func cleanLabel(value any) string {
-	return strings.TrimSpace(strings.NewReplacer("(", " ", ")", " ", `"`, "'").Replace(jsText(value)))
+	replaced := labelReplacer.Replace(jsText(value))
+	return strings.Join(strings.Fields(replaced), " ")
 }
 
 func oneOf(value string, allowed []string, fallback string) string {
@@ -95,24 +200,30 @@ func oneOf(value string, allowed []string, fallback string) string {
 	return fallback
 }
 
-func flowchartNode(node map[string]any) (string, error) {
-	id := strings.TrimSpace(jsText(node["id"]))
-	if id == "" {
+func flowchartNodeWithPrefix(node map[string]any, prefix string) (string, error) {
+	rawID := strings.TrimSpace(jsText(node["id"]))
+	cleanID := sanitizeID(rawID)
+	if cleanID == "" {
 		return "", diagramError("nó de flowchart sem id")
 	}
+	id := prefix + cleanID
 	shape, ok := flowchartShapes[strings.ToLower(jsText(node["shape"]))]
 	if !ok {
 		shape = [2]string{"[", "]"}
 	}
-	return id + shape[0] + `"` + cleanLabel(or(node["text"], id)) + `"` + shape[1], nil
+	return id + shape[0] + `"` + cleanLabel(or(node["text"], rawID)) + `"` + shape[1], nil
 }
 
 func flowchartLink(link map[string]any, prefix string) (string, error) {
-	source := prefix + strings.TrimSpace(jsText(link["from"]))
-	target := prefix + strings.TrimSpace(jsText(link["to"]))
-	if strings.TrimSpace(source) == "" || strings.TrimSpace(target) == "" {
+	rawFrom := strings.TrimSpace(jsText(link["from"]))
+	rawTo := strings.TrimSpace(jsText(link["to"]))
+	fromID := sanitizeID(rawFrom)
+	toID := sanitizeID(rawTo)
+	if fromID == "" || toID == "" {
 		return "", diagramError("ligação de flowchart sem origem ou destino")
 	}
+	source := prefix + fromID
+	target := prefix + toID
 	arrow := "-->"
 	if strings.ToLower(jsText(link["head"])) == "none" {
 		arrow = "---"
@@ -125,23 +236,28 @@ func flowchartLink(link map[string]any, prefix string) (string, error) {
 	return source + " " + arrow + " " + target, nil
 }
 
+func hasSubgraphNodes(subgraphs []map[string]any) bool {
+	for _, sg := range subgraphs {
+		if len(dataList(sg["nodes"])) > 0 {
+			return true
+		}
+		if hasSubgraphNodes(dataList(sg["children"])) {
+			return true
+		}
+	}
+	return false
+}
+
 func flowchartSubgraph(subgraph map[string]any, parentPrefix string) ([]string, error) {
-	id := strings.TrimSpace(jsText(subgraph["id"]))
-	if id == "" {
+	rawID := strings.TrimSpace(jsText(subgraph["id"]))
+	sgID := sanitizeID(rawID)
+	if sgID == "" {
 		return nil, diagramError("subgraph sem id")
 	}
-	prefix := parentPrefix + id + "_"
-	lines := []string{"subgraph " + id + "[" + cleanLabel(or(subgraph["title"], id)) + "]"}
+	prefix := parentPrefix + sgID + "_"
+	lines := []string{"subgraph " + sgID + `["` + cleanLabel(or(subgraph["title"], rawID)) + `"]`}
 	for _, node := range dataList(subgraph["nodes"]) {
-		if node == nil {
-			return nil, diagramError("nó de subgraph precisa ser um objeto")
-		}
-		copied := map[string]any{}
-		for key, value := range node {
-			copied[key] = value
-		}
-		copied["id"] = prefix + jsText(node["id"])
-		line, err := flowchartNode(copied)
+		line, err := flowchartNodeWithPrefix(node, prefix)
 		if err != nil {
 			return nil, err
 		}
@@ -166,13 +282,14 @@ func flowchartSubgraph(subgraph map[string]any, parentPrefix string) ([]string, 
 
 func flowchart(data map[string]any) (string, error) {
 	nodes := dataList(data["nodes"])
-	if len(nodes) == 0 {
+	subgraphs := dataList(data["subgraphs"])
+	if len(nodes) == 0 && !hasSubgraphNodes(subgraphs) {
 		return "", diagramError("flowchart sem nós")
 	}
 	direction := oneOf(strings.ToUpper(jsText(or(data["direction"], "TD"))), []string{"TD", "TB", "LR", "RL", "BT"}, "TD")
 	lines := []string{"flowchart " + direction}
 	for _, node := range nodes {
-		line, err := flowchartNode(node)
+		line, err := flowchartNodeWithPrefix(node, "")
 		if err != nil {
 			return "", err
 		}
@@ -185,7 +302,7 @@ func flowchart(data map[string]any) (string, error) {
 		}
 		lines = append(lines, line)
 	}
-	for _, subgraph := range dataList(data["subgraphs"]) {
+	for _, subgraph := range subgraphs {
 		more, err := flowchartSubgraph(subgraph, "")
 		if err != nil {
 			return "", err
@@ -205,7 +322,8 @@ func sequence(data map[string]any) (string, error) {
 		lines = append(lines, "    autonumber")
 	}
 	for _, actor := range actors {
-		id := strings.TrimSpace(jsText(actor["id"]))
+		rawID := strings.TrimSpace(jsText(actor["id"]))
+		id := sanitizeID(rawID)
 		if id == "" {
 			return "", diagramError("ator de sequence sem id")
 		}
@@ -213,14 +331,17 @@ func sequence(data map[string]any) (string, error) {
 		if strings.ToLower(jsText(actor["type"])) == "actor" {
 			keyword = "actor"
 		}
-		if name := actor["name"]; truthy(name) && name != id {
+		if name := actor["name"]; truthy(name) && jsText(name) != id {
 			lines = append(lines, "    "+keyword+" "+id+" as "+cleanLabel(name))
+		} else if rawID != id {
+			lines = append(lines, "    "+keyword+" "+id+" as "+cleanLabel(rawID))
 		} else {
 			lines = append(lines, "    "+keyword+" "+id)
 		}
 	}
 	for _, message := range dataList(data["messages"]) {
-		source, target := strings.TrimSpace(jsText(message["from"])), strings.TrimSpace(jsText(message["to"]))
+		source := sanitizeID(strings.TrimSpace(jsText(message["from"])))
+		target := sanitizeID(strings.TrimSpace(jsText(message["to"])))
 		if source == "" || target == "" {
 			return "", diagramError("mensagem de sequence sem origem ou destino")
 		}
@@ -241,26 +362,26 @@ func classDiagram(data map[string]any) (string, error) {
 	direction := oneOf(strings.ToUpper(jsText(or(data["direction"], "TB"))), []string{"TB", "LR", "RL", "BT"}, "TB")
 	lines := []string{"classDiagram", "direction " + direction}
 	for _, item := range classes {
-		name := strings.TrimSpace(jsText(item["name"]))
+		name := sanitizeID(strings.TrimSpace(jsText(item["name"])))
 		if name == "" {
 			return "", diagramError("classe sem nome")
 		}
 		body := []string{}
 		for _, member := range dataList(item["members"]) {
 			visibility := jsText(or(jsText(member["visibility"]), "+"))
-			body = append(body, strings.TrimRight("    "+visibility+jsText(member["type"])+" "+jsText(member["name"]), " \t\n"))
+			body = append(body, strings.TrimRight("    "+visibility+cleanLabel(member["type"])+" "+cleanLabel(member["name"]), " \t\n"))
 		}
 		for _, method := range dataList(item["methods"]) {
 			visibility := jsText(or(jsText(method["visibility"]), "+"))
 			params := []string{}
 			for _, param := range dataList(method["parameters"]) {
-				params = append(params, strings.TrimSpace(jsText(param["type"])+" "+jsText(param["name"])))
+				params = append(params, strings.TrimSpace(cleanLabel(param["type"])+" "+cleanLabel(param["name"])))
 			}
-			returns := jsText(method["return_type"])
+			returns := cleanLabel(method["return_type"])
 			if returns != "" {
 				returns = " " + returns
 			}
-			body = append(body, "    "+visibility+jsText(method["name"])+"("+strings.Join(params, ", ")+")"+returns)
+			body = append(body, "    "+visibility+cleanLabel(method["name"])+"("+strings.Join(params, ", ")+")"+returns)
 		}
 		if len(body) > 0 {
 			lines = append(append(append(lines, "class "+name+" {"), body...), "}")
@@ -269,7 +390,8 @@ func classDiagram(data map[string]any) (string, error) {
 		}
 	}
 	for _, relation := range dataList(data["relations"]) {
-		source, target := strings.TrimSpace(jsText(relation["from"])), strings.TrimSpace(jsText(relation["to"]))
+		source := sanitizeID(strings.TrimSpace(jsText(relation["from"])))
+		target := sanitizeID(strings.TrimSpace(jsText(relation["to"])))
 		if source == "" || target == "" {
 			return "", diagramError("relação de classe sem origem ou destino")
 		}
@@ -286,6 +408,14 @@ func classDiagram(data map[string]any) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
+func stateEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "[*]" {
+		return "[*]"
+	}
+	return sanitizeID(trimmed)
+}
+
 func stateDiagram(data map[string]any) (string, error) {
 	states := dataList(data["states"])
 	if len(states) == 0 {
@@ -294,20 +424,36 @@ func stateDiagram(data map[string]any) (string, error) {
 	lines := []string{"stateDiagram-v2"}
 	known := map[string]bool{}
 	for _, state := range states {
-		id := strings.TrimSpace(jsText(state["id"]))
+		rawID := strings.TrimSpace(jsText(state["id"]))
+		if rawID == "[*]" {
+			continue
+		}
+		id := sanitizeID(rawID)
 		if id == "" {
 			return "", diagramError("estado sem id")
 		}
 		known[id] = true
 		if truthy(state["description"]) {
 			lines = append(lines, "    "+id+" : "+cleanLabel(state["description"]))
+		} else if rawID != id {
+			lines = append(lines, "    "+id+" : "+cleanLabel(rawID))
 		} else {
 			lines = append(lines, "    "+id)
 		}
 	}
+	if len(known) == 0 {
+		return "", diagramError("state diagram sem estados válidos")
+	}
 	for _, transition := range dataList(data["transitions"]) {
-		source, target := strings.TrimSpace(jsText(transition["from"])), strings.TrimSpace(jsText(transition["to"]))
-		if !known[source] || !known[target] {
+		source := stateEndpoint(jsText(transition["from"]))
+		target := stateEndpoint(jsText(transition["to"]))
+		if source == "" || target == "" {
+			continue
+		}
+		if source == "[*]" && target == "[*]" {
+			continue
+		}
+		if (source != "[*]" && !known[source]) || (target != "[*]" && !known[target]) {
 			continue
 		}
 		if truthy(transition["description"]) {
@@ -315,6 +461,112 @@ func stateDiagram(data map[string]any) (string, error) {
 		} else {
 			lines = append(lines, "    "+source+" --> "+target)
 		}
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func erDiagram(data map[string]any) (string, error) {
+	entities := dataList(data["entities"])
+	relations := dataList(data["relations"])
+	if len(entities) == 0 && len(relations) == 0 {
+		return "", diagramError("er diagram sem entidades nem relações")
+	}
+	lines := []string{"erDiagram"}
+	for _, entity := range entities {
+		name := sanitizeID(strings.TrimSpace(jsText(entity["name"])))
+		if name == "" {
+			return "", diagramError("entidade de er sem nome")
+		}
+		attrs := dataList(entity["attributes"])
+		if len(attrs) == 0 {
+			lines = append(lines, "    "+name)
+			continue
+		}
+		lines = append(lines, "    "+name+" {")
+		for _, attr := range attrs {
+			aType := sanitizeID(jsText(or(attr["type"], "string")))
+			aName := sanitizeID(jsText(attr["name"]))
+			if aName == "" {
+				continue
+			}
+			line := "        " + aType + " " + aName
+			key := strings.ToUpper(strings.TrimSpace(jsText(attr["key"])))
+			if key == "PK" || key == "FK" || key == "UK" {
+				line += " " + key
+			}
+			lines = append(lines, line)
+		}
+		lines = append(lines, "    }")
+	}
+	for _, rel := range relations {
+		source := sanitizeID(strings.TrimSpace(jsText(rel["from"])))
+		target := sanitizeID(strings.TrimSpace(jsText(rel["to"])))
+		if source == "" || target == "" {
+			return "", diagramError("relação de er sem origem ou destino")
+		}
+		card := strings.TrimSpace(jsText(rel["cardinality"]))
+		if !erCardinalities[card] {
+			card = "||--o{"
+		}
+		label := cleanLabel(or(rel["label"], "relaciona"))
+		lines = append(lines, "    "+source+" "+card+" "+target+` : "`+label+`"`)
+	}
+	return strings.Join(lines, "\n"), nil
+}
+
+func timelineDiagram(data map[string]any) (string, error) {
+	sections := dataList(data["sections"])
+	topEvents := dataList(data["events"])
+	if len(sections) == 0 && len(topEvents) == 0 {
+		return "", diagramError("timeline sem seções nem eventos")
+	}
+	lines := []string{"timeline"}
+	if truthy(data["title"]) {
+		lines = append(lines, "    title "+cleanLabel(data["title"]))
+	}
+	appendEvent := func(indent string, ev map[string]any) bool {
+		period := cleanLabel(ev["period"])
+		if period == "" {
+			return false
+		}
+		items := []string{}
+		if rawItems, ok := ev["items"].([]any); ok {
+			for _, it := range rawItems {
+				if cleaned := cleanLabel(it); cleaned != "" {
+					items = append(items, cleaned)
+				}
+			}
+		} else if truthy(ev["text"]) {
+			if cleaned := cleanLabel(ev["text"]); cleaned != "" {
+				items = append(items, cleaned)
+			}
+		}
+		if len(items) == 0 {
+			lines = append(lines, indent+period)
+		} else {
+			lines = append(lines, indent+period+" : "+strings.Join(items, " : "))
+		}
+		return true
+	}
+	eventCount := 0
+	for _, ev := range topEvents {
+		if appendEvent("    ", ev) {
+			eventCount++
+		}
+	}
+	for _, sec := range sections {
+		secName := cleanLabel(sec["name"])
+		if secName != "" {
+			lines = append(lines, "    section "+secName)
+		}
+		for _, ev := range dataList(sec["events"]) {
+			if appendEvent("        ", ev) {
+				eventCount++
+			}
+		}
+	}
+	if eventCount == 0 {
+		return "", diagramError("timeline sem eventos válidos")
 	}
 	return strings.Join(lines, "\n"), nil
 }
@@ -365,8 +617,8 @@ func gantt(data map[string]any) (string, error) {
 				end = "1d"
 			}
 			description := cleanLabel(task["desc"])
-			if truthy(task["id"]) {
-				lines = append(lines, "    "+description+" : "+prefix+jsText(task["id"])+", "+start+", "+end)
+			if id := sanitizeID(jsText(task["id"])); id != "" {
+				lines = append(lines, "    "+description+" : "+prefix+id+", "+start+", "+end)
 			} else {
 				lines = append(lines, "    "+description+" : "+prefix+start+", "+end)
 			}
@@ -391,7 +643,17 @@ func mindmap(data map[string]any) (string, error) {
 	return strings.Join(lines, "\n"), nil
 }
 
-var generators = map[string]func(map[string]any) (string, error){"flowchart": flowchart, "sequence": sequence, "class": classDiagram, "state": stateDiagram, "pie": pie, "gantt": gantt, "mindmap": mindmap}
+var generators = map[string]func(map[string]any) (string, error){
+	"flowchart": flowchart,
+	"sequence":  sequence,
+	"class":     classDiagram,
+	"state":     stateDiagram,
+	"er":        erDiagram,
+	"pie":       pie,
+	"gantt":     gantt,
+	"mindmap":   mindmap,
+	"timeline":  timelineDiagram,
+}
 
 // Diagram writes the Mermaid code of a diagram from its type and data (generateDiagram).
 func Diagram(kind string, data any) (code string, err error) {

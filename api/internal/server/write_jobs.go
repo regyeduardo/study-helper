@@ -30,20 +30,47 @@ var (
 
 const wordsPerMinute = 200
 
-// genSession is the AI of one generation and what it took (GenerationSession: the model, the tokens, the time).
+// genSession is the AI of one generation and what it took (GenerationSession: effective model, fallback, tokens, time).
 type genSession struct {
+	srv             *Server
+	use, pick       string
 	provider, model string
+	fallbackFrom    string
 	started         time.Time
 	mu              sync.Mutex
 	input, output   int
 	calls           int
 	estimated       bool
 	cost            float64
-	ask             func(ctx context.Context, user, system string, o transcribe.AskOptions) (string, transcribe.Usage, error)
 }
 
 func (s *genSession) chat(ctx context.Context, user, system string, maxTokens int) (string, error) {
-	text, usage, err := s.ask(ctx, user, system, transcribe.AskOptions{MaxTokens: maxTokens})
+	opts := transcribe.AskOptions{MaxTokens: maxTokens}
+	var onDelta func(string)
+	callCtx := ctx
+	if p, ok := generate.CallProfileFromContext(ctx); ok {
+		opts.Temperature = p.Temperature
+		opts.ReasoningEffort = p.ReasoningEffort
+		opts.JSONMode = p.JSONMode
+		opts.JSONSchema = p.JSONSchema
+		opts.CacheSystem = p.CacheSystem
+		opts.SharedPrefix = p.SharedPrefix
+		onDelta = p.OnDelta
+		if p.Stage != "" {
+			callCtx = withStage(callCtx, p.Stage)
+		}
+	}
+	var (
+		text  string
+		usage transcribe.Usage
+		fb    fallbackInfo
+		err   error
+	)
+	if onDelta != nil {
+		text, usage, fb, err = s.srv.StreamWithFallback(callCtx, s.use, s.pick, user, system, opts, onDelta, nil)
+	} else {
+		text, usage, fb, err = s.srv.AskWithFallback(callCtx, s.use, s.pick, user, system, opts, nil)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -53,6 +80,15 @@ func (s *genSession) chat(ctx context.Context, user, system string, maxTokens in
 	s.output += usage.Output
 	s.estimated = s.estimated || usage.Estimated
 	s.cost += usage.Cost
+	if usage.Provider != "" {
+		s.provider = usage.Provider
+	}
+	if usage.Model != "" {
+		s.model = usage.Model
+	}
+	if fb.used && fb.fromModel != "" {
+		s.fallbackFrom = fb.fromModel
+	}
 	s.mu.Unlock()
 	return text, nil
 }
@@ -62,25 +98,29 @@ func (s *genSession) meta(now time.Time, stages []transcribe.Stage) map[string]a
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := map[string]any{"provider": s.provider, "model": s.model, "startedAt": isoNow(s.started), "durationMs": now.Sub(s.started).Milliseconds(), "inputTokens": s.input, "outputTokens": s.output, "estimatedTokens": s.estimated}
+	if s.fallbackFrom != "" {
+		out["fallbackFrom"] = s.fallbackFrom
+	}
 	if len(stages) > 0 {
 		out["stages"] = stages
 	}
 	return out
 }
 
-// session is the AI of a use: the model picked at the time, else the default of the use; nil when the server has none.
+// session is the AI of a use: the model picked at the time, else the default/fallback chain of the use; nil when none is configured.
 func (srv *Server) session(pick, use string) *genSession {
-	choice := srv.aiChoice()
-	uid := pick
-	if provider, _ := choice.target(uid); provider == "" {
-		uid = choice.uidFor(use, "estudo")
-	}
-	provider, model := choice.target(uid)
-	cfg := srv.goAI()
-	if provider == "" || cfg.Asks(provider) != nil {
+	chain := srv.ResolveFallbackChain(use, pick)
+	if len(chain) == 0 {
 		return nil
 	}
-	return &genSession{provider: provider, model: model, started: srv.now(), ask: cfg.Measured(provider, model)}
+	return &genSession{
+		srv:      srv,
+		use:      normalizeAIUse(use),
+		pick:     pick,
+		provider: chain[0].Provider,
+		model:    chain[0].Model,
+		started:  srv.now(),
+	}
 }
 
 // choiceOf is what a note keeps of its generation: the model picked, else the default of that moment; the instruction; when.
@@ -331,8 +371,7 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 		}
 		w.content = material
 	}
-	lib := srv.libraryOf(userID)
-	activity := srv.startActivity(ctx, userID, map[string]any{"kind": w.agent, "label": w.label + ": " + row.Name, "origin": w.origin, "destination": destinationOf(lib.folders, row.FolderID), "fileId": fileID})
+	activity := srv.startActivity(ctx, userID, map[string]any{"kind": w.agent, "label": w.label + ": " + row.Name, "origin": w.origin, "destination": srv.folderNameOf(userID, row.FolderID), "fileId": fileID})
 	kept := srv.sourcePart(ctx, userID, row)
 	_ = srv.changeNote(userID, fileID, func(row *libraryRow, meta map[string]any) (string, bool) {
 		meta["status"] = "generating"
@@ -346,7 +385,11 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 		}
 		return row.Name, true
 	})
+	streamActive := false
 	fail := func(reason string) error {
+		if streamActive {
+			srv.live.endStream(userID, fileID, start.ID, "failed")
+		}
 		after := context.WithoutCancel(ctx)
 		pending := w.content
 		if kept.PendingExcerpt != nil {
@@ -374,9 +417,9 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 	if session == nil {
 		return fail("Nenhum modelo de IA do servidor escreve " + strings.ToLower(agentLabel[w.agent]) + ": escolha um em Configurações › Inteligência artificial.")
 	}
-	recording, _ := srv.readRecording(ctx, userID, row)
-	if w.recording != nil {
-		recording = w.recording
+	recording := w.recording
+	if recording == nil && row.Parts["transcript"] != "" {
+		recording, _ = srv.readRecording(ctx, userID, row)
 	}
 	content, looked := w.content, []transcribe.Stage{}
 	if w.look != nil {
@@ -405,6 +448,48 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 			return fail(upper(err))
 		}
 		markdown, name = written, generate.MinutesFileName(subject, srv.now().In(brazil))
+	} else if (w.agent == "lesson" || w.agent == "explanation") && w.system == "" {
+		says := "Escrevendo a explicação"
+		if w.agent == "lesson" {
+			says = "Escrevendo a aula"
+		}
+		srv.jobSays(start.ID, userID, says, nil)
+		streamActive = true
+		var (
+			snapMu     sync.Mutex
+			lastSentAt time.Time
+			lastSentLn int
+			lastPhase  string
+			lastBeatAt = time.Now()
+		)
+		onSnapshot := func(phase, md string) {
+			now := time.Now()
+			snapMu.Lock()
+			phaseChanged := phase != lastPhase
+			charDelta := len(md) - lastSentLn
+			shouldSend := phaseChanged || now.Sub(lastSentAt) >= 150*time.Millisecond || charDelta >= 120
+			shouldBeat := now.Sub(lastBeatAt) >= 3*time.Second
+			if shouldSend {
+				lastSentAt = now
+				lastSentLn = len(md)
+				lastPhase = phase
+			}
+			if shouldBeat {
+				lastBeatAt = now
+			}
+			snapMu.Unlock()
+			if shouldSend {
+				srv.live.publishStream(userID, fileID, start.ID, phase, md)
+			}
+			if shouldBeat && phase == "writing" {
+				srv.jobHeartbeat(start.ID, userID, says)
+			}
+		}
+		written, err := generate.ContentDirect(ctx, session.chat, content, w.agent, w.instruction, onSnapshot)
+		if err != nil {
+			return fail(upper(err))
+		}
+		markdown = written
 	} else {
 		says := "Escrevendo a explicação"
 		if w.agent == "lesson" {
@@ -432,6 +517,15 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 	}
 	if err := srv.changeNoteNamed(userID, fileID, func(row *libraryRow, meta map[string]any) (string, bool) {
 		meta["status"], meta["generation"], meta["words"], meta["readingMinutes"], meta["updated"] = "ready", session.meta(srv.now(), stages), wordCount(markdown), readingMinutes(markdown), srv.stamp()
+		if made, ok := meta["made"].(map[string]any); ok {
+			session.mu.Lock()
+			if session.fallbackFrom != "" {
+				made["model"] = session.model
+				made["provider"] = session.provider
+				made["fallbackFrom"] = session.fallbackFrom
+			}
+			session.mu.Unlock()
+		}
 		if name != "" && !w.keepName {
 			return name, true
 		}
@@ -439,12 +533,17 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 	}); err != nil {
 		return fail("A nota não foi guardada: " + err.Error())
 	}
+	if streamActive {
+		srv.live.endStream(userID, fileID, start.ID, "done")
+	}
 	srv.finishActivity(ctx, userID, activity, "done", "Pronta e salva na Biblioteca.")
 	srv.logf("jobs: %s %s no Go: %.1f s, US$ %.4f", start.ID, w.label, time.Since(session.started).Seconds(), session.cost)
 	if !w.inside {
 		srv.jobEnds(start.ID, userID, `state = 'done', fraction = 1, stage = ?, last_progress = ?, stalled_since = NULL`, "Pronta e salva na Biblioteca.", "Pronta e salva na Biblioteca.")
 	}
-	srv.suggestTagsOf(context.WithoutCancel(ctx), userID, fileID)
+	// Run tag suggestion asynchronously so it does not hold the job slot or delay completion (Spec 009 FR-001/FR-007)
+	tagCtx := withMetricScope(context.Background(), MetricScope{UserID: userID, JobKind: "etiquetas", UseName: "titulo", Stage: "tags"})
+	go srv.suggestTagsOf(tagCtx, userID, fileID)
 	return nil
 }
 
@@ -484,13 +583,22 @@ func (srv *Server) suggestTagsOf(ctx context.Context, userID, fileID string) {
 // pendingPlan is "Gerar agora" of a note (pendingOf): its agent, what it is written from; nil when it needs what only the app reads
 // (a link of its source).
 func (srv *Server) pendingPlan(ctx context.Context, userID, fileID, pick string, instruction *string) *writing {
+	return srv.pendingPlanWithLib(ctx, userID, fileID, pick, instruction, nil)
+}
+
+func (srv *Server) pendingPlanWithLib(ctx context.Context, userID, fileID, pick string, instruction *string, preloaded *library) *writing {
 	row, err := findRow(srv.db, userID, fileID)
 	if err != nil || row == nil || row.RemovedAt != nil {
 		return nil
 	}
 	var meta map[string]any
 	_ = json.Unmarshal(row.Meta, &meta)
-	lib := srv.libraryOf(userID)
+	var lib library
+	if preloaded != nil {
+		lib = *preloaded
+	} else {
+		lib = srv.libraryOf(userID)
+	}
 	course := lib.courseOf(row.FolderID) != nil
 	agent := "lesson"
 	if !course && row.NoteType != nil {
@@ -560,7 +668,9 @@ func (srv *Server) pendingPlan(ctx context.Context, userID, fileID, pick string,
 	return plan
 }
 
-// regeneratePlan is "Gerar de novo" of a written note (regenerate): the note written again from its own text.
+// regeneratePlan is "Regenerar" of a written note (Spec 009 FR-016):
+// ALWAYS returns to the parent note's original material (or preserved source) and original instruction,
+// avoiding cumulative degradation from rewriting over previously generated text, and routes meeting notes to Ata.
 func (srv *Server) regeneratePlan(ctx context.Context, userID, fileID string) (*writing, bool) {
 	row, err := findRow(srv.db, userID, fileID)
 	if err != nil || row == nil || row.RemovedAt != nil {
@@ -573,18 +683,106 @@ func (srv *Server) regeneratePlan(ctx context.Context, userID, fileID string) (*
 	if (kept.PendingExcerpt != nil && *kept.PendingExcerpt != "") || (meta["status"] == "pending" && !hasOrigin) {
 		return nil, true
 	}
+
 	kind := ""
 	if row.NoteType != nil {
 		kind = *row.NoteType
 	}
-	agent, system := "lesson", prompts.Text("LESSON_PROMPT")
+	agent := "lesson"
 	switch kind {
 	case "explanation":
-		agent, system = "explanation", prompts.Text("EXPLANATION_PROMPT")
+		agent = "explanation"
 	case "meeting":
-		system = prompts.Text("MEETING_PROMPT")
+		agent = "meeting"
 	}
-	return &writing{agent: agent, content: "# " + row.Name + "\n\n" + srv.readPart(ctx, userID, row, "text"), label: "Nova versão", origin: row.Name, system: system}, false
+
+	// Recover original instruction, mode, excerpt, and parentFileId from meta.made + kept
+	made, _ := meta["made"].(map[string]any)
+	instruction, _ := made["instruction"].(string)
+	mode, _ := made["mode"].(string)
+	excerpt := ""
+	if kept.SourceExcerpt != nil && strings.TrimSpace(*kept.SourceExcerpt) != "" {
+		excerpt = *kept.SourceExcerpt
+	} else if s, _ := made["sourceExcerpt"].(string); strings.TrimSpace(s) != "" {
+		excerpt = s
+	}
+	parentID := ""
+	if row.ParentFileID != nil && *row.ParentFileID != "" {
+		parentID = *row.ParentFileID
+	} else if s, _ := made["parentFileId"].(string); s != "" {
+		parentID = s
+	}
+
+	// 1. Primary path: regenerate from parent note's original material (FR-016)
+	if parentID != "" {
+		if parent, pErr := findRow(srv.db, userID, parentID); pErr == nil && parent != nil && parent.RemovedAt == nil {
+			parentText := srv.noteText(ctx, userID, parent)
+			var parentRec *transcribe.Recording
+			if agent == "meeting" && parent.Parts["transcript"] != "" {
+				parentRec, _ = srv.readRecording(ctx, userID, parent)
+			}
+			if strings.TrimSpace(parentText) != "" || parentRec != nil {
+				content := "# " + parent.Name + "\n\n" + parentText
+				if excerpt != "" {
+					if mode == "" {
+						if row.FolderID == nil {
+							mode = "concept"
+						} else {
+							mode = "context"
+						}
+					}
+					content = selectionInput(parent, parentText, srv.libraryOf(userID), excerpt, instruction, mode)
+				}
+				return &writing{
+					agent:       agent,
+					content:     content,
+					instruction: instruction,
+					label:       "Nova versão",
+					origin:      parent.Name,
+					recording:   parentRec,
+					keepName:    true,
+					made:        made,
+				}, false
+			}
+		}
+	}
+
+	// 2. Fallback path: preserved source text (e.g. parent note deleted)
+	if kept.SourceText != nil && strings.TrimSpace(*kept.SourceText) != "" {
+		return &writing{
+			agent:       agent,
+			content:     "# " + row.Name + "\n\n" + strings.TrimSpace(*kept.SourceText),
+			instruction: instruction,
+			label:       "Nova versão",
+			origin:      row.Name,
+			keepName:    true,
+			made:        made,
+		}, false
+	}
+	if src, ok := meta["source"].(map[string]any); ok {
+		if text, _ := src["text"].(string); strings.TrimSpace(text) != "" {
+			return &writing{
+				agent:       agent,
+				content:     "# " + row.Name + "\n\n" + strings.TrimSpace(text),
+				instruction: instruction,
+				label:       "Nova versão",
+				origin:      row.Name,
+				keepName:    true,
+				made:        made,
+			}, false
+		}
+	}
+
+	// 3. Standalone note with no parent or preserved source (Edge Case): use current content transparently
+	return &writing{
+		agent:       agent,
+		content:     "# " + row.Name + "\n\n" + srv.noteText(ctx, userID, row),
+		instruction: instruction,
+		label:       "Nova versão",
+		origin:      row.Name,
+		keepName:    true,
+		made:        made,
+	}, false
 }
 
 var fileTypeOf = map[string]string{"lesson": "class", "explanation": "explanation", "meeting": "meeting", "reading": "reading"}

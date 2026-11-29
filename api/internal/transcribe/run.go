@@ -1,6 +1,8 @@
 package transcribe
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -16,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/regyeduardo/study-helper/api/internal/ai"
 )
 
 // Config is how a transcription is made in the server. The zero values are the decisions of research R28 and R29.
@@ -41,8 +45,12 @@ type Config struct {
 	// The listener has, after Whisper answered its part, max(TextGraceMin, PartSeconds x TextGracePerSecond) (T198: 30 s, 0.45).
 	TextGraceMin       time.Duration
 	TextGracePerSecond float64
-	// Retries is how many times a request that failed (5xx, 429, network) is tried (4).
+	// Retries is how many times a request that failed (5xx, 429, network) is tried (single-layer default: 3).
 	Retries int
+	// Catalog caches model capabilities and pricing in memory (30m TTL).
+	Catalog *ai.ModelCatalogCache
+	// OnUsage, when set, receives every completed call's real Usage for metrics/ai_usage recording.
+	OnUsage func(Usage)
 	// Progress says the stage and, when counted, how many of how many parts.
 	Progress func(stage string, done, total int)
 	// Heard, when set, gets the transcription as soon as the text of every part is known, before the voices are split (nobody known
@@ -77,7 +85,7 @@ const (
 var defaultOrigins = map[string]string{
 	"deepinfra": "https://api.deepinfra.com", "openrouter": "https://openrouter.ai", "vercel": "https://ai-gateway.vercel.sh", "deepseek": "https://api.deepseek.com",
 	"xai": "https://api.x.ai", "mistral": "https://api.mistral.ai", "openai": "https://api.openai.com", "gemini": "https://generativelanguage.googleapis.com",
-	"groq": "https://api.groq.com", "together": "https://api.together.xyz",
+	"groq": "https://api.groq.com", "together": "https://api.together.xyz", "anthropic": "https://api.anthropic.com",
 }
 
 // hourly is the price per hour of audio of the speech models (src/lib/ai/recommendations.ts), for a service that does not say it.
@@ -106,7 +114,7 @@ func (c Config) withDefaults() Config {
 		c.TextGracePerSecond = 0.45
 	}
 	if c.Retries <= 0 {
-		c.Retries = 4
+		c.Retries = 3
 	}
 	if c.HTTP == nil {
 		c.HTTP = &http.Client{}
@@ -396,58 +404,76 @@ type errRetry struct{ error }
 
 // post sends a request built by `body` (a fresh body for each try), with a limit for each try, trying again what is worth it.
 func (c Config) post(ctx context.Context, url, key, contentType string, limit time.Duration, body func() (io.Reader, string), who string) ([]byte, error) {
+	headers := map[string]string{
+		"Authorization": "Bearer " + key,
+		"Content-Type":  contentType,
+	}
+	out, _, err := c.postWithHeaders(ctx, url, headers, limit, body, who)
+	return out, err
+}
+
+func (c Config) postWithHeaders(ctx context.Context, url string, headers map[string]string, limit time.Duration, body func() (io.Reader, string), who string) ([]byte, int, error) {
 	var last error
-	for attempt := 0; attempt < c.Retries; attempt++ {
+	var lastRetryAfter string
+	retries := c.Retries
+	if retries <= 0 {
+		retries = 3
+	}
+	for attempt := 0; attempt < retries; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-time.After(time.Duration(1<<attempt) * time.Second):
-			case <-ctx.Done():
-				return nil, ctx.Err()
+			delay := retryDelay(attempt, lastRetryAfter)
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-ctx.Done():
+					return nil, attempt, ctx.Err()
+				}
 			}
 		}
 		tryCtx, cancel := context.WithTimeout(ctx, limit)
 		reader, kind := body()
-		if kind == "" {
-			kind = contentType
-		}
 		request, err := http.NewRequestWithContext(tryCtx, http.MethodPost, url, reader)
 		if err != nil {
 			cancel()
-			return nil, err
+			return nil, attempt + 1, err
 		}
-		request.Header.Set("Authorization", "Bearer "+key)
-		request.Header.Set("Content-Type", kind)
+		for k, v := range headers {
+			request.Header.Set(k, v)
+		}
+		if kind != "" {
+			request.Header.Set("Content-Type", kind)
+		}
 		response, err := c.HTTP.Do(request)
 		if err != nil {
 			cancel()
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, attempt + 1, ctx.Err()
 			}
 			last = errRetry{fmt.Errorf("%s não respondeu", who)}
+			lastRetryAfter = ""
 			continue
 		}
 		out, readErr := io.ReadAll(io.LimitReader(response.Body, 32<<20))
+		retryAfter := response.Header.Get("Retry-After")
 		response.Body.Close()
 		cancel()
 		switch {
 		case readErr != nil:
 			last = errRetry{fmt.Errorf("%s não respondeu", who)}
+			lastRetryAfter = ""
 			continue
-		case response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500:
+		case isRetryableStatus(response.StatusCode):
 			last = errRetry{fmt.Errorf("%s está com erro no servidor (%d)", who, response.StatusCode)}
+			lastRetryAfter = retryAfter
 			continue
 		case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
-			return nil, fmt.Errorf("a chave %s foi recusada", who)
+			return nil, attempt + 1, fmt.Errorf("a chave %s foi recusada", who)
 		case response.StatusCode >= 300:
-			detail := strings.TrimSpace(string(out))
-			if runes := []rune(detail); len(runes) > 300 {
-				detail = string(runes[:300]) + "…"
-			}
-			return nil, &Refused{Who: who, Status: response.StatusCode, Detail: detail}
+			return nil, attempt + 1, &Refused{Who: who, Status: response.StatusCode, Detail: formatDetail(out)}
 		}
-		return out, nil
+		return out, attempt + 1, nil
 	}
-	return nil, last
+	return nil, retries, last
 }
 
 // formOf streams a multipart form: the fields, then the file read from disk (never whole in memory).
@@ -699,10 +725,22 @@ func (c Config) ChatLimit(provider, model string, spend func(float64)) func(ctx 
 	}
 }
 
+// JSONSchemaSpec defines a native structured output JSON schema when supported by the provider.
+type JSONSchemaSpec struct {
+	Name   string
+	Schema map[string]any
+}
+
 // AskOptions are the knobs of one request to the AI.
 type AskOptions struct {
-	MaxTokens   int
-	Temperature *float64
+	MaxTokens       int
+	Temperature     *float64
+	ReasoningEffort string // "" | "none" | "minimal" | "low" | "medium" | "high"
+	JSONMode        bool
+	JSONSchema      *JSONSchemaSpec
+	CacheSystem     bool
+	SharedPrefix    string
+	Timeout         time.Duration
 	// Extra fields of the request (the web search of OpenRouter: plugins); a nil value takes the field away (the temperature).
 	Extra map[string]any
 }
@@ -726,74 +764,373 @@ func (c Config) Asker(provider, model string, spend func(float64)) func(ctx cont
 	}
 }
 
-// Usage is what one answer took: the tokens (estimated by the letters when the provider does not say, as the app estimates) and the
-// cost the provider said.
+// Usage is what one answer took: real or estimated tokens, cache reuse, reasoning tokens, cost, timing, attempts and finish reason.
 type Usage struct {
-	Input, Output int
-	Estimated     bool
-	Cost          float64
-	Finish        string
+	Input, Output   int
+	CachedInput     int
+	CacheWrite      int
+	ReasoningTokens int
+	Estimated       bool
+	Cost            float64
+	CostEstimated   bool
+	Finish          string
+	DurationMs      int64
+	TTFTMs          *int64
+	Attempts        int
+	Provider        string
+	Model           string
+	Degradation     []string
 }
 
 // Measured is Asker that also gives back what each answer took.
 func (c Config) Measured(provider, model string) func(ctx context.Context, user, system string, o AskOptions) (string, Usage, error) {
 	c = c.withDefaults()
 	return func(ctx context.Context, user, system string, o AskOptions) (string, Usage, error) {
-		if err := c.Asks(provider); err != nil {
-			return "", Usage{}, err
+		return c.askMeasured(ctx, provider, model, user, system, o, nil)
+	}
+}
+
+// StreamMeasured streams tokens incrementally via onDelta (SSE) and returns full text + Usage including TTFTMs.
+func (c Config) StreamMeasured(provider, model string) func(ctx context.Context, user, system string, o AskOptions, onDelta func(string)) (string, Usage, error) {
+	c = c.withDefaults()
+	return func(ctx context.Context, user, system string, o AskOptions, onDelta func(string)) (string, Usage, error) {
+		return c.askMeasured(ctx, provider, model, user, system, o, onDelta)
+	}
+}
+
+func (c Config) askMeasured(ctx context.Context, provider, model, user, system string, o AskOptions, onDelta func(string)) (string, Usage, error) {
+	if err := c.Asks(provider); err != nil {
+		return "", Usage{Provider: provider, Model: model}, err
+	}
+	if provider == "anthropic" {
+		return c.askAnthropic(ctx, model, user, system, o, onDelta)
+	}
+
+	started := time.Now()
+	limit := o.Timeout
+	if limit <= 0 {
+		limit = 5 * time.Minute
+	}
+	temperature := defaultTemperature
+	if o.Temperature != nil {
+		temperature = *o.Temperature
+	}
+	maxTokens := o.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxTokens
+	}
+
+	sendTemp := !c.Catalog.RejectsTemperature(provider, model)
+	sendReasoning := o.ReasoningEffort != "" && !c.Catalog.NoReasoning(provider, model)
+	useJSONSchema := o.JSONSchema != nil && onDelta == nil && !c.Catalog.NoJSONSchema(provider, model) && provider != "deepseek"
+	useJSONObject := (o.JSONMode || strings.Contains(strings.ToLower(system), "json")) && onDelta == nil && provider != "deepseek"
+	sendMaxTokens := true
+	var degradations []string
+
+	buildMessages := func() []map[string]any {
+		msgs := make([]map[string]any, 0, 2)
+		if system != "" {
+			if (o.CacheSystem || o.SharedPrefix != "") && provider == "openrouter" && strings.Contains(strings.ToLower(model), "claude") {
+				msgs = append(msgs, map[string]any{
+					"role": "system",
+					"content": []map[string]any{{
+						"type":          "text",
+						"text":          system,
+						"cache_control": map[string]string{"type": "ephemeral"},
+					}},
+				})
+			} else {
+				msgs = append(msgs, map[string]any{"role": "system", "content": system})
+			}
 		}
-		temperature := defaultTemperature
-		if o.Temperature != nil {
-			temperature = *o.Temperature
+		if strings.TrimSpace(o.SharedPrefix) != "" {
+			if provider == "openrouter" && strings.Contains(strings.ToLower(model), "claude") {
+				msgs = append(msgs, map[string]any{
+					"role": "user",
+					"content": []map[string]any{
+						{"type": "text", "text": o.SharedPrefix, "cache_control": map[string]string{"type": "ephemeral"}},
+						{"type": "text", "text": user},
+					},
+				})
+			} else {
+				msgs = append(msgs, map[string]any{"role": "user", "content": o.SharedPrefix + "\n\n" + user})
+			}
+		} else {
+			msgs = append(msgs, map[string]any{"role": "user", "content": user})
 		}
-		maxTokens := o.MaxTokens
-		if maxTokens <= 0 {
-			maxTokens = defaultMaxTokens
+		return msgs
+	}
+
+	applyReasoning := func(body map[string]any) {
+		if !sendReasoning {
+			return
 		}
-		options := map[string]any{"max_tokens": maxTokens}
-		if strings.Contains(strings.ToLower(system), "json") && provider != "deepseek" {
-			options["response_format"] = map[string]string{"type": "json_object"}
-		}
-		for {
-			body := map[string]any{"model": model, "messages": []map[string]string{{"role": "system", "content": system}, {"role": "user", "content": user}}, "temperature": temperature}
-			for key, value := range options {
-				body[key] = value
+		switch provider {
+		case "openrouter":
+			if o.ReasoningEffort == "none" {
+				body["reasoning"] = map[string]any{"enabled": false}
+			} else {
+				body["reasoning"] = map[string]any{"effort": o.ReasoningEffort}
 			}
-			for key, value := range o.Extra {
-				if value == nil {
-					delete(body, key)
-				} else {
-					body[key] = value
-				}
-			}
-			request, _ := json.Marshal(body)
-			raw, err := c.post(ctx, c.origin(provider)+chatPaths[provider], c.Keys[provider], "application/json", 5*time.Minute, func() (io.Reader, string) { return strings.NewReader(string(request)), "" }, "a IA")
-			var refused *Refused
-			if errors.As(err, &refused) && (refused.Status == http.StatusBadRequest || refused.Status == http.StatusUnprocessableEntity) {
-				if _, ok := options["response_format"]; ok {
-					delete(options, "response_format")
-					continue
-				}
-				if _, ok := options["max_tokens"]; ok {
-					delete(options, "max_tokens")
-					continue
-				}
-			}
-			if err != nil {
-				return "", Usage{}, err
-			}
-			text, usage, err := answerWithUsage(raw)
-			if err != nil {
-				return "", Usage{}, err
-			}
-			if usage.Input == 0 && usage.Output == 0 {
-				usage.Input = int(math.Round(float64(len([]rune(user))+len([]rune(system))) / 4))
-				usage.Output = int(math.Round(float64(len([]rune(text))) / 4))
-				usage.Estimated = true
-			}
-			return text, usage, nil
+		case "openai", "xai", "groq", "vercel", "gemini":
+			body["reasoning_effort"] = o.ReasoningEffort
 		}
 	}
+
+	url := c.origin(provider) + chatPaths[provider]
+	headers := map[string]string{
+		"Authorization": "Bearer " + c.Keys[provider],
+		"Content-Type":  "application/json",
+	}
+
+	for {
+		body := map[string]any{"model": model, "messages": buildMessages()}
+		if sendTemp {
+			body["temperature"] = temperature
+		}
+		if sendMaxTokens {
+			body["max_tokens"] = maxTokens
+		}
+		if useJSONSchema {
+			name := o.JSONSchema.Name
+			if name == "" {
+				name = "response"
+			}
+			body["response_format"] = map[string]any{
+				"type": "json_schema",
+				"json_schema": map[string]any{
+					"name":   name,
+					"strict": true,
+					"schema": o.JSONSchema.Schema,
+				},
+			}
+		} else if useJSONObject {
+			body["response_format"] = map[string]string{"type": "json_object"}
+		}
+		applyReasoning(body)
+		for key, value := range o.Extra {
+			if value == nil {
+				delete(body, key)
+			} else {
+				body[key] = value
+			}
+		}
+		if onDelta != nil {
+			body["stream"] = true
+			body["stream_options"] = map[string]any{"include_usage": true}
+		}
+
+		request, _ := json.Marshal(body)
+		var (
+			text     string
+			usage    Usage
+			attempts int
+			err      error
+		)
+		if onDelta != nil {
+			text, usage, err = c.streamOpenAI(ctx, url, headers, provider, model, user, system, request, limit, started, onDelta)
+			attempts = usage.Attempts
+		} else {
+			var raw []byte
+			raw, attempts, err = c.postWithHeaders(ctx, url, headers, limit, func() (io.Reader, string) {
+				return bytes.NewReader(request), "application/json"
+			}, "a IA")
+			if err == nil {
+				text, usage, err = answerWithUsage(raw)
+			}
+		}
+
+		var refused *Refused
+		if errors.As(err, &refused) && (refused.Status == http.StatusBadRequest || refused.Status == http.StatusUnprocessableEntity) {
+			detailLow := strings.ToLower(refused.Detail)
+			if useJSONSchema {
+				useJSONSchema = false
+				c.Catalog.MarkNoJSONSchema(provider, model)
+				degradations = append(degradations, "json_schema_downgraded")
+				continue
+			}
+			if sendReasoning && (strings.Contains(detailLow, "reason") || strings.Contains(detailLow, "think") || (!useJSONObject && !sendTemp)) {
+				sendReasoning = false
+				c.Catalog.MarkNoReasoning(provider, model)
+				degradations = append(degradations, "reasoning_downgraded")
+				continue
+			}
+			if sendTemp && strings.Contains(detailLow, "temperature") {
+				sendTemp = false
+				c.Catalog.MarkRejectsTemperature(provider, model)
+				degradations = append(degradations, "temperature_downgraded")
+				continue
+			}
+			if useJSONObject {
+				useJSONObject = false
+				continue
+			}
+			if sendReasoning {
+				sendReasoning = false
+				c.Catalog.MarkNoReasoning(provider, model)
+				degradations = append(degradations, "reasoning_downgraded")
+				continue
+			}
+			if sendMaxTokens {
+				sendMaxTokens = false
+				continue
+			}
+			if sendTemp {
+				sendTemp = false
+				c.Catalog.MarkRejectsTemperature(provider, model)
+				degradations = append(degradations, "temperature_downgraded")
+				continue
+			}
+		}
+		if err != nil {
+			return "", Usage{Provider: provider, Model: model, Attempts: max(attempts, 1), DurationMs: time.Since(started).Milliseconds(), Degradation: degradations}, err
+		}
+
+		usage.Provider = provider
+		usage.Model = model
+		if usage.Attempts <= 0 {
+			usage.Attempts = max(attempts, 1)
+		}
+		usage.DurationMs = time.Since(started).Milliseconds()
+		usage.Degradation = degradations
+		if usage.Input == 0 && usage.Output == 0 {
+			usage.Input = int(math.Round(float64(len([]rune(user))+len([]rune(system))+len([]rune(o.SharedPrefix))) / 4))
+			usage.Output = int(math.Round(float64(len([]rune(text))) / 4))
+			usage.Estimated = true
+		}
+		c.estimateCostIfMissing(&usage)
+		c.notifyUsage(usage)
+		return text, usage, nil
+	}
+}
+
+func (c Config) estimateCostIfMissing(u *Usage) {
+	if u.Cost > 0 {
+		return
+	}
+	if c.Catalog != nil {
+		capInfo := c.Catalog.Lookup(context.Background(), u.Provider, u.Model)
+		if capInfo.InputPricePer1M != nil && capInfo.OutputPricePer1M != nil {
+			billableIn := max(u.Input-u.CachedInput, 0)
+			cacheRate := *capInfo.InputPricePer1M * 0.2
+			if capInfo.CacheReadPricePer1M != nil {
+				cacheRate = *capInfo.CacheReadPricePer1M
+			}
+			u.Cost = (float64(billableIn)*(*capInfo.InputPricePer1M) + float64(u.CachedInput)*cacheRate + float64(u.Output)*(*capInfo.OutputPricePer1M)) / 1e6
+			u.CostEstimated = true
+			return
+		}
+	}
+	if est, ok := ai.EstimateCostUSD(u.Provider, u.Model, u.Input, u.Output, u.CachedInput); ok {
+		u.Cost = est
+		u.CostEstimated = true
+	}
+}
+
+func (c Config) streamOpenAI(ctx context.Context, url string, headers map[string]string, provider, model, user, system string, reqBytes []byte, limit time.Duration, started time.Time, onDelta func(string)) (string, Usage, error) {
+	resp, attempts, cancel, err := c.openStream(ctx, url, headers, limit, reqBytes, "a IA")
+	if err != nil {
+		return "", Usage{Provider: provider, Model: model, Attempts: attempts, DurationMs: time.Since(started).Milliseconds()}, err
+	}
+	defer resp.Body.Close()
+	defer cancel()
+
+	// Fallback cleanly when a proxy or fake returns application/json instead of text/event-stream
+	if ct := strings.ToLower(resp.Header.Get("Content-Type")); !strings.Contains(ct, "text/event-stream") {
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		if readErr != nil {
+			return "", Usage{Provider: provider, Model: model, Attempts: attempts, DurationMs: time.Since(started).Milliseconds()}, readErr
+		}
+		text, usage, parseErr := answerWithUsage(raw)
+		if parseErr != nil {
+			return "", Usage{Provider: provider, Model: model, Attempts: attempts, DurationMs: time.Since(started).Milliseconds()}, parseErr
+		}
+		usage.Provider = provider
+		usage.Model = model
+		usage.Attempts = attempts
+		if text != "" {
+			ms := time.Since(started).Milliseconds()
+			usage.TTFTMs = &ms
+			onDelta(text)
+		}
+		return text, usage, nil
+	}
+
+	var full strings.Builder
+	var usage Usage
+	usage.Provider = provider
+	usage.Model = model
+	usage.Attempts = attempts
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				providerCost
+				Prompt              int `json:"prompt_tokens"`
+				Completion          int `json:"completion_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+				CompletionTokensDetails struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
+				PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			continue
+		}
+		for _, ch := range chunk.Choices {
+			if ch.Delta.Content != "" {
+				if usage.TTFTMs == nil {
+					ms := time.Since(started).Milliseconds()
+					usage.TTFTMs = &ms
+				}
+				full.WriteString(ch.Delta.Content)
+				onDelta(ch.Delta.Content)
+			}
+			if ch.FinishReason != "" {
+				usage.Finish = ch.FinishReason
+			}
+		}
+		if chunk.Usage != nil {
+			if chunk.Usage.Prompt > 0 {
+				usage.Input = chunk.Usage.Prompt
+			}
+			if chunk.Usage.Completion > 0 {
+				usage.Output = chunk.Usage.Completion
+			}
+			if cached := max(chunk.Usage.PromptTokensDetails.CachedTokens, chunk.Usage.PromptCacheHitTokens); cached > 0 {
+				usage.CachedInput = cached
+			}
+			if chunk.Usage.CompletionTokensDetails.ReasoningTokens > 0 {
+				usage.ReasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
+			}
+			if cost, ok := chunk.Usage.said(); ok {
+				usage.Cost = cost
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
+		return full.String(), usage, err
+	}
+	return full.String(), usage, nil
 }
 
 func answerWithUsage(raw []byte) (string, Usage, error) {
@@ -806,14 +1143,27 @@ func answerWithUsage(raw []byte) (string, Usage, error) {
 		} `json:"choices"`
 		Usage struct {
 			providerCost
-			Prompt     int `json:"prompt_tokens"`
-			Completion int `json:"completion_tokens"`
+			Prompt              int `json:"prompt_tokens"`
+			Completion          int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			CompletionTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil || len(answer.Choices) == 0 {
 		return "", Usage{}, errors.New("a IA respondeu vazio")
 	}
-	usage := Usage{Input: answer.Usage.Prompt, Output: answer.Usage.Completion, Finish: answer.Choices[0].FinishReason}
+	usage := Usage{
+		Input:           answer.Usage.Prompt,
+		Output:          answer.Usage.Completion,
+		CachedInput:     max(answer.Usage.PromptTokensDetails.CachedTokens, answer.Usage.PromptCacheHitTokens),
+		ReasoningTokens: answer.Usage.CompletionTokensDetails.ReasoningTokens,
+		Finish:          answer.Choices[0].FinishReason,
+	}
 	usage.Cost, _ = answer.Usage.said()
 	return answer.Choices[0].Message.Content, usage, nil
 }

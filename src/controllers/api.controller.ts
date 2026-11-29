@@ -69,7 +69,143 @@ export interface AdminAccount {
   space: { notes: number; media: number; limit: number }
   /** Spec 007 (FR-055): the jobs of generating now and ended in the last 30 days, and the use of the app's AI in the last 30 days. */
   jobs?: { running: number; queued: number; done: number; failed: number }
-  ai?: { calls: number; inputTokens: number; outputTokens: number }
+  ai?: { calls: number; inputTokens: number; outputTokens: number; cachedInputTokens?: number; costUsd?: number }
+}
+
+export interface RecommendedFallback {
+  provider: string
+  model: string
+  name: string
+}
+
+export interface NoteStreamSnapshot {
+  active: boolean
+  fileId?: string
+  jobId?: string
+  seq?: number
+  phase?: string
+  markdown?: string
+}
+
+export interface AdminMetricsSummary {
+  totalCalls: number
+  totalJobs: number
+  successRate: number
+  avgDurationMs: number
+  p95DurationMs: number
+  avgTtftMs: number | null
+  fallbackCount: number
+  fallbackRate: number
+  truncationCount: number
+  degradedCount: number
+  failedCount: number
+  totalInputTokens: number
+  totalOutputTokens: number
+  totalCachedInputTokens: number
+  cacheReuseRate: number
+  totalCostUsd: number
+}
+
+export interface AdminMetricsByKind {
+  jobKind: string
+  jobs: number
+  calls: number
+  successRate: number
+  avgDurationMs: number
+  p95DurationMs: number
+  avgTtftMs: number | null
+  fallbackCount: number
+  degradedCount: number
+  cacheReuseRate: number
+  costUsd: number
+}
+
+export interface AdminMetricsByStage {
+  jobKind: string
+  stage: string
+  calls: number
+  successRate: number
+  avgDurationMs: number
+  p95DurationMs: number
+  avgAttempts: number
+  fallbackCount: number
+  truncationCount: number
+  cacheReuseRate: number
+  costUsd: number
+}
+
+export interface AdminMetricsByModel {
+  provider: string
+  model: string
+  calls: number
+  successRate: number
+  avgDurationMs: number
+  p95DurationMs: number
+  avgTtftMs: number | null
+  fallbackCount: number
+  cacheReuseRate: number
+  costUsd: number
+}
+
+export interface AdminMetricsRecentJob {
+  jobId: string
+  jobKind: string
+  userEmail: string
+  status: 'ok' | 'degraded' | 'failed'
+  stagesCount: number
+  totalDurationMs: number
+  ttftMs: number | null
+  totalAttempts: number
+  usedFallback: boolean
+  degradedEvents: string[]
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  costUsd: number
+  models: string[]
+  createdAt: string
+}
+
+export interface AdminMetricsResponse {
+  window: '24h' | '7d' | '30d'
+  from: string
+  to: string
+  summary: AdminMetricsSummary
+  byKind: AdminMetricsByKind[]
+  byStage: AdminMetricsByStage[]
+  byModel: AdminMetricsByModel[]
+  recentJobs: AdminMetricsRecentJob[]
+}
+
+export interface AdminJobMetricStep {
+  id: string
+  stage: string
+  useName: string
+  provider: string
+  model: string
+  isFallback: boolean
+  fallbackFromModel: string | null
+  fallbackReason: string | null
+  status: 'ok' | 'degraded' | 'failed'
+  finishReason: string | null
+  attempts: number
+  durationMs: number
+  ttftMs: number | null
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  reasoningTokens: number
+  costUsd: number | null
+  costEstimated: boolean
+  degradationEvents: string[]
+  errorCode: string | null
+  errorMessage: string | null
+  createdAt: string
+}
+
+export interface AdminJobMetricsResponse {
+  jobId: string
+  steps: AdminJobMetricStep[]
 }
 
 /** A refusal of the backend: the code and its data; the app writes the sentence (`apiMessage`). */
@@ -143,8 +279,31 @@ export const adminSettings = () => request<{ requireCode: boolean }>('GET', '/v1
 export const adminSetSettings = (requireCode: boolean) => request<{ requireCode: boolean }>('PUT', '/v1/admin/settings', { requireCode })
 /** Spec 006/008: the app's AI for a person with the structure on (never a key), including per-model capabilities (FR-013). */
 export const appAi = () => request<{ providers: string[]; uses: unknown; capabilities?: Record<string, ModelCapability> }>('GET', '/v1/ai/config')
-export const adminAi = () => request<{ providers: string[]; known: string[]; uses: unknown; capabilities?: Record<string, ModelCapability> }>('GET', '/v1/admin/ai')
+export const adminAi = () =>
+  request<{
+    providers: string[]
+    known: string[]
+    uses: unknown
+    capabilities?: Record<string, ModelCapability>
+    recommendedFallbacks?: Record<string, RecommendedFallback[]>
+    catalogStatus?: Record<string, unknown>
+  }>('GET', '/v1/admin/ai')
 export const adminSetAi = (uses: unknown) => request<{ uses: unknown }>('PUT', '/v1/admin/ai', { uses })
+export const adminRefreshCatalog = () => request<{ catalogStatus: Record<string, unknown> }>('POST', '/v1/admin/ai/refresh-catalog')
+export const adminMetrics = (params: { window?: '24h' | '7d' | '30d'; kind?: string; model?: string; provider?: string; onlyFallback?: boolean; onlyDegraded?: boolean; limit?: number } = {}) => {
+  const sp = new URLSearchParams()
+  if (params.window) sp.set('window', params.window)
+  if (params.kind) sp.set('kind', params.kind)
+  if (params.model) sp.set('model', params.model)
+  if (params.provider) sp.set('provider', params.provider)
+  if (params.onlyFallback) sp.set('onlyFallback', '1')
+  if (params.onlyDegraded) sp.set('onlyDegraded', '1')
+  if (params.limit) sp.set('limit', String(params.limit))
+  const qs = sp.toString()
+  return request<AdminMetricsResponse>('GET', `/v1/admin/metrics${qs ? `?${qs}` : ''}`)
+}
+export const adminJobMetrics = (jobId: string) => request<AdminJobMetricsResponse>('GET', `/v1/admin/metrics/jobs/${encodeURIComponent(jobId)}`)
+export const noteStream = (noteId: string) => request<NoteStreamSnapshot>('GET', `/v1/notes/${encodeURIComponent(noteId)}/stream`)
 
 /** Spec 008 (FR-011, FR-017, FR-021, FR-027): server REST endpoints for chats, moves, Drive migration/sync, and Local job ack. */
 export interface ServerChatMessage {

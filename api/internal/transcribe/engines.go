@@ -83,6 +83,9 @@ func (c Config) Hears(e Engine) error {
 	if e.Provider == "" {
 		return errors.New("nenhum modelo de transcrição escolhido")
 	}
+	if e.Provider == "anthropic" {
+		return errors.New("anthropic não transcreve áudio")
+	}
 	if e.Kind == "gemini" {
 		if c.Keys["gemini"] == "" {
 			return errors.New("falta a chave de gemini no servidor")

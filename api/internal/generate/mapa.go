@@ -3,8 +3,10 @@ package generate
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 
 	"github.com/regyeduardo/study-helper/api/internal/prompts"
 	"github.com/regyeduardo/study-helper/api/internal/transcribe"
@@ -277,11 +279,24 @@ func merged(ctx context.Context, chat Chat, parts []*mapPart, instruction string
 		outline.Parts = append(outline.Parts, item)
 	}
 	raw, _ := marshalPlain(outline)
-	reply, err := chat(ctx, WithInstruction(raw, instruction), prompts.Text("MINDMAP_MERGE_PROMPT"), 0)
-	if err != nil {
-		return nil, err
+	mergeCtx := WithCallProfile(ctx, CallProfile{
+		Stage:       "mapa_merge",
+		Temperature: floatPtr(0.2),
+		JSONMode:    true,
+	})
+	var answer map[string]any
+	for try := 0; try < 2 && answer == nil; try++ {
+		askUser := WithInstruction(raw, instruction)
+		if try > 0 {
+			emitDegradation(ctx, "part_retried")
+			askUser += "\n\nResponda estritamente com um objeto JSON válido contendo \"nome\", \"forma\", \"raiz\" e \"ramos\"."
+		}
+		reply, err := chat(mergeCtx, askUser, prompts.Text("MINDMAP_MERGE_PROMPT"), 0)
+		if err != nil {
+			return nil, err
+		}
+		answer = ExtractJSON(reply)
 	}
-	answer := ExtractJSON(reply)
 	ordered := []*MapNode{}
 	for _, asked := range itemsOf(answer["ramos"]) {
 		ordered = append(ordered, joined(asked, left, moved)...)
@@ -359,31 +374,68 @@ func linked(root *MapNode, moved map[string]string) *MapNode {
 	return tidy(root)
 }
 
-// Map is the map of the WHOLE note (src/lib/generation/mindmap.ts): a long one read in parts, one map per part, the parts merged. The
-// AI picks the form and a free tree; the ids are made here. Nil: the AI gave no map.
+// Map is the map of the WHOLE note (src/lib/generation/mindmap.ts): a long one read in parallel natural parts,
+// retrying failed parts (never silently dropping chunks), then merged cleanly.
 func Map(ctx context.Context, chat Chat, content, instruction string) (string, *MapDiagram, error) {
 	text := strings.TrimSpace(content)
 	if text == "" {
 		return "", nil, nil
 	}
-	parts := []*mapPart{}
-	for _, piece := range Chunks(text) {
-		reply, err := chat(ctx, WithInstruction(piece, instruction), prompts.Text("MINDMAP_PROMPT"), 0)
-		if err != nil {
-			return "", nil, err
+	pieces := Chunks(text)
+	total := len(pieces)
+	var doneCount atomic.Int32
+
+	parts, err := runPool(ctx, pieces, 4, func(pCtx context.Context, idx int, piece string) (*mapPart, error) {
+		callCtx := WithCallProfile(pCtx, CallProfile{
+			Stage:       "mapa_part",
+			Temperature: floatPtr(0.2),
+			JSONMode:    true,
+			CacheSystem: total > 1,
+		})
+		system := prompts.Text("MINDMAP_PROMPT")
+		user := WithInstruction(piece, instruction)
+
+		var part *mapPart
+		for try := 0; try < 2 && part == nil; try++ {
+			askUser := user
+			if try > 0 {
+				emitDegradation(pCtx, "part_retried")
+				askUser = user + "\n\nAtenção: a resposta anterior não pôde ser lida como JSON válido de mapa mental. Responda estritamente com JSON contendo {\"nome\": \"...\", \"forma\": \"...\", \"raiz\": {\"texto\": \"...\", \"filhos\": [...]}}."
+			}
+			reply, err := chat(callCtx, askUser, system, 0)
+			if err != nil {
+				return nil, err
+			}
+			part = partOf(ExtractJSON(reply))
 		}
-		if part := partOf(ExtractJSON(reply)); part != nil {
-			parts = append(parts, part)
+		if part == nil {
+			if total == 1 {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("não foi possível gerar o mapa mental da parte %d de %d da nota", idx+1, total)
+		}
+		d := int(doneCount.Add(1))
+		reportProgress(pCtx, fmt.Sprintf("Montando mapa mental (%d de %d)", d, total), d, total)
+		return part, nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	validParts := make([]*mapPart, 0, len(parts))
+	for _, p := range parts {
+		if p != nil {
+			validParts = append(validParts, p)
 		}
 	}
-	if len(parts) == 0 {
+	if len(validParts) == 0 {
 		return "", nil, nil
 	}
 	moved := map[string]string{}
-	whole := parts[0]
-	if len(parts) > 1 {
+	whole := validParts[0]
+	if len(validParts) > 1 {
+		reportProgress(ctx, "Unindo as partes do mapa mental", total, total)
 		var err error
-		if whole, err = merged(ctx, chat, parts, instruction, moved); err != nil {
+		if whole, err = merged(ctx, chat, validParts, instruction, moved); err != nil {
 			return "", nil, err
 		}
 	}

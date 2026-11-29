@@ -105,6 +105,12 @@ const catalogTimeout = 25 * time.Second
 // HearsAudio says whether the provider's list of models says the model hears audio (the app's mediaOfModel(...).audio === true: unknown
 // is not enough). A list that cannot be read says no.
 func (c Config) HearsAudio(ctx context.Context, provider, model string) bool {
+	if c.Catalog != nil {
+		capInfo := c.Catalog.Lookup(ctx, provider, model)
+		if capInfo.SupportsAudio != nil {
+			return *capInfo.SupportsAudio
+		}
+	}
 	path, ok := catalogPaths[provider]
 	if !ok {
 		return false

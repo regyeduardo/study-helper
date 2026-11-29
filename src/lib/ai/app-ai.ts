@@ -60,6 +60,7 @@ export function toAppConfig(raw: unknown, providers: string[]): AiConfig {
     models: (chosen.models ?? []).filter(model => ids.has(model.pid)),
     defaults: chosen.defaults ?? {},
     steps: chosen.steps ?? {},
+    ...(chosen.fallbacks ? { fallbacks: chosen.fallbacks } : {}),
   }
 }
 

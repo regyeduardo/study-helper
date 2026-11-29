@@ -97,6 +97,12 @@ export interface Job {
   fraction: number | null
   error: string | null
   startedAt: number
+  /** Spec 009 (Constituição IV): wait metadata preserved from server AccountJob for WaitStatus in reader. */
+  etaAt?: string | null
+  etaBasis?: 'parts' | 'history' | null
+  lastProgress?: string | null
+  lastProgressAt?: string | null
+  stalledSince?: string | null
   /** The window that asked for it, as it was filled in: a failure offers "Tentar de novo" with it. */
   retry?: Overlay
   /** What "Abrir" opens once it came out: the map or the deck made. */
@@ -193,6 +199,8 @@ export interface CourseProposal {
 interface JobsState {
   jobs: Job[]
   live: Record<string, string>
+  /** Spec 009 (FR-012): monotonic sequence per fileId for idempotent progressive streaming. */
+  liveSeq: Record<string, { jobId: string; seq: number }>
   proposals: CourseProposal[]
   /** `retry`: the window as it was filled in, kept on the job for "Tentar de novo". */
   startNewContent(request: NewContentRequest, onJob?: (jobId: string) => void, retry?: Overlay): Promise<string | null>
@@ -231,6 +239,9 @@ interface JobsState {
   generateArtifact(request: ArtifactRequest): Promise<Artifact>
   cancel(jobId: string): void
   dismiss(jobId: string): void
+  /** Spec 009 (FR-012): idempotent progressive markdown stream updates from /v1/live or /v1/notes/{id}/stream. */
+  setLiveStream(fileId: string, jobId: string, seq: number, markdown: string): void
+  endLiveStream(fileId: string, jobId?: string): void
   /** fileId: the note the task is about (a failure shows on it). */
   trackTask(title: string, fileId?: string | null): TrackedTask
 }
@@ -1051,6 +1062,7 @@ export const useJobsStore = create<JobsState>((set, get) => {
   return {
     jobs: [],
     live: {},
+    liveSeq: {},
     proposals: [],
 
     startNewContent: async (asked, onJob, retry) => {
@@ -1799,6 +1811,28 @@ export const useJobsStore = create<JobsState>((set, get) => {
     },
 
     dismiss: jobId => set(state => ({ jobs: state.jobs.filter(job => job.id !== jobId) })),
+
+    setLiveStream: (fileId, jobId, seq, markdown) =>
+      set(state => {
+        const prev = state.liveSeq[fileId]
+        if (prev && prev.jobId === jobId && seq <= prev.seq) return state
+        return {
+          live: { ...state.live, [fileId]: markdown },
+          liveSeq: { ...state.liveSeq, [fileId]: { jobId, seq } },
+        }
+      }),
+
+    endLiveStream: (fileId, jobId) =>
+      set(state => {
+        const prev = state.liveSeq[fileId]
+        if (jobId && prev && prev.jobId && prev.jobId !== jobId) return state
+        if (!(fileId in state.live) && !(fileId in state.liveSeq)) return state
+        const live = { ...state.live }
+        const liveSeq = { ...state.liveSeq }
+        delete live[fileId]
+        delete liveSeq[fileId]
+        return { live, liveSeq }
+      }),
   }
 })
 

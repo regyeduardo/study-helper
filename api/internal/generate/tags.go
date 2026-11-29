@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	mostTags   = 4
-	tagsTokens = 200
+	mostTags     = 4
+	tagsTokens   = 512
+	maxKnownTags = 150
 )
 
 var spaces = regexp.MustCompile(`\s+`)
@@ -20,17 +21,27 @@ func cleanedTag(tag string) string {
 	return spaces.ReplaceAllString(strings.ToLower(strings.TrimPrefix(strings.TrimSpace(tag), "#")), "-")
 }
 
-// Tags suggests up to 4 tags for a note (src/lib/generation/tags.ts): the AI down gives none, and the note goes on.
+// Tags suggests up to 4 tags for a note using balanced sampling (head+middle+tail on long notes),
+// 512-token budget, minimal reasoning, and low temperature so reasoning models never return empty.
 func Tags(ctx context.Context, chat Chat, content string, known []string) ([]string, error) {
-	text := head(strings.TrimSpace(content), chunkChars)
+	text := sampleBalanced(strings.TrimSpace(content), chunkChars)
 	if text == "" {
 		return nil, nil
 	}
 	using := "nenhuma"
 	if len(known) > 0 {
+		if len(known) > maxKnownTags {
+			known = known[:maxKnownTags]
+		}
 		using = strings.Join(known, ", ")
 	}
-	answer, err := chat(ctx, "Etiquetas que a pessoa já usa: "+using+"\n\n"+text, prompts.Text("TAGS_PROMPT"), tagsTokens)
+	callCtx := WithCallProfile(ctx, CallProfile{
+		Stage:           "tags",
+		Temperature:     floatPtr(0.15),
+		ReasoningEffort: "none",
+		JSONMode:        true,
+	})
+	answer, err := chat(callCtx, "Etiquetas que a pessoa já usa: "+using+"\n\n"+text, prompts.Text("TAGS_PROMPT"), tagsTokens)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return nil, err

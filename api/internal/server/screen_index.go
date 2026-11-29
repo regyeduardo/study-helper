@@ -133,7 +133,8 @@ func (srv *Server) makeScreenIndex(userID, itemID string, media mediaRef, run *s
 	defer os.RemoveAll(dir)
 	made, err := indexVideo(ctx, srv.ffmpegPath(), file, dir, func(fraction float64) {
 		run.mu.Lock()
-		run.fraction = fraction
+		// Reserve 0.00..0.75 for ffmpeg extraction and 0.75..1.00 for concurrent frame upload
+		run.fraction = min(0.75, max(0, fraction)*0.75)
 		run.mu.Unlock()
 	})
 	if err != nil {
@@ -143,27 +144,119 @@ func (srv *Server) makeScreenIndex(userID, itemID string, media mediaRef, run *s
 	if err != nil || row == nil || row.RemovedAt != nil || row.Media == nil || row.Media.ID != media.ID {
 		return failed("a nota mudou enquanto as telas do vídeo eram preparadas", err)
 	}
-	for n, path := range made.Photos {
-		photo, err := os.ReadFile(path)
-		if err != nil {
-			return failed("a foto de uma tela sumiu do disco", err)
-		}
-		body, _ := json.Marshal(map[string]any{"at": made.Index.Screens[n].At, "image": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(photo)})
-		if _, err := srv.writePart(ctx, userID, itemID, screenPhotoPart(n), body); err != nil {
-			return failed("a foto de uma tela não foi guardada na nota", err)
-		}
+	if srv.cfg.Blobs == nil {
+		return failed("o armazenamento do app não está configurado", nil)
 	}
+
+	// Upload all screen frames concurrently (concurrency = 6) without per-frame SQLite transactions or WS bursts (Spec 009 FR-006)
+	type frameUpload struct {
+		part    string
+		version string
+		delta   int64
+	}
+	totalPhotos := len(made.Photos)
+	uploads := make([]frameUpload, totalPhotos)
+	var (
+		uploadMu  sync.Mutex
+		uploadErr error
+		uploaded  int
+		wg        sync.WaitGroup
+	)
+	sem := make(chan struct{}, 6)
+	for n, path := range made.Photos {
+		wg.Add(1)
+		go func(idx int, photoPath string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			uploadMu.Lock()
+			hasErr := uploadErr != nil
+			uploadMu.Unlock()
+			if hasErr || ctx.Err() != nil {
+				return
+			}
+			photo, rErr := os.ReadFile(photoPath)
+			if rErr != nil {
+				uploadMu.Lock()
+				if uploadErr == nil {
+					uploadErr = errors.New("a foto de uma tela sumiu do disco")
+				}
+				uploadMu.Unlock()
+				return
+			}
+			body, _ := json.Marshal(map[string]any{"at": made.Index.Screens[idx].At, "image": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(photo)})
+			part := screenPhotoPart(idx)
+			ver := newID()
+			if pErr := srv.cfg.Blobs.Put(ctx, partKey(userID, itemID, part, ver), body, "application/json", nil); pErr != nil {
+				uploadMu.Lock()
+				if uploadErr == nil {
+					uploadErr = errors.New("a foto de uma tela não foi guardada na nota")
+				}
+				uploadMu.Unlock()
+				return
+			}
+			var oldSize int64
+			if prev := row.Parts[part]; prev != "" {
+				oldSize = srv.sizeOf(ctx, partKey(userID, itemID, part, prev))
+			}
+			uploads[idx] = frameUpload{part: part, version: ver, delta: int64(len(body)) - oldSize}
+
+			uploadMu.Lock()
+			uploaded++
+			done := uploaded
+			uploadMu.Unlock()
+			if totalPhotos > 0 {
+				run.mu.Lock()
+				run.fraction = 0.75 + 0.22*float64(done)/float64(totalPhotos)
+				run.mu.Unlock()
+			}
+		}(n, path)
+	}
+	wg.Wait()
+	if uploadErr != nil {
+		return failed(uploadErr.Error(), uploadErr)
+	}
+	if ctx.Err() != nil {
+		return failed(ctx.Err().Error(), ctx.Err())
+	}
+
 	kept := &keptScreenIndex{VideoIndex: made.Index, Media: media.ID}
 	raw, _ := json.Marshal(kept)
-	if _, err := srv.writePart(ctx, userID, itemID, screenIndexPart, raw); err != nil {
+	idxVer := newID()
+	if err := srv.cfg.Blobs.Put(ctx, partKey(userID, itemID, screenIndexPart, idxVer), raw, "application/json", nil); err != nil {
 		return failed("o índice das telas não foi guardado na nota", err)
 	}
+	var oldIdxSize int64
+	if prev := row.Parts[screenIndexPart]; prev != "" {
+		oldIdxSize = srv.sizeOf(ctx, partKey(userID, itemID, screenIndexPart, prev))
+	}
+
+	partUpdates := make(map[string]string, totalPhotos+1)
+	totalDelta := int64(len(raw)) - oldIdxSize
+	for _, up := range uploads {
+		if up.part != "" {
+			partUpdates[up.part] = up.version
+			totalDelta += up.delta
+		}
+	}
+	partUpdates[screenIndexPart] = idxVer
+
+	seq, err := srv.swapParts(userID, itemID, partUpdates, totalDelta)
+	if err != nil {
+		return failed("o índice das telas não foi guardado na nota", err)
+	}
+	run.mu.Lock()
+	run.fraction = 1
+	run.mu.Unlock()
+	srv.notifyMap(userID, seq)
+	srv.notifySpace(userID)
 	srv.logf("telas: %s: %d telas do vídeo em %.1f s", itemID, len(kept.Screens), time.Since(started).Seconds())
 	return kept, nil
 }
 
 // screenIndexFor is the index of the screens of the note's video and the note with its photos: kept, being made (waited for), or made
-// now. `progress` says how much of the video the pass read, every second while it waits.
+// now. `progress` is invoked ONLY when fraction actually moves (avoiding 1s DB/WS spam and false stall resets).
 func (srv *Server) screenIndexFor(ctx context.Context, userID, itemID string, progress func(fraction float64)) (*keptScreenIndex, *libraryRow, error) {
 	row, err := findRow(srv.db, userID, itemID)
 	if err != nil || row == nil || row.Media == nil {
@@ -175,6 +268,7 @@ func (srv *Server) screenIndexFor(ctx context.Context, userID, itemID string, pr
 	run := srv.screenIndexRun(userID, row)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	lastReported := -1.0
 	for {
 		select {
 		case <-run.done:
@@ -196,7 +290,10 @@ func (srv *Server) screenIndexFor(ctx context.Context, userID, itemID string, pr
 				run.mu.Lock()
 				fraction := run.fraction
 				run.mu.Unlock()
-				progress(fraction)
+				if fraction-lastReported >= 0.01 {
+					lastReported = fraction
+					progress(fraction)
+				}
 			}
 		}
 	}

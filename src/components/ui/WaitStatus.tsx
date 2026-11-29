@@ -16,19 +16,22 @@ interface WaitStatusProps {
   onRetry?: () => void
   /** At the end, opens what came out. */
   onOpen?: () => void
+  /** Suppress the polite live-region mirror when multiple waits appear in one list (e.g. EntryPage). */
+  quiet?: boolean
 }
 
 /**
  * Every wait the person sees, the same way (constitution IV; spec 007, FR-060 to FR-065): what is happening, how much is done, when it
  * should end and that it did not freeze; stalled, since when and what can be done; at the end, the result or the reason.
  */
-export function WaitStatus({ wait, onCancel, onRetry, onOpen }: WaitStatusProps) {
+export function WaitStatus({ wait, onCancel, onRetry, onOpen, quiet = false }: WaitStatusProps) {
   const [now, setNow] = useState(() => Date.now())
   const [snoozedUntil, setSnoozedUntil] = useState(0)
   const counted = progressText(wait)
   const spoken = counted ? `${wait.what} · ${counted}` : wait.what
   const [heard, setHeard] = useState(spoken)
   const heardAt = useRef(Date.now())
+  const lastWhat = useRef(wait.what)
 
   // the "há N s" and the stall are redone every second
   useEffect(() => {
@@ -38,10 +41,12 @@ export function WaitStatus({ wait, onCancel, onRetry, onOpen }: WaitStatusProps)
   }, [wait.outcome])
 
   useEffect(() => {
-    if (spoken === heard || Date.now() - heardAt.current < SPEAK_EVERY_MS) return
+    const stageChanged = wait.what !== lastWhat.current
+    if (spoken === heard || (!stageChanged && Date.now() - heardAt.current < SPEAK_EVERY_MS)) return
+    lastWhat.current = wait.what
     heardAt.current = Date.now()
     setHeard(spoken)
-  }, [spoken, heard, now])
+  }, [spoken, heard, wait.what, now])
 
   if (wait.outcome) {
     const { ok, text, next } = wait.outcome
@@ -76,7 +81,7 @@ export function WaitStatus({ wait, onCancel, onRetry, onOpen }: WaitStatusProps)
   const percent = Math.max(0, Math.min(100, Math.floor(share * 100)))
   const guess = estimate(wait, now)
   const stalled = isStalled(wait, now) && now >= snoozedUntil
-  const moved = wait.paces.length > 0 || (wait.done ?? 0) > 0 || (wait.doneBytes ?? 0) > 0
+  const moved = wait.paces.length > 0 || (wait.done ?? 0) > 0 || (wait.doneBytes ?? 0) > 0 || wait.lastProgressAt > wait.startedAt
   const stalledFrom = wait.stalledSince !== undefined && wait.stalledSince < wait.lastProgressAt ? wait.stalledSince : wait.lastProgressAt
 
   return (
@@ -118,9 +123,11 @@ export function WaitStatus({ wait, onCancel, onRetry, onOpen }: WaitStatusProps)
           </div>
         </div>
       )}
-      <p className="sr-only" role="status" aria-live="polite">
-        {heard}
-      </p>
+      {!quiet && (
+        <p className="sr-only" role="status" aria-live="polite">
+          {heard}
+        </p>
+      )}
     </div>
   )
 }

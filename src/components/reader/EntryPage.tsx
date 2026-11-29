@@ -16,8 +16,9 @@ import { saveMarks, useMarks } from '@/components/reader/use-marks'
 import { usePlayback } from '@/components/reader/use-playback'
 import { Icon, type IconName } from '@/components/ui/Icon'
 import { Popover } from '@/components/ui/Popover'
+import { WaitStatus } from '@/components/ui/WaitStatus'
 import { useDocument } from '@/hooks/use-document'
-import { asNoteJob, noteAccountJob, TRANSCRIBING, useAccountJobsStore } from '@/stores/account-jobs'
+import { asNoteJob, noteAccountJob, TRANSCRIBING, useAccountJobsStore, waitOfNoteJob } from '@/stores/account-jobs'
 import { useSyncStore } from '@/stores/sync'
 import { usePathName } from '@/hooks/use-library-view'
 import { descendantsOf, familyCount } from '@/lib/family'
@@ -234,17 +235,11 @@ function Original({ entry, opened, media, playback, date, notes }: { entry: File
   )
 }
 
-/** What a job is doing, and how far it is when it knows. */
+/** What a job is doing, using the unified Constitution IV WaitStatus component (Spec 009 FR-029). */
 function JobProgress({ job }: { job: Job }) {
-  const percent = job.fraction === null ? null : Math.round(job.fraction * 100)
   return (
-    <div className="ep-progress" role="status">
-      <span>{job.message}</span>
-      {percent !== null && (
-        <div className="bar" role="progressbar" aria-label={job.message} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
-          <i style={{ '--v': `${percent}%` } as CSSProperties} />
-        </div>
-      )}
+    <div className="ep-progress">
+      <WaitStatus wait={waitOfNoteJob(job)} quiet />
     </div>
   )
 }

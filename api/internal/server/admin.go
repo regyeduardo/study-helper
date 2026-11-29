@@ -216,12 +216,13 @@ func (srv *Server) adminJobs(userID string) map[string]any {
 	return map[string]any{"running": running, "queued": queued, "done": done, "failed": failed}
 }
 
-// adminAIUse: the account's use of the app's AI in the last 30 days (FR-055).
+// adminAIUse: the account's use of the app's AI in the last 30 days (FR-055, Spec 009 FR-028).
 func (srv *Server) adminAIUse(userID string) map[string]any {
 	since := srv.now().UTC().Add(-30 * 24 * time.Hour).Format("2006-01-02")
-	var calls, input, output int64
-	_ = srv.read.QueryRow(`SELECT COALESCE(SUM(calls), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0) FROM ai_usage WHERE user_id = ? AND day >= ?`, userID, since).Scan(&calls, &input, &output)
-	return map[string]any{"calls": calls, "inputTokens": input, "outputTokens": output}
+	var calls, input, output, cached int64
+	var cost float64
+	_ = srv.read.QueryRow(`SELECT COALESCE(SUM(calls), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cached_input_tokens), 0), COALESCE(SUM(cost_usd), 0) FROM ai_usage WHERE user_id = ? AND day >= ?`, userID, since).Scan(&calls, &input, &output, &cached, &cost)
+	return map[string]any{"calls": calls, "inputTokens": input, "outputTokens": output, "cachedInputTokens": cached, "costUsd": cost}
 }
 
 // adminRevoke takes the access away: the account reaches only its "me" and its data is deleted 30 days later (FR-006).

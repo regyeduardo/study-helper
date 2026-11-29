@@ -7,10 +7,16 @@ import (
 	"strings"
 )
 
-// ProvisionalTitle suggests a short title for a mind map or flashcard deck (spec 008, FR-012).
+// ProvisionalTitle suggests a short title for a mind map or flashcard deck (spec 008, FR-012; spec 009 FR-007/009).
 func ProvisionalTitle(ctx context.Context, ask Chat, kind, content string) (string, error) {
 	system := "Crie um título curto e claro em português (máximo 6 palavras) para este artefato de estudo. Responda em JSON: {\"title\": \"...\"}."
-	raw, err := ask(ctx, fmt.Sprintf("Tipo: %s\n\nConteúdo:\n%s", kind, head(content, 8000)), system, 200)
+	callCtx := WithCallProfile(ctx, CallProfile{
+		Stage:           "provisional_title",
+		Temperature:     floatPtr(0.15),
+		ReasoningEffort: "none",
+		JSONMode:        true,
+	})
+	raw, err := ask(callCtx, fmt.Sprintf("Tipo: %s\n\nConteúdo:\n%s", kind, sampleBalanced(content, 8000)), system, 512)
 	if err != nil {
 		return "", err
 	}

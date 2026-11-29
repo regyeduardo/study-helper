@@ -119,3 +119,81 @@
   .adm-ias .app-provider .c-sit{grid-column:1;grid-row:2;font-size:12px}
   .adm-ias .app-provider .btn{grid-column:2;grid-row:1 / span 2}
 }
+
+/* ── Spec 009: Modelos de reserva & Aba Desempenho ─────────── */
+.adm-ai-bar{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.adm-ai-bar > p{flex:1 1 320px;margin:0}
+.adm-nowrap{white-space:nowrap}
+
+.ias-fallbacks{display:grid;gap:6px;margin-top:8px;padding:10px 12px;border:1px solid var(--border-muted);border-radius:8px;background:var(--bg-subtle)}
+.ias-fallbacks.is-auto{padding:8px 10px;background:transparent;border-style:dashed}
+.ias-fb-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ias-fb-label{font-size:12px;font-weight:600;color:var(--fg)}
+.ias-fb-auto{font-size:12px;color:var(--fg-muted)}
+.ias-fb-rec{font-size:12px;color:var(--fg-muted);line-height:1.4}
+.ias-fb-list{list-style:none;margin:0;padding:0;display:grid;gap:4px}
+.ias-fb-item{display:flex;align-items:center;gap:8px;padding:4px 8px;border:1px solid var(--border-muted);border-radius:6px;background:var(--bg);font-size:12.5px}
+.ias-fb-rank{font-weight:600;color:var(--fg-muted);font-variant-numeric:tabular-nums;min-width:20px}
+.ias-fb-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ias-fb-actions{display:inline-flex;align-items:center;gap:4px;flex:none}
+.ias-fb-btn{min-width:26px;height:26px;padding:0 6px;font-size:12px;justify-content:center}
+.ias-fb-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.ias-fb-add{height:30px;font-size:12.5px}
+
+.adm-metrics,.adm-metrics-body,.adm-metrics-loading{display:grid;gap:16px}
+.adm-metrics-body{transition:opacity .15s ease}
+.adm-metrics-body.is-loading{opacity:.65}
+.adm-metrics-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--border-muted);border-radius:10px;background:var(--bg-subtle)}
+.adm-metrics-select .input{height:32px;min-width:150px;max-width:220px}
+.adm-metrics-check{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--fg);cursor:pointer;white-space:nowrap;user-select:none}
+.adm-metrics-check input{accent-color:var(--accent);width:15px;height:15px;margin:0}
+.adm-metrics-bar > .btn{height:32px;margin-left:auto}
+
+.adm-kpi-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.adm-kpi{display:grid;gap:4px;padding:12px 14px;border:1px solid var(--border-muted);border-radius:10px;background:var(--bg)}
+.adm-kpi.is-warn{border-color:var(--warn-soft);background:color-mix(in srgb,var(--warn-soft) 35%,var(--bg))}
+.adm-kpi.is-bad{border-color:var(--bad-soft);background:color-mix(in srgb,var(--bad-soft) 35%,var(--bg))}
+.adm-kpi-skel{gap:8px;min-height:84px;align-content:center}
+.adm-kpi-label{font-size:12px;font-weight:500;color:var(--fg-muted)}
+.adm-kpi-value{font-size:20px;font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums;color:var(--fg)}
+.adm-kpi-sub{font-size:12px;color:var(--fg-muted);line-height:1.35}
+
+.adm-metrics-section{display:grid;gap:10px}
+.adm-metrics-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.adm-metrics-head h2{margin:0;font-size:15px;font-weight:600}
+
+.adm-pill-gap{margin-left:4px;margin-top:2px}
+.adm-models-list{display:inline-block;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+.adm-row-expanded td{background:var(--bg-subtle)}
+.adm-step-row td{padding:0;background:var(--bg-subtle)}
+.adm-step-row:hover td{background:var(--bg-subtle)}
+.adm-step-panel{padding:12px 14px;border-top:1px dashed var(--border-muted)}
+.adm-step-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.adm-step-item{display:grid;gap:4px;padding:9px 11px;border:1px solid var(--border-muted);border-radius:8px;background:var(--bg)}
+.adm-step-main{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px}
+.adm-step-model{font-size:12px;padding:2px 6px;border-radius:5px;background:var(--bg-subtle);color:var(--fg)}
+.adm-step-meta{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--fg-muted)}
+.adm-step-err{font-size:12px;color:var(--bad);background:var(--bad-soft);padding:6px 8px;border-radius:6px;margin-top:2px}
+
+@media (prefers-reduced-motion: reduce){
+  .adm-metrics-body{transition:none}
+}
+
+@media (max-width: 760px){
+  .adm-metrics-bar{gap:8px}
+  .adm-metrics-select{flex:1 1 100%}
+  .adm-metrics-select .input{width:100%;max-width:none}
+  .adm-metrics-bar > .btn{width:100%;margin-left:0;justify-content:center}
+  .adm-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .adm-models-list{max-width:180px}
+  .adm-step-row{border:0;padding:0;margin-top:-6px}
+  .adm-step-row td{display:block;text-align:left;padding:0}
+  .adm-step-row td::before{display:none}
+}
+
+@media (pointer: coarse){
+  .ias-fb-actions{gap:8px}
+  .ias-fb-btn{min-width:44px;min-height:44px}
+  .ias-fb-add,.adm-metrics-select .input{min-height:44px}
+  .adm-metrics-check{min-height:44px}
+}

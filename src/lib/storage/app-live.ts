@@ -13,6 +13,9 @@ export interface LiveHandlers {
   onAccess?: (access: { status: string; deleteAt?: string }) => void
   /** A job of generating in the account changed (spec 007, história 2). */
   onJob?: (job: unknown) => void
+  /** Spec 009 (FR-012): progressive markdown chunk while an Aula/Explicação is being written on the server. */
+  onNoteStream?: (msg: { fileId: string; jobId: string; seq: number; phase: string; markdown: string }) => void
+  onNoteStreamEnd?: (msg: { fileId: string; jobId: string; status: string }) => void
 }
 
 const POLL_MS = 15_000
@@ -63,6 +66,21 @@ export function openLive(handlers: LiveHandlers): () => void {
       else if (message.type === 'space') handlers.onSpace?.({ notes: Number(message.notes) || 0, media: Number(message.media) || 0, reserved: Number(message.reserved) || 0 })
       else if (message.type === 'access') handlers.onAccess?.({ status: String(message.status), ...(message.deleteAt ? { deleteAt: String(message.deleteAt) } : {}) })
       else if (message.type === 'job' && message.job) handlers.onJob?.(message.job)
+      else if (message.type === 'note_stream' && typeof message.fileId === 'string' && typeof message.markdown === 'string') {
+        handlers.onNoteStream?.({
+          fileId: message.fileId,
+          jobId: String(message.jobId ?? ''),
+          seq: Number(message.seq) || 0,
+          phase: String(message.phase ?? 'writing'),
+          markdown: message.markdown,
+        })
+      } else if (message.type === 'note_stream_end' && typeof message.fileId === 'string') {
+        handlers.onNoteStreamEnd?.({
+          fileId: message.fileId,
+          jobId: String(message.jobId ?? ''),
+          status: String(message.status ?? 'done'),
+        })
+      }
     }
     socket.onclose = () => {
       socket = null

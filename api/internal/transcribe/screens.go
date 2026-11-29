@@ -14,6 +14,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/regyeduardo/study-helper/api/internal/ai"
 	"github.com/regyeduardo/study-helper/api/internal/prompts"
 )
 
@@ -213,19 +214,11 @@ func screenMoments(rec Recording, asked []float64) []moment {
 }
 
 func transcriptChunks(transcript string) []string {
-	if len(transcript) <= chunkChars {
-		return []string{transcript}
-	}
-	pieces := []string{}
-	for start := 0; start < len(transcript); {
-		end := min(start+chunkChars, len(transcript))
-		pieces = append(pieces, strings.ToValidUTF8(transcript[start:end], ""))
-		if end == len(transcript) {
-			break
-		}
-		start = end - chunkOverlap
-	}
-	return pieces
+	return ai.SplitNatural(transcript, ai.SplitOptions{
+		TargetRunes:  chunkChars,
+		MaxRunes:     chunkChars + 2000,
+		OverlapRunes: chunkOverlap,
+	})
 }
 
 func clockSeconds(clock string) (float64, bool) {

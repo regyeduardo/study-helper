@@ -1,11 +1,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/regyeduardo/study-helper/api/internal/ai"
 	"github.com/regyeduardo/study-helper/api/internal/langs"
@@ -48,14 +48,61 @@ func languageFail(w http.ResponseWriter, err error) {
 	fail(w, http.StatusInternalServerError, "internal_error", nil)
 }
 
-// languagesAI is the AI of the languages mode: the server's keys; the tests give fakes.
+// languagesAI is the AI of the languages mode: the server's keys, shared HTTP pool, and metrics; the tests give fakes.
 func (srv *Server) startLanguages() {
-	client := &ai.Client{Keys: srv.cfg.AI.Keys, Bases: ai.BasesFrom(srv.cfg.AI.Origins), HTTP: &http.Client{Timeout: 7 * time.Minute}, MaxTokens: 16384}
+	httpClient := srv.aiHTTP
+	if srv.cfg.HTTPClient != nil && len(srv.cfg.AI.Origins) > 0 {
+		httpClient = srv.cfg.HTTPClient
+	}
+	client := &ai.Client{
+		Keys:      srv.cfg.AI.Keys,
+		Bases:     ai.BasesFrom(srv.cfg.AI.Origins),
+		HTTP:      httpClient,
+		MaxTokens: 16384,
+		OnCall: func(ctx context.Context, u ai.ChatUsage, callErr error) {
+			userID, _ := langs.ContextMeta(ctx)
+			if userID == "" {
+				return
+			}
+			status := "ok"
+			errCode, errMsg := "", ""
+			if callErr != nil {
+				status = "failed"
+				errCode = classifyFailureReason(callErr)
+				errMsg = callErr.Error()
+			}
+			var costPtr *float64
+			if u.Cost > 0 || u.CostEstimated {
+				c := u.Cost
+				costPtr = &c
+			}
+			srv.metrics.Record(MetricEntry{
+				UserID:            userID,
+				JobKind:           "langs",
+				UseName:           "idiomas",
+				Stage:             "langs_generate",
+				Provider:          u.Provider,
+				Model:             u.Model,
+				Status:            status,
+				FinishReason:      u.FinishReason,
+				Attempts:          1,
+				DurationMs:        u.DurationMs,
+				InputTokens:       u.InputTokens,
+				OutputTokens:      u.OutputTokens,
+				CachedInputTokens: u.CachedTokens,
+				ReasoningTokens:   u.ReasoningTokens,
+				CostUSD:           costPtr,
+				CostEstimated:     u.CostEstimated,
+				ErrorCode:         errCode,
+				ErrorMessage:      errMsg,
+			})
+		},
+	}
 	var writer langs.Chatter = client
 	if srv.cfg.LanguagesAI != nil {
 		writer = srv.cfg.LanguagesAI
 	}
-	var voice speech.Speaker = &ai.Client{Keys: srv.cfg.AI.Keys, Bases: ai.BasesFrom(srv.cfg.AI.Origins), HTTP: &http.Client{Timeout: time.Minute}}
+	var voice speech.Speaker = &ai.Client{Keys: srv.cfg.AI.Keys, Bases: ai.BasesFrom(srv.cfg.AI.Origins), HTTP: httpClient}
 	if srv.cfg.Voice != nil {
 		voice = srv.cfg.Voice
 	}

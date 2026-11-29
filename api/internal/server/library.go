@@ -713,6 +713,62 @@ func (srv *Server) swapPart(userID, id, part, from, to string, delta int64) (int
 	return seq, tx.Commit()
 }
 
+// swapParts commits multiple newly uploaded parts in a single SQLite transaction (Spec 009 FR-006: batched screen index).
+func (srv *Server) swapParts(userID, id string, updates map[string]string, delta int64) (int64, error) {
+	tx, err := srv.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	row, err := findRow(tx, userID, id)
+	if err != nil {
+		return 0, err
+	}
+	if row == nil || row.RemovedAt != nil {
+		return 0, errStale
+	}
+	if row.Parts == nil {
+		row.Parts = map[string]string{}
+	}
+	for part, to := range updates {
+		from := row.Parts[part]
+		if from != "" && from != to {
+			if err := orphan(tx, userID, partKey(userID, id, part, from), "replaced", srv.now()); err != nil {
+				return 0, err
+			}
+		}
+		if to == "" {
+			delete(row.Parts, part)
+		} else {
+			row.Parts[part] = to
+		}
+	}
+	parts, _ := json.Marshal(row.Parts)
+	seq, err := nextSeq(tx, userID)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`UPDATE library_items SET parts = ?, note_bytes = MAX(0, note_bytes + ?), seq = ? WHERE user_id = ? AND id = ?`, string(parts), delta, seq, userID, id); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`UPDATE user SET notes_bytes = MAX(0, notes_bytes + ?) WHERE id = ?`, delta, userID); err != nil {
+		return 0, err
+	}
+	return seq, tx.Commit()
+}
+
+// folderNameOf resolves a single folder's display name without loading the entire library.
+func (srv *Server) folderNameOf(userID string, folderID *string) string {
+	if folderID == nil || *folderID == "" {
+		return "Início"
+	}
+	var name string
+	if err := srv.read.QueryRow(`SELECT name FROM library_items WHERE user_id = ? AND id = ? AND kind = 'folder' AND removed_at IS NULL`, userID, *folderID).Scan(&name); err == nil && name != "" {
+		return name
+	}
+	return "Início"
+}
+
 func (srv *Server) deletePart(w http.ResponseWriter, r *http.Request, s *Session) {
 	id, part := r.PathValue("id"), r.PathValue("part")
 	base, ok := precondition(r)

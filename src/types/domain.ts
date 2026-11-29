@@ -487,6 +487,8 @@ export interface AiConfig {
   /** Model uid per use; absent = inherits (or, for the mothers, no default: chosen at generation time). */
   defaults: Partial<Record<AiUse, string>>
   steps: Partial<Record<AiStep, string>>
+  /** Spec 009 (Q1, FR-026): ordered fallback model uids per use configured in Admin › IA do app. */
+  fallbacks?: Partial<Record<AiUse, string[]>>
 }
 
 export interface AiSettings {

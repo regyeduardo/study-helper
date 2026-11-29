@@ -59,9 +59,53 @@ func AtaModel(id string) (string, string, bool) {
 
 // TextOptions are the knobs of one text pass of the Ata.
 type TextOptions struct {
-	Max         int
-	JSON        bool
-	Temperature *float64
+	Max          int
+	JSON         bool
+	JSONSchema   *transcribe.JSONSchemaSpec
+	Temperature  *float64
+	SharedPrefix string
+	CacheSystem  bool
+}
+
+// harmonizeAtaPrompt resolves minor internal contradictions in server-composed Ata prompts
+// (consistent 500-word limit, consistent [▸ mm:ss] marker for part-based Atas, and clarifying
+// "Você" vs "(você)") without altering the embedded ata_prompts.json used for client parity.
+func harmonizeAtaPrompt(prompt string, usePlayMarker bool) string {
+	out := strings.ReplaceAll(prompt, "até umas 450 palavras", "até 500 palavras")
+	out = strings.ReplaceAll(
+		out,
+		`Nunca escreva "Você" nem "Falante N".`,
+		`Nunca escreva "Você" sozinho como nome de pessoa nem "Falante N" (use sempre o nome real; quando o formato pedir para marcar quem gravou, use "<Nome> (você)").`,
+	)
+	if usePlayMarker {
+		out = strings.ReplaceAll(out, `"[mm:ss] → [mm:ss]"`, `"[▸ mm:ss] → [▸ mm:ss]"`)
+		out = strings.ReplaceAll(out, `[mm:ss] → [mm:ss]`, `[▸ mm:ss] → [▸ mm:ss]`)
+		out = strings.ReplaceAll(out, `minuto [mm:ss]`, `minuto [▸ mm:ss]`)
+		out = strings.ReplaceAll(
+			out,
+			`Minutos [mm:ss] do tempo da gravação; depois de 60 minutos, [64:28].`,
+			`Minutos [▸ mm:ss] do tempo da gravação; depois de 60 minutos, [▸ 64:28] (e após 99 minutos, [▸ 105:12]).`,
+		)
+	} else {
+		out = strings.ReplaceAll(
+			out,
+			`depois de 60 minutos, [64:28].`,
+			`depois de 60 minutos, [64:28] (e após 99 minutos, [105:12]).`,
+		)
+	}
+	return out
+}
+
+func ataPartSystem(part string) string {
+	return harmonizeAtaPrompt(AtaPrompt("BASE")+"\n\n"+AtaPrompt(partNames[part]), true)
+}
+
+func ataModelSystem(prompt string) string {
+	return harmonizeAtaPrompt(prompt, false)
+}
+
+func ataReviewPrompt() string {
+	return AtaPrompt("REVISAR") + "\nSe uma decisão for genuinamente limítrofe ou ambígua, inclua \"incerto\": true no item correspondente (caso contrário omita ou use false)."
 }
 
 // AtaAI is the AI the Ata talks to: the text passes (each with the model of its step) and the vision model.
@@ -106,77 +150,11 @@ func plainOf(text string) string {
 	return strings.TrimSpace(notLetters.ReplaceAllString(transcribe.WithoutAccents(text), " "))
 }
 
-var (
-	thinking = regexp.MustCompile(`(?s)<think>.*?</think>`)
-	fences   = regexp.MustCompile("```json|```")
-)
+var thinking = regexp.MustCompile(`(?is)<think>.*?</think>|<thinking>.*?</thinking>`)
 
-// JSONIn is the JSON of an answer: without <think>, without fences, and a JSON cut by the limit of tokens closed (meeting-material.ts).
+// JSONIn is the JSON of an answer: without <think>/<thinking>, without fences, and a JSON cut by the limit of tokens closed.
 func JSONIn(text string) Json {
-	t := fences.ReplaceAllString(thinking.ReplaceAllString(text, ""), "")
-	start := strings.Index(t, "{")
-	if start < 0 {
-		return nil
-	}
-	end := strings.LastIndex(t, "}")
-	if end > start {
-		var parsed any
-		if json.Unmarshal([]byte(t[start:end+1]), &parsed) == nil {
-			object, _ := parsed.(map[string]any)
-			return object
-		}
-	}
-	return salvage(t[start:])
-}
-
-func salvage(t string) Json {
-	for cut := len(t); cut > 1; {
-		head := t[:cut]
-		stack := []byte{}
-		inString, escaped := false, false
-		for i := 0; i < len(head); i++ {
-			ch := head[i]
-			if inString {
-				switch {
-				case escaped:
-					escaped = false
-				case ch == '\\':
-					escaped = true
-				case ch == '"':
-					inString = false
-				}
-				continue
-			}
-			switch ch {
-			case '"':
-				inString = true
-			case '{':
-				stack = append(stack, '}')
-			case '[':
-				stack = append(stack, ']')
-			case '}', ']':
-				if len(stack) > 0 {
-					stack = stack[:len(stack)-1]
-				}
-			}
-		}
-		if !inString {
-			closing := make([]byte, len(stack))
-			for i := range stack {
-				closing[i] = stack[len(stack)-1-i]
-			}
-			var parsed map[string]any
-			if json.Unmarshal([]byte(head+string(closing)), &parsed) == nil {
-				return parsed
-			}
-		}
-		next := strings.LastIndex(t[:cut-1], ",")
-		if next <= 0 {
-			break
-		}
-		cut = next
-	}
-	return nil
+	return ExtractJSONWithSalvage(text, true)
 }
 
 // pool runs `run` on every item, `size` at once, keeping the order of the results.
@@ -486,38 +464,170 @@ func stringsIn(value any) []string {
 	return out
 }
 
+// SharedContext returns the stable shared prefix (meeting data, spoken turns and screen reading)
+// reused identically across Ata passes for provider prompt caching.
+func (m Material) SharedContext() string {
+	return m.Dados + "\n\nFALAS:\n" + m.Falas + "\n\nLEITURA DA TELA:\n" + m.Tela
+}
+
+var finalStateKeys = []string{
+	"assuntos",
+	"compromissos",
+	"prazos",
+	"pedidos_sem_aceite",
+	"nao_ficou_claro",
+	"conflitos_com_a_tela",
+}
+
+func validFinalState(obj Json) bool {
+	if obj == nil {
+		return false
+	}
+	for _, key := range finalStateKeys {
+		if _, ok := obj[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+var ataFinalStateSchema = &transcribe.JSONSchemaSpec{
+	Name: "ata_final_state",
+	Schema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"assuntos": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"assunto":      map[string]any{"type": "string"},
+						"importancia":  map[string]any{"type": "string"},
+						"passos":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"estado_final": map[string]any{"type": "string"},
+						"descartado": map[string]any{
+							"type": "array",
+							"items": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"era":     map[string]any{"type": "string"},
+									"ficou":   map[string]any{"type": "string"},
+									"minutos": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+								},
+							},
+						},
+					},
+				},
+			},
+			"prazos": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"o_que":       map[string]any{"type": "string"},
+						"prazo_dito":  map[string]any{"type": "string"},
+						"minuto":      map[string]any{"type": "string"},
+						"vale_no_fim": map[string]any{"type": "boolean"},
+						"mudou":       map[string]any{"type": "string"},
+					},
+				},
+			},
+			"compromissos": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"quem":        map[string]any{"type": "string"},
+						"o_que":       map[string]any{"type": "string"},
+						"prazo":       map[string]any{"type": "string"},
+						"minuto":      map[string]any{"type": "string"},
+						"vale_no_fim": map[string]any{"type": "boolean"},
+						"mudou":       map[string]any{"type": "string"},
+					},
+				},
+			},
+			"pedidos_sem_aceite": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"o_que":      map[string]any{"type": "string"},
+						"pedido_por": map[string]any{"type": "string"},
+						"minuto":     map[string]any{"type": "string"},
+					},
+				},
+			},
+			"nao_ficou_claro":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"conflitos_com_a_tela": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		},
+	},
+}
+
 // UnderstandMeeting is the context and glossary pass, with the internal timeline beside it (understandMeeting).
 func UnderstandMeeting(ctx context.Context, m Material, ai AtaAI) (Context, error) {
-	user := m.Dados + "\n\nFALAS:\n" + m.Falas + "\n\nLEITURA DA TELA:\n" + m.Tela
+	shared := m.SharedContext()
 	var brief Json
 	var briefErr error
 	var timeline Json
+	var timelineErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		answer, err := ai.Text(ctx, "context", AtaPrompt("ENTENDER"), user, TextOptions{Max: 8000, JSON: true})
+		answer, err := ai.Text(ctx, "context", AtaPrompt("ENTENDER"), "Produza o JSON de CONTEXTO e GLOSSÁRIO desta reunião conforme as instruções.", TextOptions{
+			Max:          8000,
+			JSON:         true,
+			SharedPrefix: shared,
+			CacheSystem:  true,
+		})
 		brief, briefErr = JSONIn(answer), err
 	}()
 	go func() {
 		defer wg.Done()
-		for attempt := 0; attempt < 2; attempt++ {
-			answer, err := ai.Text(ctx, "context", AtaPrompt("ESTADO_FINAL"), user, TextOptions{Max: 8000})
+		temp := 0.15
+		promptsByAttempt := []string{
+			"Produza o JSON do ESTADO FINAL (linha do tempo interna) desta reunião conforme as instruções.",
+			"A resposta anterior não trouxe um JSON estruturado válido do ESTADO FINAL. Devolva SOMENTE um objeto JSON válido com as chaves esperadas (assuntos, prazos, compromissos, pedidos_sem_aceite, nao_ficou_claro, conflitos_com_a_tela), usando listas vazias [] quando não houver itens.",
+		}
+		var lastErr error
+		for attempt, prompt := range promptsByAttempt {
+			if attempt > 0 {
+				emitDegradation(ctx, "final_state_retried")
+			}
+			answer, err := ai.Text(ctx, "context", AtaPrompt("ESTADO_FINAL"), prompt, TextOptions{
+				Max:          8000,
+				JSON:         true,
+				JSONSchema:   ataFinalStateSchema,
+				Temperature:  &temp,
+				SharedPrefix: shared,
+				CacheSystem:  true,
+			})
 			if err != nil {
+				lastErr = err
 				if cancelled(ctx, err) {
+					timelineErr = err
 					return
 				}
 				continue
 			}
-			if found := JSONIn(answer); found != nil && (len(listOfJSON(found["assuntos"])) > 0 || len(listOfJSON(found["compromissos"])) > 0) {
+			if found := JSONIn(answer); validFinalState(found) {
 				timeline = found
 				return
 			}
+			lastErr = fmt.Errorf("estado final da reunião não retornou JSON estruturado válido")
+		}
+		if lastErr != nil {
+			timelineErr = lastErr
+		} else {
+			timelineErr = fmt.Errorf("estado final da reunião não retornou JSON estruturado válido")
 		}
 	}()
 	wg.Wait()
 	if briefErr != nil {
 		return Context{}, briefErr
+	}
+	if timelineErr != nil {
+		return Context{}, timelineErr
 	}
 	if ctx.Err() != nil {
 		return Context{}, ctx.Err()

@@ -68,7 +68,7 @@ func (g *Generator) Report(user, code, textID, cardID, reason, note string) erro
 	g.working.Add(1)
 	go func() {
 		defer g.working.Done()
-		if err := g.ReportNow(context.Background(), user, code, textID, cardID, reason, note); err != nil {
+		if err := g.ReportNow(withLangMeta(context.Background(), user, textID), user, code, textID, cardID, reason, note); err != nil {
 			log.Printf("langs: card %s of %s not made again: %v", cardID, textID, err)
 		}
 	}()
@@ -101,7 +101,7 @@ func (g *Generator) askJSON(ctx context.Context, models []ai.Model, prompt strin
 				last = err
 				break
 			}
-			if accept(stripFence(answer)) {
+			if extracted, ok := extractJSONString(answer); ok && accept(extracted) {
 				return model.ID, nil
 			}
 			last = errInvalidContent

@@ -65,44 +65,36 @@ func (a *seeingAtaAI) HasVision() bool { return true }
 func (a *seeingAtaAI) See(ctx context.Context, images []string, prompt string, tokens int) (string, error) {
 	maxTokens := max(tokens, visionMinTokens)
 	cfg := a.srv.goAI()
+	cfg.OnUsage = func(u transcribe.Usage) {
+		a.srv.metrics.RecordUsage(withStage(ctx, "ata_vision"), u, fallbackInfo{}, nil, nil)
+	}
 	a.mu.Lock()
 	a.used["vision"] = a.model
 	a.mu.Unlock()
-	var last error
-	for attempt := 1; attempt <= 4; attempt++ {
+	// Single-layer HTTP retries live inside cfg.SeeFull; here we only do at most 1 controlled recovery
+	// for truncation (finish == "length") or empty vision output (Spec 009 FR-025).
+	for attempt := 1; attempt <= 2; attempt++ {
 		see, err := cfg.SeeFull(a.provider, a.model, maxTokens, visionLimit, a.spend)
 		if err != nil {
 			return "", err
 		}
 		text, finish, err := see(ctx, images, prompt)
-		if err == nil {
-			trimmed := strings.TrimSpace(text)
-			if finish == "length" && attempt < 4 && maxTokens < maxAtaVisionTokens {
-				maxTokens = min(maxAtaVisionTokens, maxTokens*2)
-				err = errors.New("o modelo de visão gastou o limite de tokens e cortou a resposta")
-			} else if trimmed != "" {
-				return text, nil
-			} else {
-				err = errors.New("o modelo de visão respondeu vazio")
-			}
-		} else if ctx.Err() != nil {
-			return "", ctx.Err()
-		} else {
-			var refused *transcribe.Refused
-			if errors.As(err, &refused) && refused.Status != 429 && refused.Status < 500 {
-				return "", err
-			}
+		if err != nil {
+			return "", err
 		}
-		last = err
-		if attempt < 4 {
-			select {
-			case <-time.After(time.Duration(attempt) * ataRetryDelay):
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
+		trimmed := strings.TrimSpace(text)
+		if finish == "length" && attempt == 1 && maxTokens < maxAtaVisionTokens {
+			maxTokens = min(maxAtaVisionTokens, maxTokens*2)
+			continue
+		}
+		if trimmed != "" {
+			return text, nil
+		}
+		if attempt == 2 {
+			return "", errors.New("o modelo de visão respondeu vazio")
 		}
 	}
-	return "", last
+	return "", errors.New("o modelo de visão respondeu vazio")
 }
 
 func (a *serverAtaAI) spend(usd float64) {

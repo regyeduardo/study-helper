@@ -208,24 +208,127 @@ func lineageOf(row *libraryRow, lib library) []string {
 	return out
 }
 
-// selectionInput is what the explanation of a selection is written from (course-lesson.ts, selectionInput).
+// ExtractNeighborhood locates excerpt inside doc (exact match, then accent/whitespace-insensitive,
+// then leading 60-rune probe) and returns the nearest preceding markdown heading plus ~1500 runes
+// before and ~1500 runes after the selection (capped at maxRunes). Falls back to document head if not found.
+func ExtractNeighborhood(doc, excerpt string, maxRunes int) string {
+	if maxRunes <= 0 {
+		maxRunes = 4000
+	}
+	doc = strings.TrimSpace(doc)
+	if doc == "" {
+		return ""
+	}
+	docRunes := []rune(doc)
+	if len(docRunes) <= maxRunes {
+		return doc
+	}
+	needle := strings.TrimSpace(excerpt)
+	if needle == "" {
+		return string(docRunes[:maxRunes])
+	}
+
+	// 1. Locate byte offset of excerpt in doc
+	bytePos := strings.Index(doc, needle)
+	if bytePos < 0 {
+		// Case-insensitive search
+		bytePos = strings.Index(strings.ToLower(doc), strings.ToLower(needle))
+	}
+	if bytePos < 0 {
+		// Probe with first 60 runes of excerpt
+		nr := []rune(needle)
+		if len(nr) > 60 {
+			probe := strings.TrimSpace(string(nr[:60]))
+			bytePos = strings.Index(strings.ToLower(doc), strings.ToLower(probe))
+		}
+	}
+	if bytePos < 0 {
+		return string(docRunes[:maxRunes])
+	}
+
+	runeStart := len([]rune(doc[:bytePos]))
+	needleLen := len([]rune(needle))
+	runeEnd := min(len(docRunes), runeStart+needleLen)
+
+	beforeBudget := (maxRunes - min(needleLen, maxRunes/2)) / 2
+	if beforeBudget < 400 {
+		beforeBudget = 400
+	}
+	afterBudget := maxRunes - beforeBudget - min(needleLen, maxRunes/2)
+	if afterBudget < 400 {
+		afterBudget = 400
+	}
+
+	winStart := max(0, runeStart-beforeBudget)
+	winEnd := min(len(docRunes), runeEnd+afterBudget)
+
+	// Snap winStart forward to a paragraph or line boundary when cutting mid-paragraph
+	if winStart > 0 {
+		windowPrefix := string(docRunes[winStart:runeStart])
+		if idx := strings.Index(windowPrefix, "\n\n"); idx >= 0 && idx < 400 {
+			winStart += len([]rune(windowPrefix[:idx+2]))
+		} else if idx := strings.Index(windowPrefix, "\n"); idx >= 0 && idx < 200 {
+			winStart += len([]rune(windowPrefix[:idx+1]))
+		}
+	}
+	// Snap winEnd back to a paragraph/line boundary
+	if winEnd < len(docRunes) {
+		windowSuffix := string(docRunes[runeEnd:winEnd])
+		if idx := strings.LastIndex(windowSuffix, "\n\n"); idx > len(windowSuffix)/2 {
+			winEnd = runeEnd + len([]rune(windowSuffix[:idx]))
+		}
+	}
+
+	// Find nearest preceding markdown heading (#/##/###) before winStart so section context is preserved
+	heading := ""
+	if winStart > 0 {
+		before := string(docRunes[:winStart])
+		lines := strings.Split(before, "\n")
+		for i := len(lines) - 1; i >= 0; i-- {
+			l := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(l, "# ") || strings.HasPrefix(l, "## ") || strings.HasPrefix(l, "### ") {
+				heading = l
+				break
+			}
+		}
+	}
+
+	neighborhood := strings.TrimSpace(string(docRunes[winStart:winEnd]))
+	if heading != "" && !strings.HasPrefix(neighborhood, heading) {
+		neighborhood = heading + "\n\n[...]\n\n" + neighborhood
+	}
+	return neighborhood
+}
+
+// selectionInput builds the prompt input for explaining a selected excerpt (Spec 009 FR-015):
+// in 'context' mode it ALWAYS preserves document lineage and local neighborhood around the excerpt,
+// even when the user supplies a custom prompt/instruction.
 func selectionInput(row *libraryRow, content string, lib library, excerpt, prompt, mode string) string {
+	instruction := strings.TrimSpace(prompt)
 	if mode == "concept" {
-		instruction := strings.TrimSpace(prompt)
 		if instruction == "" {
 			instruction = "Explique o conceito por trás deste trecho, sem prender ao documento de origem."
 		}
 		return "Trecho selecionado:\n\n" + excerpt + "\n\nInstrução:\n\n" + instruction
 	}
-	if strings.TrimSpace(prompt) != "" {
-		return "Trecho selecionado:\n\n" + excerpt + "\n\nInstrução:\n\n" + strings.TrimSpace(prompt)
-	}
 	origin := []string{"Documento de origem: " + row.Name}
 	for _, step := range lineageOf(row, lib) {
 		origin = append(origin, "Veio de: "+step)
 	}
-	runes := []rune(content)
-	return strings.Join(origin, "\n") + "\n\nContexto do documento:\n\n" + string(runes[:min(len(runes), 1200)]) + "\n\nExplique o trecho abaixo, considerando de onde ele veio:\n\n" + excerpt
+	neighborhood := ExtractNeighborhood(content, excerpt, 4000)
+	var b strings.Builder
+	b.WriteString(strings.Join(origin, "\n"))
+	if neighborhood != "" {
+		b.WriteString("\n\nContexto do documento:\n\n")
+		b.WriteString(neighborhood)
+	}
+	b.WriteString("\n\nExplique o trecho abaixo, considerando de onde ele veio:\n\n")
+	b.WriteString(excerpt)
+	if instruction != "" {
+		b.WriteString("\n\nInstrução adicional do usuário:\n\n")
+		b.WriteString(instruction)
+	}
+	return b.String()
 }
 
 // runExplain: "Explicar" a selection (explainSelection): the new note (or the one it replaces) given back at once, then written.
@@ -235,8 +338,15 @@ func (srv *Server) runExplain(ctx context.Context, start JobStart, userID string
 	if err != nil || source == nil || source.RemovedAt != nil {
 		return srv.jobFailed(start, userID, "Arquivo de origem não encontrado.")
 	}
-	content := srv.readPart(ctx, userID, source, "text")
+	content := srv.noteText(ctx, userID, source)
 	made := srv.choiceOf("explicacao", asked.model, asked.prompt)
+	mode := asked.mode
+	if mode == "" {
+		mode = "context"
+	}
+	made["mode"] = mode
+	made["parentFileId"] = source.ID
+	made["sourceExcerpt"] = asked.excerpt
 	var folderID *string
 	switch {
 	case asked.folderID != nil:

@@ -103,9 +103,16 @@ func shapePart(raw, part string) (string, string, []PrintRequest) {
 }
 
 func writePart(ctx context.Context, part string, m Material, c Context, ai AtaAI) (string, string, []PrintRequest, error) {
-	system := AtaPrompt("BASE") + "\n\n" + AtaPrompt(partNames[part])
-	user := m.Dados + "\n\n" + c.ContextoGeral + "\n\nFALAS:\n" + m.Falas + "\n\nLEITURA DA TELA:\n" + m.Tela
-	raw, err := ai.Text(ctx, "write", system, user, TextOptions{Max: 6000})
+	system := ataPartSystem(part)
+	user := c.ContextoGeral
+	if strings.TrimSpace(user) == "" {
+		user = "Escreva esta parte da ata conforme as instruções."
+	}
+	raw, err := ai.Text(ctx, "write", system, user, TextOptions{
+		Max:          6000,
+		SharedPrefix: m.SharedContext(),
+		CacheSystem:  true,
+	})
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -249,10 +256,17 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 			return AtaResult{}, fmt.Errorf("modelo da ata desconhecido: %s", request.Model)
 		}
 		progress("Escrevendo a ata no modelo " + name)
-		user := material.Dados + "\n\n" + c.ContextoGeral + "\n\nFALAS:\n" + material.Falas + "\n\nLEITURA DA TELA:\n" + material.Tela
+		user := c.ContextoGeral
+		if strings.TrimSpace(user) == "" {
+			user = "Escreva a ata completa conforme as instruções."
+		}
 		var raw string
 		if err := run("Modelo: "+name, func() (err error) {
-			raw, err = ai.Text(ctx, "write", prompt, user, TextOptions{Max: 8000})
+			raw, err = ai.Text(ctx, "write", ataModelSystem(prompt), user, TextOptions{
+				Max:          8000,
+				SharedPrefix: material.SharedContext(),
+				CacheSystem:  true,
+			})
 			return
 		}); err != nil {
 			return AtaResult{}, err

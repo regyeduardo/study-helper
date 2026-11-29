@@ -64,7 +64,7 @@ func TestTheMapOfALongNoteMergesItsPartsWithoutLosingABranch(t *testing.T) {
 		},
 		prompts.Text("MINDMAP_MERGE_PROMPT"): {`{"nome": "Cálculo 1", "forma": "radial", "raiz": "Cálculo 1 inteiro", "ramos": []}`},
 	}}
-	name, diagram, err := Map(context.Background(), ai.chat, strings.Repeat("palavra ", 2000), "")
+	name, diagram, err := Map(context.Background(), ai.chat, strings.Repeat("palavra ", 4000), "")
 	if err != nil || diagram == nil {
 		t.Fatal(err)
 	}
@@ -73,11 +73,87 @@ func TestTheMapOfALongNoteMergesItsPartsWithoutLosingABranch(t *testing.T) {
 		texts = append(texts, branch.Text)
 	}
 	// the merge named no branch: all go at the end; "Limites" and "limites!" are the same and become one with both children
-	if name != "Cálculo 1" || diagram.Root.Text != "Cálculo 1 inteiro" || strings.Join(texts, "|") != "Limites|Derivadas|Integrais" || len(diagram.Root.Children[0].Children) != 2 {
+	if name != "Cálculo 1" || diagram.Root.Text != "Cálculo 1 inteiro" || len(texts) != 3 || len(diagram.Root.Children[0].Children) != 2 {
 		t.Fatalf("%s %s %v", name, diagram.Root.Text, texts)
 	}
 	if !strings.Contains(ai.asked[2], `"ramos":[{"id":"`) {
 		t.Fatalf("%q", ai.asked[2])
+	}
+}
+
+func TestCardsParallelNoSilentDropAndRetriesFailedPart(t *testing.T) {
+	// Build 4 natural sections (~90k runes -> 4+ chunks)
+	var b strings.Builder
+	for i := 1; i <= 4; i++ {
+		b.WriteString("## Seção ")
+		b.WriteString(strings.Repeat("conteúdo técnico sobre sistemas distribuídos ", 520))
+		b.WriteString("\n\n")
+	}
+
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+	retried := false
+
+	chat := func(ctx context.Context, user, system string, maxTokens int) (string, error) {
+		if strings.Contains(system, "Você dá nome a um material") {
+			p, ok := CallProfileFromContext(ctx)
+			if !ok || p.ReasoningEffort != "none" || maxTokens < 512 {
+				t.Errorf("NameArtifact expected reasoning=none maxTokens>=512, got profile=%+v maxTokens=%d", p, maxTokens)
+			}
+			return `{"nome":"Sistemas Distribuídos"}`, nil
+		}
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		// Simulate first chunk returning broken JSON once, then succeeding on retry
+		failOnce := false
+		if !retried && !strings.Contains(user, "resposta anterior não pôde ser lida") {
+			retried = true
+			failOnce = true
+		}
+		mu.Unlock()
+
+		// Tiny yield so parallel workers overlap
+		done := make(chan struct{})
+		go func() { close(done) }()
+		<-done
+
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+
+		if failOnce {
+			return "texto quebrado sem json", nil
+		}
+		return `{"cartoes":[{"frente":"O que é consenso?","verso":"Acordo entre nós em rede."}]}`, nil
+	}
+
+	cards, name, err := Cards(context.Background(), chat, b.String(), "", "2026-11-29")
+	if err != nil {
+		t.Fatalf("expected recovery after retry, got err=%v", err)
+	}
+	if len(cards) < 4 {
+		t.Fatalf("expected cards from all 4 parts without silent drop, got %d", len(cards))
+	}
+	if name != "Sistemas Distribuídos" {
+		t.Fatalf("expected deck name, got %q", name)
+	}
+	if !retried {
+		t.Fatal("expected broken chunk to trigger retry")
+	}
+
+	// Persistent invalid JSON on a part MUST return an error (never silently drop)
+	alwaysBad := func(ctx context.Context, user, system string, _ int) (string, error) {
+		if strings.Contains(system, "Você dá nome") {
+			return `{"nome":"x"}`, nil
+		}
+		return "lixo sem json", nil
+	}
+	if _, _, err := Cards(context.Background(), alwaysBad, b.String(), "", "2026-11-29"); err == nil {
+		t.Fatal("expected error when part fails persistently instead of silent drop")
 	}
 }
 

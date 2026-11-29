@@ -1042,6 +1042,20 @@ function followLive(repo: CombinedRepository | null): void {
     onMap: () => void import('@/stores/sync').then(({ useSyncStore }) => useSyncStore.getState().syncNow()).catch(() => undefined),
     // spec 007, história 2: the jobs of generating in the account, in Gerações of every device
     onJob: job => void import('@/stores/account-jobs').then(({ useAccountJobsStore }) => useAccountJobsStore.getState().apply(job as never)).catch(() => undefined),
+    // spec 009 (FR-012): progressive markdown streaming for open Aula/Explicação notes
+    onNoteStream: msg => void import('@/stores/jobs').then(({ useJobsStore }) => useJobsStore.getState().setLiveStream(msg.fileId, msg.jobId, msg.seq, msg.markdown)).catch(() => undefined),
+    onNoteStreamEnd: msg => {
+      if (msg.status === 'done') {
+        void import('@/stores/sync')
+          .then(({ useSyncStore }) => useSyncStore.getState().syncNow())
+          .catch(() => undefined)
+          .finally(() => {
+            void import('@/stores/jobs').then(({ useJobsStore }) => useJobsStore.getState().endLiveStream(msg.fileId, msg.jobId)).catch(() => undefined)
+          })
+      } else {
+        void import('@/stores/jobs').then(({ useJobsStore }) => useJobsStore.getState().endLiveStream(msg.fileId, msg.jobId)).catch(() => undefined)
+      }
+    },
   })
 }
 

@@ -7,7 +7,6 @@ import (
 	"math"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -74,76 +73,50 @@ const (
 )
 
 func (a *serverAtaAI) Text(ctx context.Context, pass, system, user string, o generate.TextOptions) (string, error) {
-	choice := a.srv.aiChoice()
-	provider, model := choice.target(a.uidFor(pass))
-	cfg := a.srv.goAI()
-	if provider == "" || cfg.Asks(provider) != nil {
+	use := passStep[pass]
+	if use == "" {
+		use = "ata"
+	}
+	pick := a.uidFor(pass)
+	chain := a.srv.ResolveFallbackChain(use, pick)
+	if len(chain) == 0 {
 		return "", errors.New("nenhum modelo de IA do servidor escreve a ata: escolha um em Configurações › Inteligência artificial")
 	}
-	a.mu.Lock()
-	a.used[pass] = model
-	a.mu.Unlock()
 	maxTokens := o.Max
 	if maxTokens <= 0 {
 		maxTokens = 6000
 	}
-	if reasoning.MatchString(model) {
+	if reasoning.MatchString(chain[0].Model) {
 		maxTokens = min(maxAtaTokens, maxTokens*2)
 	}
 	temperature := ataTemperature
 	if o.Temperature != nil {
 		temperature = *o.Temperature
 	}
-	ask := cfg.Measured(provider, model)
-	dropJSONMode := false
-	var last error
-	for attempt := 1; attempt <= 4; attempt++ {
-		opts := transcribe.AskOptions{MaxTokens: maxTokens, Temperature: &temperature}
-		if dropJSONMode {
-			opts.Extra = map[string]any{"response_format": nil}
-		}
-		text, usage, err := ask(ctx, user, system, opts)
-		if err == nil {
-			a.mu.Lock()
-			a.cost += usage.Cost
-			a.mu.Unlock()
-			trimmed := strings.TrimSpace(text)
-			truncated := usage.Finish == "length"
-			validJSON := !o.JSON || generate.JSONIn(text) != nil
-			if truncated && attempt < 4 && maxTokens < maxAtaTokens {
-				// Model hit max_tokens (thinking exhaustion or cut-off JSON/markdown): double budget and retry instead of accepting partial output.
-				spent := maxTokens
-				maxTokens = min(maxAtaTokens, maxTokens*2)
-				if o.JSON && trimmed != "" {
-					dropJSONMode = true
-				}
-				err = errors.New("A IA gastou o limite de " + strconv.Itoa(spent) + " tokens e a resposta foi cortada.")
-			} else if trimmed != "" && validJSON {
-				return text, nil
-			} else {
-				if o.JSON {
-					dropJSONMode = true
-				}
-				err = errors.New("A IA respondeu vazio ou sem JSON legível.")
-			}
-		} else if ctx.Err() != nil {
-			return "", ctx.Err()
-		} else {
-			var refused *transcribe.Refused
-			if errors.As(err, &refused) && refused.Status != 429 && refused.Status < 500 {
-				return "", err
-			}
-		}
-		last = err
-		if attempt < 4 {
-			select {
-			case <-time.After(time.Duration(attempt) * ataRetryDelay):
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
-		}
+	opts := transcribe.AskOptions{
+		MaxTokens:    maxTokens,
+		Temperature:  &temperature,
+		JSONMode:     o.JSON,
+		JSONSchema:   o.JSONSchema,
+		CacheSystem:  o.CacheSystem || o.SharedPrefix != "",
+		SharedPrefix: o.SharedPrefix,
 	}
-	return "", last
+	validate := func(text string, _ transcribe.Usage) error {
+		if o.JSON && generate.JSONIn(text) == nil {
+			return errors.New("A IA respondeu vazio ou sem JSON legível.")
+		}
+		return nil
+	}
+	// Single-layer HTTP retries + truncation doubling + hybrid fallback + metrics inside AskWithFallback (Spec 009 FR-025/026/028)
+	text, usage, _, err := a.srv.AskWithFallback(withStage(ctx, "ata_"+pass), use, pick, user, system, opts, validate)
+	if err != nil {
+		return "", err
+	}
+	a.mu.Lock()
+	a.used[pass] = usage.Model
+	a.cost += usage.Cost
+	a.mu.Unlock()
+	return text, nil
 }
 
 func (a *serverAtaAI) See(context.Context, []string, string, int) (string, error) {

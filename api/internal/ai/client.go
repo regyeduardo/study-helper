@@ -28,6 +28,31 @@ var defaultBases = map[string]string{
 	"openrouter": "https://openrouter.ai/api/v1",
 }
 
+// ChatUsage captures token counts, cache hits, cost, finish reason and timing for one Chat call.
+type ChatUsage struct {
+	Provider        string
+	Model           string
+	InputTokens     int
+	OutputTokens    int
+	CachedTokens    int
+	ReasoningTokens int
+	Cost            float64
+	CostEstimated   bool
+	FinishReason    string
+	DurationMs      int64
+}
+
+// defaultHTTPClient is a shared, connection-pooled HTTP client used when Client.HTTP is nil.
+var defaultHTTPClient = &http.Client{
+	Timeout: 2 * time.Minute,
+	Transport: &http.Transport{
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 32,
+		MaxConnsPerHost:     32,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
 // Client calls the providers. Keys come from the env (DEEPINFRA_API_KEY, OPENROUTER_API_KEY); Bases replace the addresses in tests.
 type Client struct {
 	Keys  map[string]string
@@ -35,6 +60,17 @@ type Client struct {
 	HTTP  *http.Client
 	// MaxTokens bounds the answer of Chat (the provider's default when zero; some cut long answers short)
 	MaxTokens int
+	// OnUsage, when set, is called after each successful chat completion with parsed usage metrics.
+	OnUsage func(ChatUsage)
+	// OnCall, when set, is called after every chat completion (success or error) with context and usage metrics.
+	OnCall func(context.Context, ChatUsage, error)
+}
+
+func (c *Client) httpClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return defaultHTTPClient
 }
 
 // paths are what goes after a provider's origin to reach its OpenAI-like API.
@@ -73,11 +109,7 @@ func (c *Client) do(ctx context.Context, model Model, path, contentType string, 
 	}
 	request.Header.Set("Authorization", "Bearer "+key)
 	request.Header.Set("Content-Type", contentType)
-	client := c.HTTP
-	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
-	}
-	response, err := client.Do(request)
+	response, err := c.httpClient().Do(request)
 	if err != nil {
 		return nil, ErrProviderDown
 	}
@@ -89,9 +121,47 @@ func (c *Client) do(ctx context.Context, model Model, path, contentType string, 
 	return out, nil
 }
 
+func shouldCacheControl(model Model) bool {
+	p := strings.ToLower(strings.TrimSpace(model.Provider))
+	id := strings.ToLower(strings.TrimSpace(model.ID))
+	return p == "anthropic" || (p == "openrouter" && strings.Contains(id, "claude"))
+}
+
 // Chat sends one user message and gives back the text of the answer; `asJSON` asks for a JSON object.
 func (c *Client) Chat(ctx context.Context, model Model, prompt string, asJSON bool) (string, error) {
-	request := map[string]any{"model": model.ID, "messages": []map[string]string{{"role": "user", "content": prompt}}}
+	text, _, err := c.ChatWithSystem(ctx, model, "", prompt, asJSON)
+	return text, err
+}
+
+// ChatSystem sends separate system and user messages (enabling prompt caching on the static system prompt)
+// and returns the answer text.
+func (c *Client) ChatSystem(ctx context.Context, model Model, system, user string, asJSON bool) (string, error) {
+	text, _, err := c.ChatWithSystem(ctx, model, system, user, asJSON)
+	return text, err
+}
+
+// ChatWithSystem sends optional system + user messages (adding cache_control for Anthropic/OpenRouter Claude),
+// parses real token/cache/cost/finish_reason usage, invokes OnUsage when set, and returns the text and ChatUsage.
+func (c *Client) ChatWithSystem(ctx context.Context, model Model, system, user string, asJSON bool) (string, ChatUsage, error) {
+	started := time.Now()
+	messages := make([]map[string]any, 0, 2)
+	if strings.TrimSpace(system) != "" {
+		if shouldCacheControl(model) {
+			messages = append(messages, map[string]any{
+				"role": "system",
+				"content": []map[string]any{{
+					"type":          "text",
+					"text":          system,
+					"cache_control": map[string]string{"type": "ephemeral"},
+				}},
+			})
+		} else {
+			messages = append(messages, map[string]any{"role": "system", "content": system})
+		}
+	}
+	messages = append(messages, map[string]any{"role": "user", "content": user})
+
+	request := map[string]any{"model": model.ID, "messages": messages}
 	if asJSON {
 		request["response_format"] = map[string]string{"type": "json_object"}
 	}
@@ -101,19 +171,69 @@ func (c *Client) Chat(ctx context.Context, model Model, prompt string, asJSON bo
 	body, _ := json.Marshal(request)
 	out, err := c.do(ctx, model, "/chat/completions", "application/json", body)
 	if err != nil {
-		return "", err
+		u := ChatUsage{Provider: model.Provider, Model: model.ID, DurationMs: time.Since(started).Milliseconds()}
+		if c.OnCall != nil {
+			c.OnCall(ctx, u, err)
+		}
+		return "", u, err
 	}
 	var answer struct {
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens         int `json:"prompt_tokens"`
+			CompletionTokens     int `json:"completion_tokens"`
+			PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+			PromptTokensDetails  struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			CompletionTokensDetails struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+			Cost          *float64 `json:"cost"`
+			EstimatedCost *float64 `json:"estimated_cost"`
+		} `json:"usage"`
 	}
 	if json.Unmarshal(out, &answer) != nil || len(answer.Choices) == 0 {
-		return "", ErrProviderDown
+		u := ChatUsage{Provider: model.Provider, Model: model.ID, DurationMs: time.Since(started).Milliseconds()}
+		if c.OnCall != nil {
+			c.OnCall(ctx, u, ErrProviderDown)
+		}
+		return "", u, ErrProviderDown
 	}
-	return answer.Choices[0].Message.Content, nil
+	usage := ChatUsage{
+		Provider:        model.Provider,
+		Model:           model.ID,
+		InputTokens:     answer.Usage.PromptTokens,
+		OutputTokens:    answer.Usage.CompletionTokens,
+		CachedTokens:    max(answer.Usage.PromptTokensDetails.CachedTokens, answer.Usage.PromptCacheHitTokens),
+		ReasoningTokens: answer.Usage.CompletionTokensDetails.ReasoningTokens,
+		FinishReason:    answer.Choices[0].FinishReason,
+		DurationMs:      time.Since(started).Milliseconds(),
+	}
+	switch {
+	case answer.Usage.Cost != nil && *answer.Usage.Cost >= 0:
+		usage.Cost = *answer.Usage.Cost
+	case answer.Usage.EstimatedCost != nil && *answer.Usage.EstimatedCost >= 0:
+		usage.Cost = *answer.Usage.EstimatedCost
+		usage.CostEstimated = true
+	case usage.InputTokens > 0 || usage.OutputTokens > 0:
+		if est, ok := EstimateCostUSD(model.Provider, model.ID, usage.InputTokens, usage.OutputTokens, usage.CachedTokens); ok {
+			usage.Cost = est
+			usage.CostEstimated = true
+		}
+	}
+	if c.OnUsage != nil {
+		c.OnUsage(usage)
+	}
+	if c.OnCall != nil {
+		c.OnCall(ctx, usage, nil)
+	}
+	return answer.Choices[0].Message.Content, usage, nil
 }
 
 // Speech is the model voice saying `text`, in mp3; `lang` goes to the voices that speak many languages (not to English).

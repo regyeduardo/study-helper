@@ -24,7 +24,7 @@ import (
 // serverDevice marks a job the server runs itself (no page enters it: the check of a page that never opened does not apply).
 const serverDevice = "servidor"
 
-// aiChoice is the administration's choice of models (app_settings `ai_uses`, as the app keeps it: providers, models, defaults by use).
+// aiChoice is the administration's choice of models (app_settings `ai_uses`, as the app keeps it: providers, models, defaults, steps, fallbacks).
 type aiChoice struct {
 	Providers []struct {
 		ID   string `json:"id"`
@@ -38,12 +38,50 @@ type aiChoice struct {
 	Defaults map[string]string `json:"defaults"`
 	// Steps are the own models of the steps of the Ata (Padrões por uso › Avançado)
 	Steps map[string]string `json:"steps"`
+	// Fallbacks are optional ordered fallback model uids per use configured in Admin › IA do app (Spec 009 Q1).
+	Fallbacks map[string][]string `json:"fallbacks"`
 }
 
 func (srv *Server) aiChoice() aiChoice {
+	raw := string(srv.aiUses())
+	srv.mu.Lock()
+	if srv.aiChoiceCached != nil && srv.aiChoiceRaw == raw {
+		cached := *srv.aiChoiceCached
+		srv.mu.Unlock()
+		return cached
+	}
+	srv.mu.Unlock()
+
 	var choice aiChoice
-	_ = json.Unmarshal(srv.aiUses(), &choice)
+	_ = json.Unmarshal([]byte(raw), &choice)
+
+	srv.mu.Lock()
+	srv.aiChoiceRaw = raw
+	srv.aiChoiceCached = &choice
+	srv.mu.Unlock()
 	return choice
+}
+
+// resolveUID resolves a use (or Ata step) transitively up its inheritance chain (step -> ata -> estudo, etc.).
+func (c aiChoice) resolveUID(use string) string {
+	use = normalizeAIUse(use)
+	if uid := c.Steps[use]; uid != "" {
+		if provider, _ := c.target(uid); provider != "" {
+			return uid
+		}
+	}
+	cur := use
+	visited := map[string]bool{}
+	for cur != "" && !visited[cur] {
+		visited[cur] = true
+		if uid := c.Defaults[cur]; uid != "" {
+			if provider, _ := c.target(uid); provider != "" {
+				return uid
+			}
+		}
+		cur = useParent[cur]
+	}
+	return ""
 }
 
 // target is the provider type and the model of a uid; "" when it is not in the choice.
@@ -63,6 +101,8 @@ func (c aiChoice) target(uid string) (string, string) {
 
 // uidFor is the model of a use, or of the use it inherits from (src/lib/ai/config.ts, uidFor).
 func (c aiChoice) uidFor(use, from string) string {
+	use = normalizeAIUse(use)
+	from = normalizeAIUse(from)
 	if uid := c.Defaults[use]; uid != "" {
 		if provider, _ := c.target(uid); provider != "" {
 			return uid
@@ -73,7 +113,7 @@ func (c aiChoice) uidFor(use, from string) string {
 			return uid
 		}
 	}
-	return ""
+	return c.resolveUID(use)
 }
 
 // goTranscription is a transcribeNote the backend in Go runs.
@@ -216,23 +256,45 @@ func (srv *Server) writePart(ctx context.Context, userID, id, part string, body 
 	return 0, errors.New("a nota mudou ao mesmo tempo; tente de novo")
 }
 
-// jobSays records the stage of a job the server runs (as the page does with POST /v1/jobs/{id}/progress).
+// jobSays records the stage of a job the server runs, updating last_progress_at and clearing
+// stalled_since ONLY when real progress occurred (Constitution IV / Spec 009 FR-029).
 func (srv *Server) jobSays(id, userID, message string, fraction *float64) {
 	job, err := srv.findJob(id, userID)
 	if err != nil || job == nil || job.State != "running" {
 		return
 	}
 	now := srv.now()
-	etaAt, basis := srv.estimate(job, fraction, now)
-	var eta, etaBasis, value any
+	var value any
+	var clamped *float64
+	if fraction != nil {
+		v := min(1, max(0, *fraction))
+		clamped = &v
+		value = v
+	}
+	moved := job.LastProgressAt == nil || job.LastProgress == nil || *job.LastProgress != message
+	if !moved && clamped != nil {
+		if job.Fraction == nil || (*clamped-*job.Fraction) >= 0.005 || (*job.Fraction-*clamped) >= 0.005 {
+			moved = true
+		}
+	}
+	if !moved {
+		return
+	}
+	etaAt, basis := srv.estimate(job, clamped, now)
+	var eta, etaBasis any
 	if etaAt != nil {
 		eta, etaBasis = ts(*etaAt), basis
 	}
-	if fraction != nil {
-		value = min(1, max(0, *fraction))
-	}
 	_, _ = srv.db.Exec(`UPDATE jobs SET stage = ?, fraction = ?, eta_at = ?, eta_basis = ?, last_progress = ?, last_progress_at = ?, stalled_since = NULL, updated_at = ? WHERE id = ?`,
 		message, value, eta, etaBasis, message, ts(now), ts(now), id)
+	srv.notifyJob(userID, id)
+}
+
+// jobHeartbeat records genuine ongoing activity (e.g., streaming tokens arriving) without fabricating a percentage.
+func (srv *Server) jobHeartbeat(id, userID, message string) {
+	now := srv.now()
+	_, _ = srv.db.Exec(`UPDATE jobs SET stage = ?, last_progress = ?, last_progress_at = ?, stalled_since = NULL, updated_at = ? WHERE id = ? AND state = 'running'`,
+		message, message, ts(now), ts(now), id)
 	srv.notifyJob(userID, id)
 }
 
@@ -431,19 +493,28 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 		spent += usd
 		spentMu.Unlock()
 	}
-	cfg := transcribe.Config{
-		FFmpeg: srv.ffmpegPath(), Keys: srv.cfg.AI.Keys, Origins: srv.cfg.AI.Origins, Language: language, Terms: terms, Recorder: recorder, TimesModel: plan.times,
-		Progress: func(stage string, done, total int) {
-			if total > 1 {
-				fraction := float64(done) / float64(total)
-				say(fmt.Sprintf("%s · parte %d de %d", stage, min(done+1, total), total), &fraction)
-				return
-			}
-			say(stage, nil)
-		},
+	cfg := srv.goAI()
+	cfg.Language = language
+	cfg.Terms = terms
+	cfg.Recorder = recorder
+	cfg.TimesModel = plan.times
+	cfg.Progress = func(stage string, done, total int) {
+		if total > 1 {
+			fraction := float64(done) / float64(total)
+			say(fmt.Sprintf("%s · parte %d de %d", stage, min(done+1, total), total), &fraction)
+			return
+		}
+		say(stage, nil)
 	}
-	if srv.cfg.HTTPClient != nil && len(srv.cfg.AI.Origins) > 0 {
-		cfg.HTTP = srv.cfg.HTTPClient
+	transcribeMetricCtx := withMetricScope(ctx, MetricScope{
+		JobID:   start.ID,
+		UserID:  plan.userID,
+		JobKind: "transcribe",
+		UseName: "transcricao",
+		Stage:   "transcribe_ai",
+	})
+	cfg.OnUsage = func(u transcribe.Usage) {
+		srv.metrics.RecordUsage(transcribeMetricCtx, u, fallbackInfo{}, nil, nil)
 	}
 	if srv.cfg.AI.Keys["openrouter"] == "" {
 		cfg.Listener = "-"
@@ -490,7 +561,23 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 	}
 	startedAt := srv.now()
 	result, err := hearWith(ctx, plan, cfg, media, volumes, workdir)
+	_, audioProvider := plan.engineName()
+	audioDurMs := srv.now().Sub(startedAt).Milliseconds()
 	if err != nil {
+		srv.metrics.Record(MetricEntry{
+			JobID:        start.ID,
+			UserID:       plan.userID,
+			JobKind:      "transcribe",
+			UseName:      "transcricao",
+			Stage:        "transcribe_audio",
+			Provider:     audioProvider,
+			Model:        plan.times,
+			Status:       "failed",
+			Attempts:     1,
+			DurationMs:   audioDurMs,
+			ErrorCode:    classifyFailureReason(err),
+			ErrorMessage: err.Error(),
+		})
 		if reading && !screenStarted.IsZero() {
 			stopScreen()
 			<-screenDone
@@ -500,6 +587,24 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 		}
 		return fail(err.Error())
 	}
+	var audioCostPtr *float64
+	if result.Cost > 0 {
+		c := result.Cost
+		audioCostPtr = &c
+	}
+	srv.metrics.Record(MetricEntry{
+		JobID:      start.ID,
+		UserID:     plan.userID,
+		JobKind:    "transcribe",
+		UseName:    "transcricao",
+		Stage:      "transcribe_audio",
+		Provider:   audioProvider,
+		Model:      plan.times,
+		Status:     "ok",
+		Attempts:   1,
+		DurationMs: audioDurMs,
+		CostUSD:    audioCostPtr,
+	})
 	spend(result.Cost)
 	recording := transcribe.Recording{Blocks: result.Blocks, Speakers: result.Speakers, Marks: json.RawMessage(`[]`), Warning: result.Warning}
 	if before.Recording != nil {

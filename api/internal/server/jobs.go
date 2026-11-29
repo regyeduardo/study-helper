@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,12 +24,11 @@ const (
 	jobNormalStep = 3 * time.Minute
 	jobTicketTTL  = 5 * time.Minute
 	jobMaxRun     = 3 * time.Hour
-	// up to this many jobs of one account run at the same time (FR-015)
-	jobsPerAccount = 2
-	// T190: places on the server when ESTUDO_GERADORES (all jobs) and ESTUDO_GERADORES_MIDIA (the media lane) are not set. Each job is a
-	// Chromium of about 420 MB (measured, e2e/playwright.trabalho.config.ts); a media job also decodes its video and its audio, and two of
-	// a long video do not fit the 3,8 GB of the server: one at a time, and the text jobs use the other places.
-	defaultGenerators      = 3
+	// up to this many text/media jobs of one account run at the same time (Spec 009 FR-003)
+	jobsPerAccount      = 4
+	jobsPerAccountMedia = 1
+	// Spec 009 (FR-003): pure-Go server concurrency limits (8 text slots; 1 media slot to stay <= 256 MB / 2 vCPU)
+	defaultGenerators      = 8
 	defaultMediaGenerators = 1
 	jobsKeptDays           = 30
 	jobDiedMessage         = "O trabalho parou de repente; tente de novo."
@@ -130,6 +130,7 @@ func (srv *Server) wakeJobs() {
 func (srv *Server) jobLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	ticks := 0
 	for {
 		select {
 		case <-srv.jobs.wake:
@@ -137,6 +138,10 @@ func (srv *Server) jobLoop() {
 		case <-ticker.C:
 			srv.checkStalls()
 			srv.dispatchJobs()
+			ticks++
+			if ticks%120 == 1 {
+				srv.metrics.CleanupOldMetrics()
+			}
 		}
 	}
 }
@@ -166,43 +171,114 @@ func (srv *Server) mediaGenerators() int {
 	return min(media, srv.generators())
 }
 
-// mediaLane is true (1) for the job `j` that may open the media of its note: a transcription, an Ata, or a note generated from a note that
-// keeps its media in the App (to transcribe it first, read its screen or send it to the model). Everything else is text (T190).
-const mediaLane = `(j.call IN ('transcribeNote', 'generateAta', 'generateFromNote') AND EXISTS (SELECT 1 FROM library_items i WHERE i.user_id = j.user_id AND i.id = j.file_id AND i.media IS NOT NULL))`
+// isMutatingNoteCall returns true for jobs that mutate the target file_id itself (must serialize on that note).
+// Read-only derivations (cards, mindmap, exam, explain, generateFromNote, text Ata) run in parallel safely.
+func isMutatingNoteCall(call string) bool {
+	switch call {
+	case "transcribeNote", "redoTranscript", "generatePending", "regenerate", "generateSecondTab":
+		return true
+	default:
+		return false
+	}
+}
+
+// classifyJobLane determines whether a job belongs to the restricted 'media' lane (decodes/processes audio or video)
+// or the high-concurrency 'text' lane (Spec 009 FR-003). Text jobs on already-transcribed media notes and
+// Ata "Só da transcrição" ALWAYS run in the 'text' lane.
+func (srv *Server) classifyJobLane(userID, call, fileID string, rawArgs json.RawMessage) string {
+	switch call {
+	case "transcribeNote":
+		return "media"
+	case "generateAta", "generateFromNote":
+		if fileID == "" {
+			return "text"
+		}
+		row, err := findRow(srv.db, userID, fileID)
+		if err != nil || row == nil || row.Media == nil {
+			return "text"
+		}
+		var args []json.RawMessage
+		_ = json.Unmarshal(rawArgs, &args)
+		argStr := func(idx int) string {
+			var s string
+			if idx < len(args) {
+				_ = json.Unmarshal(args[idx], &s)
+			}
+			return strings.TrimSpace(s)
+		}
+		if call == "generateAta" {
+			// args[7] is analyze mode ("transcricao" = Só da transcrição -> pure text!)
+			analyze := argStr(7)
+			if analyze == "transcricao" {
+				return "text"
+			}
+			return "media"
+		}
+		// generateFromNote: args[5] is analyze mode ("transcricao" / "quadros" / "audio" / "video" / "")
+		analyze := argStr(5)
+		if analyze == "transcricao" {
+			return "text"
+		}
+		if analyze == "" && row.Parts["transcript"] != "" {
+			// Already transcribed media note with no explicit raw media analysis -> text lane
+			return "text"
+		}
+		if analyze == "quadros" && row.Parts[screenIndexPart] != "" {
+			// Screen index already built -> no ffmpeg decoding needed
+			return "text"
+		}
+		return "media"
+	default:
+		return "text"
+	}
+}
 
 func (srv *Server) dispatchJobs() {
-	rows, err := srv.db.Query(`SELECT j.id, j.user_id, COALESCE(j.file_id, ''), ` + mediaLane + ` FROM jobs j WHERE j.state = 'queued' ORDER BY j.rowid`)
+	rows, err := srv.db.Query(`SELECT j.id, j.user_id, j.call, COALESCE(j.file_id, ''), COALESCE(j.lane, 'text') FROM jobs j WHERE j.state = 'queued' ORDER BY j.rowid`)
 	if err != nil {
 		return
 	}
 	type waiting struct {
-		id, user, file string
-		media          bool
+		id, user, call, file, lane string
 	}
 	var queue []waiting
 	for rows.Next() {
 		var item waiting
-		if rows.Scan(&item.id, &item.user, &item.file, &item.media) == nil {
+		if rows.Scan(&item.id, &item.user, &item.call, &item.file, &item.lane) == nil {
 			queue = append(queue, item)
 		}
 	}
 	rows.Close()
 	for _, item := range queue {
-		var total, media, mine, sameNote int
-		_ = srv.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(`+mediaLane+`), 0), COALESCE(SUM(j.user_id = ?), 0), COALESCE(SUM(j.user_id = ? AND j.file_id = ? AND ? != ''), 0) FROM jobs j WHERE j.state = 'running'`,
-			item.user, item.user, item.file, item.file).Scan(&total, &media, &mine, &sameNote)
+		var total, media, mine, mineMedia, sameNote int
+		_ = srv.db.QueryRow(`SELECT
+			COUNT(*),
+			COALESCE(SUM(COALESCE(j.lane, 'text') = 'media'), 0),
+			COALESCE(SUM(j.user_id = ?), 0),
+			COALESCE(SUM(j.user_id = ? AND COALESCE(j.lane, 'text') = 'media'), 0),
+			COALESCE(SUM(j.user_id = ? AND j.file_id = ? AND ? != '' AND (j.call IN ('transcribeNote','redoTranscript','generatePending','regenerate','generateSecondTab') OR ? = 1)), 0)
+			FROM jobs j WHERE j.state = 'running'`,
+			item.user, item.user, item.user, item.file, item.file, boolToInt(isMutatingNoteCall(item.call))).Scan(&total, &media, &mine, &mineMedia, &sameNote)
 		if total >= srv.generators() {
 			return
 		}
-		// the jobs of one note run in turn (FR-031): the Ata of a recording starts after its transcription; a media job waits for its lane,
-		// and the text jobs behind it go on
-		if mine >= jobsPerAccount || sameNote > 0 || (item.media && media >= srv.mediaGenerators()) {
+		isMedia := item.lane == "media"
+		if mine >= jobsPerAccount || sameNote > 0 || (isMedia && (media >= srv.mediaGenerators() || mineMedia >= jobsPerAccountMedia)) {
 			continue
 		}
 		srv.startJob(item.id, item.user)
 	}
 }
 
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// startJob transitions the job to 'running' and immediately returns to jobLoop;
+// ALL heavy S3/DB planning and runner resolution happen asynchronously inside the worker goroutine (Spec 009 FR-004).
 func (srv *Server) startJob(id, userID string) {
 	now := srv.now()
 	res, err := srv.db.Exec(`UPDATE jobs SET state = 'running', started_at = ?, ticket_hash = NULL, ticket_expires_at = NULL, device_id = ?, updated_at = ? WHERE id = ? AND state = 'queued'`,
@@ -220,29 +296,20 @@ func (srv *Server) startJob(id, userID string) {
 	srv.jobs.mu.Unlock()
 	srv.notifyJob(userID, id)
 	start := JobStart{ID: id, UserID: userID}
-	// T207 (FR-084; dono: "0 chromium"): every job runs in Go; a call without a runner in Go fails saying so, never in a browser
-	runner := srv.cfg.JobRunner
-	if runner == nil {
-		runner = srv.refused(userID, unreadable)
-	}
-	// T206 (FR-084): a transcription the backend in Go can make runs here, without the Chromium
-	if plan := srv.goTranscriptionOf(id, userID); plan != nil {
-		runner = func(ctx context.Context, start JobStart) error { return srv.runGoTranscription(ctx, start, plan) }
-	}
-	// T207: a generation already in Go runs here too
-	if run := srv.goGenerationOf(id, userID); run != nil {
-		runner = run
-	}
-	if srv.jobs.every != nil {
-		runner = srv.jobs.every
-	}
+
 	go func() {
+		defer func() {
+			cancel()
+			srv.jobs.mu.Lock()
+			delete(srv.jobs.cancels, id)
+			srv.jobs.mu.Unlock()
+			srv.wakeJobs()
+		}()
+
+		runner := srv.resolveJobRunner(ctx, id, userID)
 		err := runner(ctx, start)
-		cancel()
-		srv.jobs.mu.Lock()
-		delete(srv.jobs.cancels, id)
-		srv.jobs.mu.Unlock()
-		// the page went away without saying the end: a failure, with "Tentar de novo"
+
+		// the job went away without recording its end: mark failed with "Tentar de novo"
 		if res, _ := srv.db.Exec(`UPDATE jobs SET state = 'failed', error = ?, error_code = 'internal', finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'`,
 			jobDiedMessage, ts(srv.now()), ts(srv.now()), id); res != nil {
 			if changed, _ := res.RowsAffected(); changed > 0 {
@@ -252,8 +319,25 @@ func (srv *Server) startJob(id, userID string) {
 				srv.notifyJob(userID, id)
 			}
 		}
-		srv.wakeJobs()
 	}()
+}
+
+// resolveJobRunner runs inside the worker goroutine (never blocking jobLoop) and avoids duplicate
+// transcription/generation resolution (fixed if/else if bug).
+func (srv *Server) resolveJobRunner(ctx context.Context, id, userID string) func(ctx context.Context, start JobStart) error {
+	if srv.jobs.every != nil {
+		return srv.jobs.every
+	}
+	if plan := srv.goTranscriptionOf(id, userID); plan != nil {
+		return func(ctx context.Context, start JobStart) error { return srv.runGoTranscription(ctx, start, plan) }
+	}
+	if run := srv.goGenerationOfCtx(ctx, id, userID); run != nil {
+		return run
+	}
+	if srv.cfg.JobRunner != nil {
+		return srv.cfg.JobRunner
+	}
+	return srv.refused(userID, unreadable)
 }
 
 func (srv *Server) logf(format string, args ...any) {
@@ -307,9 +391,9 @@ func (srv *Server) jobOut(job *jobRow) map[string]any {
 	}
 	if job.State == "queued" {
 		var ahead int
-		// the order of arrival (rowid), the same order the queue starts them, among the jobs of the same lane (T190)
+		// the order of arrival (rowid), the same order the queue starts them, among the jobs of the same lane (T190 / Spec 009)
 		_ = srv.db.QueryRow(`SELECT COUNT(*) FROM jobs j, jobs me WHERE me.id = ? AND j.user_id = me.user_id AND j.state = 'queued' AND j.rowid < me.rowid
-			AND `+mediaLane+` = (SELECT `+strings.ReplaceAll(mediaLane, "j.", "me.")+`)`, job.ID).Scan(&ahead)
+			AND COALESCE(j.lane, 'text') = COALESCE(me.lane, 'text')`, job.ID).Scan(&ahead)
 		out["queuePosition"] = ahead + 1
 	}
 	return out
@@ -378,8 +462,9 @@ func (srv *Server) createJob(w http.ResponseWriter, r *http.Request, s *Session)
 	if body.TempUploadID != "" {
 		tempUpID = body.TempUploadID
 	}
-	if _, err := srv.db.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, scope, temp_upload_id, request, state, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?)`,
-		id, s.User.ID, body.Call, body.Call, fileID, body.Title, body.Scope, tempUpID, string(request), now, now); err != nil {
+	lane := srv.classifyJobLane(s.User.ID, body.Call, body.FileID, body.Args)
+	if _, err := srv.db.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, scope, lane, temp_upload_id, request, state, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?)`,
+		id, s.User.ID, body.Call, body.Call, fileID, body.Title, body.Scope, lane, tempUpID, string(request), now, now); err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return
 	}
@@ -603,15 +688,18 @@ func (srv *Server) estimate(job *jobRow, fraction *float64, now time.Time) (*tim
 	if len(spans) == 0 || job.StartedAt == nil {
 		return nil, ""
 	}
-	var total time.Duration
-	for _, span := range spans {
-		total += span
+	// True median of the last 20 completed durations (Spec 009 — resistant to outliers)
+	sort.Slice(spans, func(i, j int) bool { return spans[i] < spans[j] })
+	mid := len(spans) / 2
+	median := spans[mid]
+	if len(spans)%2 == 0 {
+		median = (spans[mid-1] + spans[mid]) / 2
 	}
 	from, err := time.Parse(time.RFC3339, *job.StartedAt)
 	if err != nil {
 		return nil, ""
 	}
-	eta := from.Add(total / time.Duration(len(spans)))
+	eta := from.Add(median)
 	if eta.Before(now) {
 		return nil, ""
 	}

@@ -16,9 +16,14 @@ import (
 // T207 (dono, 28/11: "Desapareça com esse node do backend"; FR-084): the generations asked in the account run in the backend in Go, one
 // call at a time as each one passed its tests; since the last one, none goes to a browser ("0 chromium").
 
-// goGenerationOf is the runner in Go of a job's call; what the Go cannot make is a runner that fails at once saying why (fallbacks.go),
-// never nil.
+// goGenerationOf wraps goGenerationOfCtx for legacy callers/tests.
 func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, start JobStart) error {
+	return srv.goGenerationOfCtx(context.Background(), id, userID)
+}
+
+// goGenerationOfCtx resolves the Go runner INSIDE the worker goroutine (never blocking jobLoop)
+// and binds MetricScope to ctx so every downstream AI call records generation_metrics and ai_usage.
+func (srv *Server) goGenerationOfCtx(planCtx context.Context, id, userID string) func(ctx context.Context, start JobStart) error {
 	var call, request string
 	if err := srv.db.QueryRow(`SELECT call, request FROM jobs WHERE id = ?`, id).Scan(&call, &request); err != nil {
 		return srv.refused(userID, unreadable)
@@ -37,10 +42,24 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		}
 		return out
 	}
+	wrap := func(kind, use string, fn func(ctx context.Context, start JobStart) error) func(ctx context.Context, start JobStart) error {
+		return func(ctx context.Context, start JobStart) error {
+			scoped := withMetricScope(ctx, MetricScope{JobID: start.ID, UserID: userID, JobKind: kind, UseName: use})
+			scoped = generate.WithProgress(scoped, func(stage string, done, total int) {
+				if total > 0 {
+					f := float64(done) / float64(total)
+					srv.jobSays(start.ID, userID, stage, &f)
+				} else {
+					srv.jobSays(start.ID, userID, stage, nil)
+				}
+			})
+			return fn(scoped, start)
+		}
+	}
 	switch call {
 	case "suggestTags":
 		fileID := text(0)
-		return func(ctx context.Context, start JobStart) error { return srv.runTags(ctx, start, userID, fileID) }
+		return wrap("etiquetas", "titulo", func(ctx context.Context, start JobStart) error { return srv.runTags(ctx, start, userID, fileID) })
 	case "generateArtifact":
 		var req artifactRequest
 		if len(asked.Args) > 0 {
@@ -49,8 +68,7 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		if req.Artifact != "mapa" && req.Artifact != "cartoes" {
 			return srv.refused(userID, unknownArtifact(req.Artifact))
 		}
-		// the old single map or deck of a note (the part `documents`) becomes an artifact first (old_artifacts.go)
-		return func(ctx context.Context, start JobStart) error { return srv.runArtifactOfOld(ctx, start, userID, req) }
+		return wrap(req.Artifact, req.Artifact, func(ctx context.Context, start JobStart) error { return srv.runArtifactOfOld(ctx, start, userID, req) })
 	case "generatePending":
 		fileID, model := text(0), text(1)
 		var instruction *string
@@ -58,39 +76,39 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 			said := text(2)
 			instruction = &said
 		}
-		plan := srv.pendingPlan(context.Background(), userID, fileID, model, instruction)
+		plan := srv.pendingPlan(planCtx, userID, fileID, model, instruction)
 		if plan == nil {
 			return srv.refused(userID, noteGone)
 		}
-		return func(ctx context.Context, start JobStart) error {
+		return wrap(agentUse[plan.agent], agentUse[plan.agent], func(ctx context.Context, start JobStart) error {
 			return srv.writeNote(ctx, start, userID, fileID, *plan)
-		}
+		})
 	case "regenerate":
 		fileID := text(0)
-		plan, pending := srv.regeneratePlan(context.Background(), userID, fileID)
+		plan, pending := srv.regeneratePlan(planCtx, userID, fileID)
 		if pending {
-			plan = srv.pendingPlan(context.Background(), userID, fileID, "", nil)
+			plan = srv.pendingPlan(planCtx, userID, fileID, "", nil)
 		}
 		if plan == nil {
 			return srv.refused(userID, noteGone)
 		}
-		return func(ctx context.Context, start JobStart) error {
+		return wrap(agentUse[plan.agent], agentUse[plan.agent], func(ctx context.Context, start JobStart) error {
 			return srv.writeNote(ctx, start, userID, fileID, *plan)
-		}
+		})
 	case "generateSecondTab":
 		fileID, agent, model, instruction := text(0), text(1), text(2), text(3)
-		plan := srv.secondTabPlan(context.Background(), userID, fileID, agent, model, instruction)
+		plan := srv.secondTabPlan(planCtx, userID, fileID, agent, model, instruction)
 		if plan == nil || agentPrompt[agent] == "" {
 			return srv.secondTabRefused(userID, fileID, agent)
 		}
-		return func(ctx context.Context, start JobStart) error {
+		return wrap(agentUse[plan.agent], agentUse[plan.agent], func(ctx context.Context, start JobStart) error {
 			return srv.writeNote(ctx, start, userID, fileID, *plan)
-		}
+		})
 	case "redoTranscript":
 		fileID, instruction, model := text(0), text(1), text(2)
-		return func(ctx context.Context, start JobStart) error {
+		return wrap("transcricao", "transcricao", func(ctx context.Context, start JobStart) error {
 			return srv.runRedo(ctx, start, userID, fileID, instruction, model)
-		}
+		})
 	case "generateRemaining":
 		folderID, model := text(0), text(1)
 		var instruction *string
@@ -98,16 +116,16 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 			said := text(2)
 			instruction = &said
 		}
+		lib := srv.libraryOf(userID)
 		plans := map[string]writing{}
-		for _, file := range srv.libraryOf(userID).remainingIn(folderID) {
-			plan := srv.pendingPlan(context.Background(), userID, file.ID, model, instruction)
+		for _, file := range lib.remainingIn(folderID) {
+			plan := srv.pendingPlanWithLib(planCtx, userID, file.ID, model, instruction, &lib)
 			if plan == nil {
-				// gone meanwhile
 				continue
 			}
 			plans[file.ID] = *plan
 		}
-		return func(ctx context.Context, start JobStart) error { return srv.runRemaining(ctx, start, userID, plans) }
+		return wrap("aula", "aula", func(ctx context.Context, start JobStart) error { return srv.runRemaining(ctx, start, userID, plans) })
 	case "explainSelection":
 		req := explainRequest{fileID: text(0), excerpt: text(1), prompt: text(2), mode: text(3), model: text(4)}
 		if len(asked.Args) > 5 {
@@ -121,7 +139,7 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 				req.folderID, req.replace = place.FolderID, place.Replace
 			}
 		}
-		return func(ctx context.Context, start JobStart) error { return srv.runExplain(ctx, start, userID, req) }
+		return wrap("explicacao", "explicacao", func(ctx context.Context, start JobStart) error { return srv.runExplain(ctx, start, userID, req) })
 	case "generateFromSelection":
 		fileID, excerpt, agent, model, instruction := text(0), text(1), text(2), text(3), text(5)
 		if agentPrompt[agent] == "" {
@@ -133,53 +151,52 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		if len(asked.Args) > 4 {
 			_ = json.Unmarshal(asked.Args[4], &place)
 		}
-		// a link is read first: the page, the PDF, the video (sources_jobs.go)
 		if link := linkIn(excerpt); link != "" {
 			var folderID *string
 			if place != nil {
 				folderID = place.FolderID
 			}
-			return srv.selectionLinkPlan(userID, fileID, link, agent, model, instruction, text(6), place != nil, folderID)
+			return wrap(agentUse[agent], agentUse[agent], srv.selectionLinkPlan(userID, fileID, link, agent, model, instruction, text(6), place != nil, folderID))
 		}
-		return func(ctx context.Context, start JobStart) error {
+		return wrap(agentUse[agent], agentUse[agent], func(ctx context.Context, start JobStart) error {
 			return srv.runFromSelection(ctx, start, userID, fileID, excerpt, agent, model, place != nil, func() *string {
 				if place != nil {
 					return place.FolderID
 				}
 				return nil
 			}(), instruction)
-		}
+		})
 	case "generateFromNote":
-		return srv.fromNotePlan(context.Background(), userID, asked.Args)
+		return wrap("nota", "estudo", srv.fromNotePlan(planCtx, userID, asked.Args))
 	case "generateAta":
-		return srv.ataPlan(context.Background(), userID, asked.Args)
+		return wrap("ata", "ata", srv.ataPlan(planCtx, userID, asked.Args))
 	case "createQuestions":
 		fileID, model, instruction := text(0), text(2), text(3)
 		var wrong []generate.Wrong
 		if len(asked.Args) > 1 {
 			_ = json.Unmarshal(asked.Args[1], &wrong)
 		}
-		return func(ctx context.Context, start JobStart) error {
+		return wrap("prova", "prova", func(ctx context.Context, start JobStart) error {
 			return srv.runExam(ctx, start, userID, fileID, wrong, model, instruction)
-		}
+		})
 	case "transcribeNote":
-		return srv.transcriptionRun(id, userID, asked.Args)
+		return wrap("transcricao", "transcricao", srv.transcriptionRun(id, userID, asked.Args))
 	case "startNewContent":
 		var arg json.RawMessage
 		if len(asked.Args) > 0 {
 			arg = asked.Args[0]
 		}
-		return func(ctx context.Context, start JobStart) error {
+		return wrap("aula", "aula", func(ctx context.Context, start JobStart) error {
 			return srv.runStartNewContent(ctx, start, userID, arg)
-		}
+		})
 	case "provisionalTitle", "examDiagnosis", "explainGaps", "readingExam", "acceptCourse", "rejectCourse":
 		var arg json.RawMessage
 		if len(asked.Args) > 0 {
 			arg = asked.Args[0]
 		}
-		return func(ctx context.Context, start JobStart) error {
+		return wrap(call, "estudo", func(ctx context.Context, start JobStart) error {
 			return srv.runAuxiliaryJob(ctx, start, userID, call, arg)
-		}
+		})
 	case "moveItems":
 		var arg json.RawMessage
 		if len(asked.Args) > 0 {
@@ -209,19 +226,49 @@ func (srv *Server) chatFor(use, from string, spend func(float64)) generate.Chat 
 	return srv.chatPicked("", use, from, spend)
 }
 
-// chatPicked is the model picked at the time (a uid), or else the one of the use.
+// chatPicked returns a resilient generate.Chat that honors CallProfile hints, runs hybrid fallback,
+// recovers truncation (finish_reason == "length"), and records generation_metrics + real ai_usage.
 func (srv *Server) chatPicked(pick, use, from string, spend func(float64)) generate.Chat {
-	choice := srv.aiChoice()
-	uid := pick
-	if provider, _ := choice.target(uid); provider == "" {
-		uid = choice.uidFor(use, from)
+	resolvedUse := normalizeAIUse(use)
+	chain := srv.ResolveFallbackChain(resolvedUse, pick)
+	if len(chain) == 0 && from != "" {
+		resolvedUse = normalizeAIUse(from)
+		chain = srv.ResolveFallbackChain(resolvedUse, pick)
 	}
-	provider, model := choice.target(uid)
-	cfg := srv.goAI()
-	if provider == "" || cfg.Asks(provider) != nil {
+	if len(chain) == 0 {
 		return nil
 	}
-	return generate.Chat(cfg.ChatLimit(provider, model, spend))
+	return func(ctx context.Context, user, system string, maxTokens int) (string, error) {
+		opts := transcribe.AskOptions{MaxTokens: maxTokens}
+		var onDelta func(string)
+		callCtx := ctx
+		if p, ok := generate.CallProfileFromContext(ctx); ok {
+			opts.Temperature = p.Temperature
+			opts.ReasoningEffort = p.ReasoningEffort
+			opts.JSONMode = p.JSONMode
+			opts.JSONSchema = p.JSONSchema
+			opts.CacheSystem = p.CacheSystem
+			opts.SharedPrefix = p.SharedPrefix
+			onDelta = p.OnDelta
+			if p.Stage != "" {
+				callCtx = withStage(callCtx, p.Stage)
+			}
+		}
+		var (
+			text  string
+			usage transcribe.Usage
+			err   error
+		)
+		if onDelta != nil {
+			text, usage, _, err = srv.StreamWithFallback(callCtx, resolvedUse, pick, user, system, opts, onDelta, nil)
+		} else {
+			text, usage, _, err = srv.AskWithFallback(callCtx, resolvedUse, pick, user, system, opts, nil)
+		}
+		if err == nil && usage.Cost > 0 && spend != nil {
+			spend(usage.Cost)
+		}
+		return text, err
+	}
 }
 
 // noteText is what a note says: its text, or the text of its transcription.
@@ -669,9 +716,14 @@ func (srv *Server) webSearchFor(spend func(float64)) (generate.WebSearch, string
 	}, ""
 }
 
-// goAI is the AI of the server, for the requests made here.
+// goAI is the AI of the server, reusing the tuned HTTP pool and in-memory ModelCatalogCache (Spec 009 FR-005).
 func (srv *Server) goAI() transcribe.Config {
-	cfg := transcribe.Config{Keys: srv.cfg.AI.Keys, Origins: srv.cfg.AI.Origins}
+	cfg := transcribe.Config{
+		Keys:    srv.cfg.AI.Keys,
+		Origins: srv.cfg.AI.Origins,
+		HTTP:    srv.aiHTTP,
+		Catalog: srv.catalog,
+	}
 	if srv.cfg.HTTPClient != nil && len(srv.cfg.AI.Origins) > 0 {
 		cfg.HTTP = srv.cfg.HTTPClient
 	}

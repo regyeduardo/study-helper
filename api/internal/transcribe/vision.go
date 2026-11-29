@@ -19,10 +19,12 @@ var chatPaths = map[string]string{
 	"gemini": "/v1beta/openai/chat/completions", "groq": "/openai/v1/chat/completions", "together": "/v1/chat/completions",
 }
 
-// Asks says whether the server asks this provider (OpenAI format, with the server's key).
+// Asks says whether the server asks this provider (OpenAI format or Anthropic direct, with the server's key).
 func (c Config) Asks(provider string) error {
-	if _, ok := chatPaths[provider]; !ok {
-		return fmt.Errorf("o provedor %s ainda não roda no servidor", provider)
+	if provider != "anthropic" {
+		if _, ok := chatPaths[provider]; !ok {
+			return fmt.Errorf("o provedor %s ainda não roda no servidor", provider)
+		}
 	}
 	if c.Keys[provider] == "" {
 		return fmt.Errorf("falta a chave de %s no servidor", provider)
@@ -50,13 +52,20 @@ func (c Config) SeeFull(provider, model string, maxTokens int, limit time.Durati
 }
 
 func (c Config) seeWith(provider, model string, maxTokens int, limit time.Duration, keepThinking bool, spend func(float64)) (func(ctx context.Context, images []string, prompt string) (string, string, error), error) {
-	if _, ok := chatPaths[provider]; !ok {
-		return nil, fmt.Errorf("o modelo de visão de %s não roda no servidor", provider)
+	if provider != "anthropic" {
+		if _, ok := chatPaths[provider]; !ok {
+			return nil, fmt.Errorf("o modelo de visão de %s não roda no servidor", provider)
+		}
 	}
 	if err := c.Asks(provider); err != nil {
 		return nil, err
 	}
 	c = c.withDefaults()
+	if provider == "anthropic" {
+		return func(ctx context.Context, images []string, prompt string) (string, string, error) {
+			return c.seeAnthropic(ctx, model, maxTokens, limit, images, prompt, spend)
+		}, nil
+	}
 	return func(ctx context.Context, images []string, prompt string) (string, string, error) {
 		content := make([]map[string]any, 0, len(images)+1)
 		for _, image := range images {
@@ -83,7 +92,11 @@ func (c Config) seeWith(provider, model string, maxTokens int, limit time.Durati
 				body["reasoning"] = way
 			}
 			request, _ := json.Marshal(body)
-			raw, err := c.post(ctx, c.origin(provider)+chatPaths[provider], c.Keys[provider], "application/json", limit, func() (io.Reader, string) { return bytes.NewReader(request), "" }, "o modelo de visão")
+			started := time.Now()
+			raw, attempts, err := c.postWithHeaders(ctx, c.origin(provider)+chatPaths[provider], map[string]string{
+				"Authorization": "Bearer " + c.Keys[provider],
+				"Content-Type":  "application/json",
+			}, limit, func() (io.Reader, string) { return bytes.NewReader(request), "application/json" }, "o modelo de visão")
 			var refused *Refused
 			if way != nil && k < len(ways)-1 && errors.As(err, &refused) && (refused.Status == http.StatusBadRequest || refused.Status == http.StatusUnprocessableEntity) {
 				continue
@@ -94,7 +107,16 @@ func (c Config) seeWith(provider, model string, maxTokens int, limit time.Durati
 			if !keepThinking {
 				thinkingOf.Store(key, way)
 			}
-			return visionAnswerOf(raw, spend)
+			text, usage, err := visionUsageOf(raw, spend)
+			if err == nil {
+				usage.Provider = provider
+				usage.Model = model
+				usage.Attempts = attempts
+				usage.DurationMs = time.Since(started).Milliseconds()
+				c.estimateCostIfMissing(&usage)
+				c.notifyUsage(usage)
+			}
+			return text, usage.Finish, err
 		}
 		return "", "", errors.New("o modelo de visão recusou o pedido")
 	}, nil
@@ -122,7 +144,7 @@ func (p providerCost) said() (float64, bool) {
 	return 0, false
 }
 
-func visionAnswerOf(raw []byte, spend func(float64)) (string, string, error) {
+func visionUsageOf(raw []byte, spend func(float64)) (string, Usage, error) {
 	var answer struct {
 		Choices []struct {
 			Message struct {
@@ -130,15 +152,32 @@ func visionAnswerOf(raw []byte, spend func(float64)) (string, string, error) {
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage providerCost `json:"usage"`
+		Usage struct {
+			providerCost
+			Prompt     int `json:"prompt_tokens"`
+			Completion int `json:"completion_tokens"`
+		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil || len(answer.Choices) == 0 {
-		return "", "", errors.New("a IA respondeu vazio")
+		return "", Usage{}, errors.New("a IA respondeu vazio")
 	}
-	if cost, ok := answer.Usage.said(); ok && spend != nil {
-		spend(cost)
+	u := Usage{
+		Input:  answer.Usage.Prompt,
+		Output: answer.Usage.Completion,
+		Finish: answer.Choices[0].FinishReason,
 	}
-	return answer.Choices[0].Message.Content, answer.Choices[0].FinishReason, nil
+	if cost, ok := answer.Usage.said(); ok {
+		u.Cost = cost
+		if spend != nil {
+			spend(cost)
+		}
+	}
+	return answer.Choices[0].Message.Content, u, nil
+}
+
+func visionAnswerOf(raw []byte, spend func(float64)) (string, string, error) {
+	text, u, err := visionUsageOf(raw, spend)
+	return text, u.Finish, err
 }
 
 func answerOf(raw []byte, spend func(float64)) (string, error) {

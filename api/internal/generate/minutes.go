@@ -201,20 +201,30 @@ func Minutes(ctx context.Context, chat Chat, transcript string, rec *transcribe.
 	if rec != nil {
 		source = markedTranscript(rec)
 	}
-	pieces := []map[string]any{}
-	for _, piece := range Chunks(source) {
+	rawPieces := Chunks(source)
+	pieces, err := runPool(ctx, rawPieces, 4, func(pCtx context.Context, idx int, piece string) (map[string]any, error) {
+		callCtx := WithCallProfile(pCtx, CallProfile{
+			Stage:       "minutes_extract",
+			Temperature: floatPtr(0.2),
+			JSONMode:    true,
+			CacheSystem: len(rawPieces) > 1,
+		})
 		var written map[string]any
 		for try := 0; try < 2 && written == nil; try++ {
-			answer, err := chat(ctx, WithInstruction(piece, instruction), prompts.Text("MINUTES_EXTRACT_PROMPT"), 0)
+			answer, err := chat(callCtx, WithInstruction(piece, instruction), prompts.Text("MINUTES_EXTRACT_PROMPT"), 0)
 			if err != nil {
-				return "", "", err
+				return nil, err
 			}
 			written = ExtractJSON(answer)
 		}
 		if written == nil {
-			return "", "", errors.New("A IA não devolveu a ata no formato esperado, nem na segunda tentativa. Nada foi escrito; tente de novo.")
+			return nil, errors.New("A IA não devolveu a ata no formato esperado, nem na segunda tentativa. Nada foi escrito; tente de novo.")
 		}
-		pieces = append(pieces, written)
+		reportProgress(pCtx, fmt.Sprintf("Extraindo pontos da ata (%d de %d)", idx+1, len(rawPieces)), idx+1, len(rawPieces))
+		return written, nil
+	})
+	if err != nil {
+		return "", "", err
 	}
 	joined := map[string]any{"assunto": textOf(pieces[0]["assunto"]), "temas": []any{}, "passos": []any{}}
 	for _, piece := range pieces {

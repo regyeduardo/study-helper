@@ -181,7 +181,7 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 		defer srv.cleanupTempUpload(context.Background(), userID, req.UploadID)
 	}
 
-	srv.jobSays(start.ID, userID, "Lendo a fonte", floatPtr(0.15))
+	srv.jobSays(start.ID, userID, "Lendo a fonte", nil)
 	title := strings.TrimSpace(req.Title)
 	var sourceText string
 	var err error
@@ -259,9 +259,9 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 		noteType = "reading"
 		noteContent = sourceText
 	} else {
-		srv.jobSays(start.ID, userID, "Escrevendo a nota", floatPtr(0.55))
+		srv.jobSays(start.ID, userID, "Escrevendo a nota", nil)
 		spend := &jobSpending{}
-		ask := srv.chatFor("escrita", "tutor", spend.add)
+		ask := srv.chatFor("aula", "estudo", spend.add)
 		if ask == nil {
 			return srv.jobFailed(start, userID, "A IA do app não está configurada para Escrita. Avise o administrador.")
 		}
@@ -269,7 +269,6 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 		if err != nil {
 			return srv.jobFailed(start, userID, "A IA não conseguiu escrever a nota: "+err.Error())
 		}
-		srv.countAIUse(userID, &aiTokens{input: int64(len(sourceText) / 4), output: int64(len(noteContent) / 4)})
 		if req.Agent == "lesson" || req.Agent == "aula" {
 			noteType = "lesson"
 		}
@@ -286,7 +285,7 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 		return srv.finishLocalOrAccountJob(start, userID, result)
 	}
 
-	srv.jobSays(start.ID, userID, "Salvando na biblioteca", floatPtr(0.9))
+	srv.jobSays(start.ID, userID, "Salvando na biblioteca", nil)
 	fileID, err := srv.createNoteInApp(ctx, userID, req.FolderID, title, noteType, noteContent, map[string]any{
 		"origin": map[string]any{"input": req.Input, "url": req.URL, "name": req.FileName, "storage": req.Storage},
 	})
@@ -336,18 +335,18 @@ func (srv *Server) runAuxiliaryJob(ctx context.Context, start JobStart, userID, 
 	}
 
 	spend := &jobSpending{}
-	use := "escrita"
+	use := "aula"
 	if call == "examDiagnosis" || call == "readingExam" {
 		use = "prova"
 	} else if call == "provisionalTitle" {
-		use = "artefato"
+		use = "titulo"
 	}
-	ask := srv.chatFor(use, "tutor", spend.add)
+	ask := srv.chatFor(use, "estudo", spend.add)
 	if ask == nil {
 		return srv.jobFailed(start, userID, "A IA do app não está configurada para este uso. Avise o administrador.")
 	}
 
-	srv.jobSays(start.ID, userID, "Processando no servidor", floatPtr(0.4))
+	srv.jobSays(start.ID, userID, "Processando no servidor", nil)
 	var out any
 	var err error
 	switch call {
@@ -413,7 +412,6 @@ func (srv *Server) runAuxiliaryJob(ctx context.Context, start JobStart, userID, 
 	if err != nil {
 		return srv.jobFailed(start, userID, err.Error())
 	}
-	srv.countAIUse(userID, &aiTokens{input: int64(len(noteBody) / 4), output: 100})
 	rawOut, _ := json.Marshal(out)
 	return srv.finishLocalOrAccountJob(start, userID, rawOut)
 }

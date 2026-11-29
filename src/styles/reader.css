@@ -7,8 +7,17 @@
 @media (prefers-reduced-motion: reduce){.doc-more .ic{transition:none}}
 /* "Refazer…" of a note the AI wrote: beside "Detalhes", in the same quiet weight, with its own outline so it reads as an action */
 .doc-meta .doc-redo{gap:5px;padding:2px 8px;border:1px solid var(--border);border-radius:6px;text-decoration:none;color:var(--fg-muted)}
-.doc-meta .doc-redo:hover{background:var(--bg-hover);color:var(--fg)}
+.doc-meta .doc-redo:hover:not(:disabled){background:var(--bg-hover);color:var(--fg)}
 .doc-meta .doc-redo:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.doc-meta .doc-redo:disabled{opacity:.5;cursor:not-allowed}
+
+/* Spec 009: <WaitStatus> inside reader live banner wraps cleanly on narrow screens */
+.reader-live.reader-live-wait{align-items:flex-start;flex-wrap:wrap;gap:12px}
+.reader-live-body{flex:1 1 240px;min-width:0}
+.reader-live-cancel{flex:none;white-space:nowrap}
+@media (max-width: 600px){
+  .reader-live-cancel{width:100%;justify-content:center}
+}
 
 .doc-details{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 16px;justify-self:start;min-width:min(100%,320px);max-width:100%;margin:0;padding:10px 14px;border:1px solid var(--border-muted);border-radius:8px;background:var(--bg-subtle);font-size:13px}
 .doc-details>div{display:contents}

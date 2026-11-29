@@ -748,17 +748,22 @@ func TestMediaJobsRunOneAtATimeAndTextJobsDoNotWaitForThem(t *testing.T) {
 	waitState(t, h, bia, second["id"].(string), "done")
 }
 
-func TestTheServerTakesAtMostThreeJobsAtOnceByDefault(t *testing.T) {
+func TestTheServerTakesAtMostDefaultTextJobsAtOnce(t *testing.T) {
 	h, fake := jobsHarness(t, 0)
 	release := make(chan struct{})
 	fake.behave = blockUntil(release)
 	ana, _ := h.account("enabled", true, "ana@exemplo.com")
 	bia, _ := h.account("enabled", true, "bia@exemplo.com")
+	car, _ := h.account("enabled", true, "car@exemplo.com")
 	ids := map[string]*http.Client{}
 	for _, item := range []struct {
 		client *http.Client
 		note   string
-	}{{ana, "a"}, {ana, "b"}, {bia, "c"}, {bia, "d"}} {
+	}{
+		{ana, "a1"}, {ana, "a2"}, {ana, "a3"}, {ana, "a4"},
+		{bia, "b1"}, {bia, "b2"}, {bia, "b3"}, {bia, "b4"},
+		{car, "c1"},
+	} {
 		_, job := newJob(t, h, item.client, "generateFromNote", item.note)
 		ids[job["id"].(string)] = item.client
 	}
@@ -766,11 +771,11 @@ func TestTheServerTakesAtMostThreeJobsAtOnceByDefault(t *testing.T) {
 	for {
 		var running, queued int
 		_ = h.db.QueryRow(`SELECT COALESCE(SUM(state = 'running'), 0), COALESCE(SUM(state = 'queued'), 0) FROM jobs`).Scan(&running, &queued)
-		if running == 3 && queued == 1 {
+		if running == defaultGenerators && queued == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d running and %d queued, wanted 3 and 1", running, queued)
+			t.Fatalf("%d running and %d queued, wanted %d and 1", running, queued, defaultGenerators)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

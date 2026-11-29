@@ -9,6 +9,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/regyeduardo/study-helper/api/internal/ai"
 	"github.com/regyeduardo/study-helper/api/internal/prompts"
 )
 
@@ -74,34 +75,9 @@ func split(lines []string, limit int) [][]string {
 	return out
 }
 
-// ExtractJSON is the first JSON object in an answer (fences and text around it are ignored), as `extractJson` in mermaid.ts.
+// ExtractJSON is the unified, string-aware JSON object extractor (delegates to ai.ExtractJSON).
 func ExtractJSON(raw string) map[string]any {
-	stripped := strings.TrimSpace(raw)
-	if strings.HasPrefix(stripped, "```") {
-		stripped = regexp.MustCompile("^```[a-zA-Z]*\\n?").ReplaceAllString(stripped, "")
-		stripped = strings.TrimSpace(strings.TrimSuffix(stripped, "```"))
-	}
-	start := strings.Index(stripped, "{")
-	if start < 0 {
-		return nil
-	}
-	depth := 0
-	for index := start; index < len(stripped); index++ {
-		switch stripped[index] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				var out map[string]any
-				if json.Unmarshal([]byte(stripped[start:index+1]), &out) == nil {
-					return out
-				}
-				return nil
-			}
-		}
-	}
-	return nil
+	return ai.ExtractJSON(raw)
 }
 
 var (

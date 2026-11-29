@@ -583,7 +583,10 @@ func findWorkArea(ctx context.Context, screen AtaScreen, ai AtaAI) (*transcribe.
 //   - Screens WITHOUT OCR (e.g. uploaded videos or un-OCRed screens) use LER_TELA (structured transcription of cards, fields,
 //     sections, lists, URLs, and exact terms) across marked, pointed, and evenly spread remaining screens, falling back to
 //     transcription's `read` frames when a screen was not read by LER_TELA.
-func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame, ai AtaAI, asked *pointing, marks []MarkedMoment, speech func(a, z float64) string, progress func(string)) (screenReading, error) {
+//
+// speechProvider may wait on speakersFromTiles; LER_TELA does not depend on speaker names and starts immediately
+// once findWorkArea + pointAt complete, running concurrently with speakersFromTiles and SENTIDO_TELA.
+func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame, ai AtaAI, asked *pointing, marks []MarkedMoment, speechProvider func() (func(a, z float64) string, error), progress func(string)) (screenReading, error) {
 	screens := screen.Index.Screens
 	box := screen.area()
 	showing := func(at float64) int {
@@ -664,7 +667,12 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 		return screenReading{}, ctx.Err()
 	}
 	// Separate OCR-backed screens (SENTIDO_TELA) from no-OCR screens (LER_TELA so we never tell vision "não transcreva" without OCR).
-	questions := []screenLook{}
+	type ocrMarkTarget struct {
+		screens []int
+		mark    MarkedMoment
+	}
+	ocrMarked := []ocrMarkTarget{}
+	ocrChosen := []pointed{}
 	fullByIndex := map[int]*fullLook{}
 	fullOrder := []int{}
 	addFull := func(index int, at float64, mark *MarkedMoment) {
@@ -686,24 +694,14 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 			mark := item.mark
 			target := item.screens[len(item.screens)-1]
 			if hasOCR(target) {
-				questions = append(questions, screenLook{screens: item.screens, at: mark.At, falas: speech(mark.At-markBeforeS-5, mark.At+5), mark: &mark})
+				ocrMarked = append(ocrMarked, ocrMarkTarget{screens: item.screens, mark: mark})
 			} else {
 				addFull(target, mark.At, &mark)
 			}
 		}
 		for _, item := range chosen {
 			if hasOCR(item.index) {
-				lines := []string{}
-				for _, at := range item.ats {
-					lines = append(lines, strings.Split(speech(at-5, at+20), "\n")...)
-				}
-				kept := []string{}
-				for _, line := range uniqueStrings(lines) {
-					if line != "" {
-						kept = append(kept, line)
-					}
-				}
-				questions = append(questions, screenLook{screens: []int{item.index}, at: item.ats[0], falas: strings.Join(kept, "\n")})
+				ocrChosen = append(ocrChosen, item)
 			} else {
 				addFull(item.index, item.ats[0], nil)
 			}
@@ -721,85 +719,122 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 			}
 		}
 	}
-	if len(questions) > 0 {
-		progress(fmt.Sprintf("Perguntando à IA o sentido da tela (%d momentos)", len(questions)))
-	}
-	answers, err := pool(questions, looksAtOnce, func(look screenLook, _ int) (Json, error) {
-		image, err := crop(look.at)
-		if err != nil {
-			return nil, err
-		}
-		if image == "" {
-			return nil, nil
-		}
-		onScreen := []transcribe.OcrText{}
-		for _, index := range look.screens {
-			onScreen = append(onScreen, texts(index)...)
-		}
-		nota := ""
-		if look.mark != nil {
-			said := ""
-			if strings.TrimSpace(look.mark.Text) != "" {
-				said = " e anotou: «" + oneLine(look.mark.Text) + "»"
-			}
-			nota = "Quem gravou marcou este momento" + said + ". Diga o que, na tela, corresponde a isso."
-		}
-		orNothing := func(text, empty string) string {
-			if text == "" {
-				return empty
-			}
-			return text
-		}
-		falas := []rune(look.falas)
-		prompt := AtaPrompt("SENTIDO_TELA")
-		for _, swap := range [][2]string{
-			{"{{minuto}}", mmss(look.at)},
-			{"{{exato}}", orNothing(short(strings.Join(ocrLines(onScreen, true), " · "), 900), "(nada)")},
-			{"{{duvida}}", orNothing(short(strings.Join(ocrLines(onScreen, false), " · "), 300), "(nada)")},
-			{"{{falas}}", orNothing(string(falas[:min(len(falas), 1200)]), "(ninguém falando)")},
-			{"{{nota}}", nota},
-		} {
-			prompt = strings.Replace(prompt, swap[0], swap[1], 1)
-		}
-		answer, err := ai.See(ctx, []string{image}, prompt, lookTokens)
-		if err != nil {
-			if cancelled(ctx, err) {
-				return nil, err
-			}
-			return nil, nil
-		}
-		return JSONIn(answer), nil
-	})
-	if err != nil {
-		return screenReading{}, err
-	}
+
 	fullTargets := make([]*fullLook, 0, len(fullOrder))
 	sort.Ints(fullOrder)
 	for _, index := range fullOrder {
 		fullTargets = append(fullTargets, fullByIndex[index])
 	}
+
+	// Start LER_TELA immediately in a goroutine without waiting for speakersFromTiles/speechProvider.
+	var fullAnswers []Json
+	var fullErr error
+	var fullWG sync.WaitGroup
 	if len(fullTargets) > 0 {
 		progress(fmt.Sprintf("Lendo a tela (%d telas)", len(fullTargets)))
+		fullWG.Add(1)
+		go func() {
+			defer fullWG.Done()
+			fullAnswers, fullErr = pool(fullTargets, looksAtOnce, func(target *fullLook, _ int) (Json, error) {
+				image, err := crop(target.at)
+				if err != nil {
+					return nil, err
+				}
+				if image == "" {
+					return nil, nil
+				}
+				answer, err := ai.See(ctx, []string{image}, AtaPrompt("LER_TELA"), lerTelaTokens)
+				if err != nil {
+					if cancelled(ctx, err) {
+						return nil, err
+					}
+					return nil, nil
+				}
+				return JSONIn(answer), nil
+			})
+		}()
 	}
-	fullAnswers, err := pool(fullTargets, looksAtOnce, func(target *fullLook, _ int) (Json, error) {
-		image, err := crop(target.at)
+
+	questions := []screenLook{}
+	var answers []Json
+	var sentidoErr error
+	if len(ocrMarked) > 0 || len(ocrChosen) > 0 {
+		speech, err := speechProvider()
 		if err != nil {
-			return nil, err
+			fullWG.Wait()
+			return screenReading{}, err
 		}
-		if image == "" {
-			return nil, nil
+		for _, item := range ocrMarked {
+			mark := item.mark
+			questions = append(questions, screenLook{screens: item.screens, at: mark.At, falas: speech(mark.At-markBeforeS-5, mark.At+5), mark: &mark})
 		}
-		answer, err := ai.See(ctx, []string{image}, AtaPrompt("LER_TELA"), lerTelaTokens)
-		if err != nil {
-			if cancelled(ctx, err) {
+		for _, item := range ocrChosen {
+			lines := []string{}
+			for _, at := range item.ats {
+				lines = append(lines, strings.Split(speech(at-5, at+20), "\n")...)
+			}
+			kept := []string{}
+			for _, line := range uniqueStrings(lines) {
+				if line != "" {
+					kept = append(kept, line)
+				}
+			}
+			questions = append(questions, screenLook{screens: []int{item.index}, at: item.ats[0], falas: strings.Join(kept, "\n")})
+		}
+		progress(fmt.Sprintf("Perguntando à IA o sentido da tela (%d momentos)", len(questions)))
+		answers, sentidoErr = pool(questions, looksAtOnce, func(look screenLook, _ int) (Json, error) {
+			image, err := crop(look.at)
+			if err != nil {
 				return nil, err
 			}
-			return nil, nil
-		}
-		return JSONIn(answer), nil
-	})
-	if err != nil {
-		return screenReading{}, err
+			if image == "" {
+				return nil, nil
+			}
+			onScreen := []transcribe.OcrText{}
+			for _, index := range look.screens {
+				onScreen = append(onScreen, texts(index)...)
+			}
+			nota := ""
+			if look.mark != nil {
+				said := ""
+				if strings.TrimSpace(look.mark.Text) != "" {
+					said = " e anotou: «" + oneLine(look.mark.Text) + "»"
+				}
+				nota = "Quem gravou marcou este momento" + said + ". Diga o que, na tela, corresponde a isso."
+			}
+			orNothing := func(text, empty string) string {
+				if text == "" {
+					return empty
+				}
+				return text
+			}
+			falas := []rune(look.falas)
+			prompt := AtaPrompt("SENTIDO_TELA")
+			for _, swap := range [][2]string{
+				{"{{minuto}}", mmss(look.at)},
+				{"{{exato}}", orNothing(short(strings.Join(ocrLines(onScreen, true), " · "), 900), "(nada)")},
+				{"{{duvida}}", orNothing(short(strings.Join(ocrLines(onScreen, false), " · "), 300), "(nada)")},
+				{"{{falas}}", orNothing(string(falas[:min(len(falas), 1200)]), "(ninguém falando)")},
+				{"{{nota}}", nota},
+			} {
+				prompt = strings.Replace(prompt, swap[0], swap[1], 1)
+			}
+			answer, err := ai.See(ctx, []string{image}, prompt, lookTokens)
+			if err != nil {
+				if cancelled(ctx, err) {
+					return nil, err
+				}
+				return nil, nil
+			}
+			return JSONIn(answer), nil
+		})
+	}
+	fullWG.Wait()
+	if sentidoErr != nil {
+		return screenReading{}, sentidoErr
+	}
+	if fullErr != nil {
+		return screenReading{}, fullErr
 	}
 	meaning := map[int]Json{}
 	seenAtMark := map[string]string{}
@@ -945,6 +980,12 @@ func readIndexed(ctx context.Context, screen AtaScreen, read []transcribe.Frame,
 
 // readScreen is the screen read for the Ata or a note (readScreen with the index already made): no screens, nothing read.
 func readScreen(ctx context.Context, screen AtaScreen, read []transcribe.Frame, ai AtaAI, asked *pointing, marks []MarkedMoment, speech func(a, z float64) string, progress func(string)) (screenReading, error) {
+	return readScreenWithSpeech(ctx, screen, read, ai, asked, marks, func() (func(a, z float64) string, error) {
+		return speech, nil
+	}, progress)
+}
+
+func readScreenWithSpeech(ctx context.Context, screen AtaScreen, read []transcribe.Frame, ai AtaAI, asked *pointing, marks []MarkedMoment, speechProvider func() (func(a, z float64) string, error), progress func(string)) (screenReading, error) {
 	if len(screen.Index.Screens) == 0 {
 		return screenReading{area: screen.area(), marked: map[string]string{}}, nil
 	}
@@ -963,7 +1004,7 @@ func readScreen(ctx context.Context, screen AtaScreen, read []transcribe.Frame, 
 			screen.Index.Area = *found
 		}
 	}
-	return readIndexed(ctx, screen, read, ai, asked, marks, speech, progress)
+	return readIndexed(ctx, screen, read, ai, asked, marks, speechProvider, progress)
 }
 
 // --- who speaks, by the call's tiles (speakers-from-tiles.ts) ---
@@ -1488,8 +1529,9 @@ type ataScreenRead struct {
 	look      LookFn
 }
 
-// readAtaScreen is the start of buildAta with frames: where the speech points asked while the tiles are read, who speaks by the tiles,
-// the screen read, and (strict) the screen not read failing the Ata before anything is written.
+// readAtaScreen is the start of buildAta with frames: pointAt, speakersFromTiles, and findWorkArea run in parallel;
+// LER_TELA starts immediately once findWorkArea and pointAt complete without waiting for speakersFromTiles,
+// while SENTIDO_TELA and final assembly synchronize with speakersFromTiles for speaker names.
 func readAtaScreen(ctx context.Context, request AtaRequest, ai AtaAI, progress func(string), run func(string, func() error) error) (ataScreenRead, error) {
 	screen := *request.Screen
 	var watch *watchedAI
@@ -1505,45 +1547,77 @@ func readAtaScreen(ctx context.Context, request AtaRequest, ai AtaAI, progress f
 		close(asked.done)
 	}
 	out := ataScreenRead{ai: ai, recording: request.Recording}
+
+	tilesDone := make(chan struct{})
+	var (
+		tilesRec     = request.Recording
+		tilesRenamed bool
+		tilesRunErr  error
+		tilesErr     error
+	)
 	if looks {
 		progress("Vendo quem fala pelos quadros da chamada")
-		var named transcribe.Recording
-		var votes []TileVote
-		var tiles []string
-		var tilesErr error
-		if err := run("Quem fala (quadros da chamada)", func() error {
-			named, votes, tiles, tilesErr = speakersFromTiles(ctx, request.Recording, screen.Frames, ai)
-			return nil
-		}); err != nil {
-			return out, err
+		go func() {
+			defer close(tilesDone)
+			var named transcribe.Recording
+			var votes []TileVote
+			var tiles []string
+			tilesRunErr = run("Quem fala (quadros da chamada)", func() error {
+				named, votes, tiles, tilesErr = speakersFromTiles(ctx, request.Recording, screen.Frames, ai)
+				return nil
+			})
+			if tilesRunErr != nil || (tilesErr != nil && ctx.Err() != nil) {
+				return
+			}
+			if tilesErr == nil && len(named.Blocks) > 0 {
+				tilesRec = named
+				for i := range named.Speakers {
+					if i >= len(request.Recording.Speakers) || named.Speakers[i] != request.Recording.Speakers[i] {
+						tilesRenamed = true
+					}
+				}
+				said := []string{}
+				for _, vote := range votes {
+					name := vote.Name
+					if name == "" {
+						name = "?"
+					}
+					said = append(said, fmt.Sprintf("%s → %s (%d/%d)", vote.ID, name, vote.Votes, vote.Total))
+				}
+				progress("Quem fala: " + strings.Join(said, ", ") + "; quadros: " + strings.Join(tiles, ", "))
+			}
+		}()
+	} else {
+		close(tilesDone)
+	}
+
+	waitSpeech := func() (func(a, z float64) string, error) {
+		<-tilesDone
+		if tilesRunErr != nil {
+			return nil, tilesRunErr
 		}
 		if tilesErr != nil && ctx.Err() != nil {
-			return out, ctx.Err()
+			return nil, ctx.Err()
 		}
-		if tilesErr == nil && len(named.Blocks) > 0 {
-			out.recording = named
-			for i := range named.Speakers {
-				if i >= len(request.Recording.Speakers) || named.Speakers[i] != request.Recording.Speakers[i] {
-					out.renamed = true
-				}
-			}
-			said := []string{}
-			for _, vote := range votes {
-				name := vote.Name
-				if name == "" {
-					name = "?"
-				}
-				said = append(said, fmt.Sprintf("%s → %s (%d/%d)", vote.ID, name, vote.Votes, vote.Total))
-			}
-			progress("Quem fala: " + strings.Join(said, ", ") + "; quadros: " + strings.Join(tiles, ", "))
-		}
+		spoken := MeetingMaterial(documentNames(tilesRec), request.StartedAt, nil, "")
+		return spoken.FalasEntre, nil
 	}
-	spoken := MeetingMaterial(documentNames(out.recording), request.StartedAt, nil, "")
-	if err := run("Ler a tela compartilhada", func() (err error) {
-		out.reading, err = readScreen(ctx, screen, request.Recording.Frames, ai, asked, request.Marks, spoken.FalasEntre, progress)
+
+	readErr := run("Ler a tela compartilhada", func() (err error) {
+		out.reading, err = readScreenWithSpeech(ctx, screen, request.Recording.Frames, ai, asked, request.Marks, waitSpeech, progress)
 		return
-	}); err != nil {
-		return out, err
+	})
+	<-tilesDone
+	if tilesRunErr != nil {
+		return out, tilesRunErr
+	}
+	if tilesErr != nil && ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	out.recording = tilesRec
+	out.renamed = tilesRenamed
+	if readErr != nil {
+		return out, readErr
 	}
 	if screen.Strict {
 		if err := asked.check(); err != nil {

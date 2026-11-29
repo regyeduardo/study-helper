@@ -59,14 +59,19 @@ func (srv *Server) handleNoteChat(w http.ResponseWriter, r *http.Request, s *Ses
 
 	spend := &jobSpending{}
 	use := "tutor"
+	jobKind := "tutor"
+	stage := "tutor_reply"
 	if isMap {
-		use = "artefato"
+		use = "mapa"
+		jobKind = "mapa"
+		stage = "map_chat_reply"
 	}
 	ask := srv.chatFor(use, "tutor", spend.add)
 	if ask == nil {
 		fail(w, http.StatusServiceUnavailable, "ai_not_configured", nil)
 		return
 	}
+	chatCtx := withMetricScope(r.Context(), MetricScope{UserID: s.User.ID, JobKind: jobKind, UseName: use, Stage: stage})
 
 	wantSSE := strings.Contains(r.Header.Get("Accept"), "text/event-stream")
 	var flusher http.Flusher
@@ -83,9 +88,9 @@ func (srv *Server) handleNoteChat(w http.ResponseWriter, r *http.Request, s *Ses
 	var reply string
 	var err error
 	if isMap {
-		reply, err = generate.MapChatReply(r.Context(), ask, noteTitle, noteBody, mapSrc, req.Messages)
+		reply, err = generate.MapChatReply(chatCtx, ask, noteTitle, noteBody, mapSrc, req.Messages)
 	} else {
-		reply, err = generate.TutorReply(r.Context(), ask, noteTitle, noteBody, req.Messages)
+		reply, err = generate.TutorReply(chatCtx, ask, noteTitle, noteBody, req.Messages)
 	}
 	if err != nil {
 		if wantSSE {
@@ -99,8 +104,6 @@ func (srv *Server) handleNoteChat(w http.ResponseWriter, r *http.Request, s *Ses
 		fail(w, http.StatusBadGateway, "ai_failed", map[string]any{"message": err.Error()})
 		return
 	}
-
-	srv.countAIUse(s.User.ID, &aiTokens{input: int64((len(noteBody) + len(mapSrc)) / 4), output: int64(len(reply) / 4)})
 
 	if wantSSE {
 		doneJSON, _ := json.Marshal(map[string]any{"reply": reply})

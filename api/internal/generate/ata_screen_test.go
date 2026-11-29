@@ -476,3 +476,156 @@ func TestMeetingMaterialTelaEntreAndJanelasFallBackToRecordingFrames(t *testing.
 		t.Fatalf("TelaJanelas fallback got %q", got)
 	}
 }
+
+func TestReadAtaScreenRunsVisualStagesInParallel(t *testing.T) {
+	t.Run("findWorkArea and pointAt run concurrently with speakersFromTiles", func(t *testing.T) {
+		frames := meetingScreen(t) // full-frame 1920x1080 area -> triggers findWorkArea
+		tilesStarted := make(chan struct{})
+		areaStarted := make(chan struct{})
+		pointStarted := make(chan struct{})
+		releaseTiles := make(chan struct{})
+		var tilesOnce, areaOnce, pointOnce sync.Once
+
+		tilesPrompts, _ := screenPrompts()
+		ai := &seeingAta{
+			fakeAta: fakeAta{asked: map[string]string{}, answer: func(system, user string) string {
+				if system == prompts.Text("SCREEN_ASKS_PROMPT") {
+					pointOnce.Do(func() { close(pointStarted) })
+					return `{"horas": ["00:10"]}`
+				}
+				return ataAnswers(system, user)
+			}},
+			see: func(prompt string) (string, error) {
+				switch {
+				case prompt == tilesPrompts.Who || prompt == tilesPrompts.Tiles:
+					tilesOnce.Do(func() { close(tilesStarted) })
+					<-releaseTiles
+					return screenAnswers(prompt)
+				case strings.HasPrefix(prompt, AtaPrompt("AREA")[:30]):
+					areaOnce.Do(func() { close(areaStarted) })
+					return `{"caixa": [100, 100, 800, 900], "o_que_e": "planilha"}`, nil
+				default:
+					return screenAnswers(prompt)
+				}
+			},
+		}
+
+		doneCh := make(chan error, 1)
+		go func() {
+			_, err := BuildAta(context.Background(), AtaRequest{
+				Recording: meeting(),
+				Parts:     []string{"resumo"},
+				StartedAt: time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC),
+				Screen:    &AtaScreen{Frames: frames, Index: frames.index, Strict: true},
+			}, ai)
+			doneCh <- err
+		}()
+
+		timeout := time.After(3 * time.Second)
+		for _, ch := range []struct {
+			name string
+			c    chan struct{}
+		}{
+			{"speakersFromTiles", tilesStarted},
+			{"findWorkArea", areaStarted},
+			{"pointAt", pointStarted},
+		} {
+			select {
+			case <-ch.c:
+			case <-timeout:
+				close(releaseTiles)
+				t.Fatalf("timed out waiting for %s to start concurrently while speakersFromTiles is blocked", ch.name)
+			}
+		}
+		close(releaseTiles)
+		if err := <-doneCh; err != nil {
+			t.Fatalf("BuildAta failed: %v", err)
+		}
+	})
+
+	t.Run("LER_TELA starts as soon as findWorkArea and pointAt finish without waiting for speakersFromTiles", func(t *testing.T) {
+		index := ScreenIndex{
+			Width: 1920, Height: 1080,
+			Area: transcribe.Box{X: 0, Y: 0, W: 1920, H: 1080},
+			Screens: []transcribe.MarkedScreen{
+				{At: 0, End: 20}, // no OCR -> LER_TELA
+			},
+		}
+		frames := &keptFrames{t: t, index: index, photos: []string{photoOf(t, color.RGBA{230, 230, 230, 255}, 1280, 720)}}
+		tilesStarted := make(chan struct{})
+		lerTelaStarted := make(chan struct{})
+		releaseTiles := make(chan struct{})
+		var tilesOnce, lerOnce sync.Once
+
+		tilesPrompts, _ := screenPrompts()
+		ai := &seeingAta{
+			fakeAta: fakeAta{asked: map[string]string{}, answer: func(system, user string) string {
+				if system == prompts.Text("SCREEN_ASKS_PROMPT") {
+					return `{"horas": ["00:10"]}`
+				}
+				return ataAnswers(system, user)
+			}},
+			see: func(prompt string) (string, error) {
+				switch {
+				case prompt == tilesPrompts.Who || prompt == tilesPrompts.Tiles:
+					tilesOnce.Do(func() { close(tilesStarted) })
+					<-releaseTiles
+					return screenAnswers(prompt)
+				case strings.HasPrefix(prompt, AtaPrompt("AREA")[:30]):
+					return `{"caixa": [100, 100, 800, 900], "o_que_e": "planilha"}`, nil
+				case strings.HasPrefix(prompt, AtaPrompt("LER_TELA")[:30]):
+					lerOnce.Do(func() { close(lerTelaStarted) })
+					return `{"programa": "Sheets", "tela": "Orçamento", "campos": [{"rotulo": "Prazo", "valor": "sexta"}], "resumo": "Planilha de orçamento"}`, nil
+				default:
+					return screenAnswers(prompt)
+				}
+			},
+		}
+
+		type res struct {
+			done AtaResult
+			err  error
+		}
+		doneCh := make(chan res, 1)
+		go func() {
+			d, err := BuildAta(context.Background(), AtaRequest{
+				Recording: meeting(),
+				Parts:     []string{"resumo"},
+				StartedAt: time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC),
+				Screen:    &AtaScreen{Frames: frames, Index: index, Strict: true},
+			}, ai)
+			doneCh <- res{d, err}
+		}()
+
+		select {
+		case <-tilesStarted:
+		case <-time.After(3 * time.Second):
+			close(releaseTiles)
+			t.Fatal("timed out waiting for speakersFromTiles to start")
+		}
+		// LER_TELA MUST start BEFORE speakersFromTiles is released!
+		select {
+		case <-lerTelaStarted:
+		case <-time.After(3 * time.Second):
+			close(releaseTiles)
+			t.Fatal("LER_TELA did not start while speakersFromTiles was blocked — LER_TELA is still waiting on speakersFromTiles")
+		}
+		close(releaseTiles)
+		r := <-doneCh
+		if r.err != nil {
+			t.Fatalf("BuildAta failed: %v", r.err)
+		}
+		if r.done.Recording.Speakers[0].Name != "Bruno Costa" || !r.done.Renamed {
+			t.Fatalf("expected speaker names from tiles to still be applied, got %+v", r.done.Recording.Speakers)
+		}
+		var written string
+		for key, user := range ai.asked {
+			if strings.HasPrefix(key, "write|") {
+				written = user
+			}
+		}
+		if !strings.Contains(written, "Prazo=sexta") {
+			t.Fatalf("expected LER_TELA output in Ata write prompt, got:\n%s", written)
+		}
+	})
+}

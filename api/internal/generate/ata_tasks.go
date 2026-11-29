@@ -8,18 +8,55 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/regyeduardo/study-helper/api/internal/transcribe"
 )
 
-// The "Levantamento de tarefas" of the Ata (src/lib/generation/tasks.ts): candidates by piece of the meeting, merged and reviewed by 5
-// votes, verified against the speech, written one by one; what nobody owns and what was dropped in the meeting go apart.
+// The "Levantamento de tarefas" of the Ata (src/lib/generation/tasks.ts): candidates by piece of the meeting, merged and reviewed in a
+// single deterministic pass (with conditional tie-break only on explicit ambiguity), verified against the speech, written one by one;
+// what nobody owns and what was dropped in the meeting go apart.
 
 const (
-	taskWindow    = 420.0
-	taskStep      = 360.0
-	maxTaskChars  = 1300
-	reviewVotes   = 5
-	closingSecond = 100.0
+	taskWindow          = 420.0
+	taskStep            = 360.0
+	maxTaskChars        = 1300
+	reviewVotes         = 1
+	closingSecond       = 100.0
+	shortAcceptWindowS  = 90.0
+	minWindowSigTokens  = 4
+	minWindowMatchRatio = 0.75
 )
+
+var lineTimestampRe = regexp.MustCompile(`(?:\[▸\s*)?(\d{1,3}):(\d{2})`)
+
+// ParseTimestampSeconds extracts the first mm:ss or mmm:ss timestamp in line
+// and returns total seconds for numeric chronological sorting (e.g. 99:50 = 5990 < 100:05 = 6005).
+func ParseTimestampSeconds(line string) (int, bool) {
+	found := lineTimestampRe.FindStringSubmatch(line)
+	if found == nil {
+		return 0, false
+	}
+	m, err1 := strconv.Atoi(found[1])
+	s, err2 := strconv.Atoi(found[2])
+	if err1 != nil || err2 != nil || s >= 60 {
+		return 0, false
+	}
+	return m*60 + s, true
+}
+
+func sortSpeechLines(lines []string) {
+	sort.SliceStable(lines, func(i, j int) bool {
+		si, oki := ParseTimestampSeconds(lines[i])
+		sj, okj := ParseTimestampSeconds(lines[j])
+		if oki && okj {
+			return si < sj
+		}
+		if oki != okj {
+			return oki
+		}
+		return lines[i] < lines[j]
+	})
+}
 
 // PrintRequest is a print of the screen a part asks for.
 type PrintRequest struct {
@@ -35,10 +72,198 @@ func capFirst(s string) string {
 	return strings.ToUpper(string(r[0])) + string(r[1:])
 }
 
-// said is the speech a quote must have been said in.
-type said struct{ spoken string }
+var (
+	anchorContractions = map[string][]string{
+		"pra":  {"para"},
+		"pras": {"para", "as"},
+		"pro":  {"para", "o"},
+		"pros": {"para", "os"},
+		"ta":   {"esta"},
+		"to":   {"estou"},
+		"tava": {"estava"},
+		"ce":   {"voce"},
+		"vc":   {"voce"},
+		"tb":   {"tambem"},
+		"tbm":  {"tambem"},
+		"pq":   {"porque"},
+	}
+	anchorNumbers = map[string]string{
+		"zero":      "0",
+		"um":        "1",
+		"uma":       "1",
+		"dois":      "2",
+		"duas":      "2",
+		"tres":      "3",
+		"quatro":    "4",
+		"cinco":     "5",
+		"seis":      "6",
+		"sete":      "7",
+		"oito":      "8",
+		"nove":      "9",
+		"dez":       "10",
+		"onze":      "11",
+		"doze":      "12",
+		"treze":     "13",
+		"catorze":   "14",
+		"quatorze":  "14",
+		"quinze":    "15",
+		"dezesseis": "16",
+		"dezessete": "17",
+		"dezoito":   "18",
+		"dezenove":  "19",
+		"vinte":     "20",
+	}
+	anchorFillers = map[string]bool{
+		"ne":    true,
+		"tipo":  true,
+		"ai":    true,
+		"entao": true,
+		"assim": true,
+	}
+	anchorStopwords = map[string]bool{
+		"a": true, "o": true, "as": true, "os": true,
+		"de": true, "da": true, "do": true, "das": true, "dos": true,
+		"e": true, "em": true, "na": true, "no": true, "nas": true, "nos": true,
+		"para": true, "por": true, "com": true, "que": true, "se": true,
+		"ao": true, "aos": true, "ou": true, "eu": true, "ele": true, "ela": true,
+		"voce": true, "isso": true, "esse": true, "essa": true, "aqui": true,
+		"ali": true, "la": true, "ja": true, "so": true, "mas": true, "mais": true,
+	}
+	shortCommitments = []string{
+		"pode deixar comigo",
+		"deixa comigo",
+		"pode deixar",
+		"estou nessa",
+		"to nessa",
+		"eu assumo",
+		"eu resolvo",
+		"vou fazer",
+		"eu mando",
+		"eu pego",
+		"eu faco",
+		"combinado",
+		"fechado",
+		"assumo",
+		"comigo",
+		"beleza",
+		"feito",
+		"faco",
+	}
+)
 
-func saidIn(speech []string) said { return said{" " + plainOf(strings.Join(speech, " ")) + " "} }
+func normalizeAnchorTokens(text string, dropFillers bool) []string {
+	fields := strings.Fields(plainOf(text))
+	out := make([]string, 0, len(fields))
+	for _, tok := range fields {
+		if dropFillers && anchorFillers[tok] {
+			continue
+		}
+		if expanded, ok := anchorContractions[tok]; ok {
+			out = append(out, expanded...)
+			continue
+		}
+		if digit, ok := anchorNumbers[tok]; ok {
+			out = append(out, digit)
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func significantTokens(tokens []string) []string {
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if anchorStopwords[tok] {
+			continue
+		}
+		if len([]rune(tok)) <= 1 && (tok[0] < '0' || tok[0] > '9') {
+			continue
+		}
+		out = append(out, tok)
+	}
+	return out
+}
+
+func slidingWindowMatch(needle, haystack []string) bool {
+	if len(needle) < minWindowSigTokens || len(haystack) == 0 {
+		return false
+	}
+	want := make(map[string]int, len(needle))
+	for _, tok := range needle {
+		want[tok]++
+	}
+	needed := int(math.Ceil(minWindowMatchRatio * float64(len(needle))))
+	winSize := 2 * len(needle)
+	have := make(map[string]int, len(want))
+	matched := 0
+	left := 0
+	for right, tok := range haystack {
+		if w := want[tok]; w > 0 {
+			if have[tok] < w {
+				matched++
+			}
+			have[tok]++
+		}
+		if right-left+1 > winSize {
+			out := haystack[left]
+			left++
+			if w := want[out]; w > 0 {
+				if have[out] <= w {
+					matched--
+				}
+				have[out]--
+			}
+		}
+		if matched >= needed {
+			return true
+		}
+	}
+	return false
+}
+
+// said is the speech (plus secondary screen reading) a quote must be anchored in.
+type said struct {
+	spoken     string
+	spokenNorm string
+	spokenSig  []string
+	screen     string
+	screenNorm string
+	screenSig  []string
+	blocks     []Speech
+}
+
+func saidIn(speech []string) said {
+	return saidInWithScreen(speech, "", nil)
+}
+
+func saidInMaterial(m Material) said {
+	speech := make([]string, 0, len(m.Recording.Blocks)+len(m.Blocks))
+	for _, b := range m.Recording.Blocks {
+		speech = append(speech, b.Text)
+	}
+	if len(speech) == 0 {
+		for _, b := range m.Blocks {
+			speech = append(speech, b.Text)
+		}
+	}
+	return saidInWithScreen(speech, m.Tela, m.Blocks)
+}
+
+func saidInWithScreen(speech []string, screenText string, blocks []Speech) said {
+	joined := strings.Join(speech, " ")
+	spokenNormToks := normalizeAnchorTokens(joined, true)
+	screenNormToks := normalizeAnchorTokens(screenText, true)
+	return said{
+		spoken:     " " + plainOf(joined) + " ",
+		spokenNorm: " " + strings.Join(spokenNormToks, " ") + " ",
+		spokenSig:  significantTokens(spokenNormToks),
+		screen:     " " + plainOf(screenText) + " ",
+		screenNorm: " " + strings.Join(screenNormToks, " ") + " ",
+		screenSig:  significantTokens(screenNormToks),
+		blocks:     blocks,
+	}
+}
 
 var ellipsis = regexp.MustCompile(`\.\.\.|…`)
 
@@ -52,9 +277,106 @@ func (s said) pieces(quote any) []string {
 	return out
 }
 
+func matchInCorpus(piece string, rawCorpus, normCorpus string, sigCorpus []string, minWords int) bool {
+	if rawCorpus == "  " && normCorpus == "  " {
+		return false
+	}
+	rawToks := strings.Fields(piece)
+	normToks := normalizeAnchorTokens(piece, true)
+	if len(rawToks) >= minWords && strings.Contains(rawCorpus, " "+piece+" ") {
+		return true
+	}
+	if len(normToks) >= minWords && strings.Contains(normCorpus, " "+strings.Join(normToks, " ")+" ") {
+		return true
+	}
+	if sig := significantTokens(normToks); len(sig) >= minWindowSigTokens {
+		if slidingWindowMatch(sig, sigCorpus) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s said) someSpoken(quote any) bool {
+	for _, piece := range s.pieces(quote) {
+		if matchInCorpus(piece, s.spoken, s.spokenNorm, s.spokenSig, 3) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s said) some(quote any) bool {
 	for _, piece := range s.pieces(quote) {
-		if len(strings.Split(piece, " ")) >= 3 && strings.Contains(s.spoken, " "+piece+" ") {
+		if matchInCorpus(piece, s.spoken, s.spokenNorm, s.spokenSig, 3) {
+			return true
+		}
+		if matchInCorpus(piece, s.screen, s.screenNorm, s.screenSig, 3) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchedShortCommitment(quote any) string {
+	raw := " " + plainOf(jsText(quote)) + " "
+	norm := " " + strings.Join(normalizeAnchorTokens(jsText(quote), true), " ") + " "
+	for _, phrase := range shortCommitments {
+		if strings.Contains(raw, " "+phrase+" ") || strings.Contains(norm, " "+phrase+" ") {
+			return phrase
+		}
+	}
+	return ""
+}
+
+func textContainsShortCommitment(text, phrase string) bool {
+	raw := " " + plainOf(text) + " "
+	if strings.Contains(raw, " "+phrase+" ") {
+		return true
+	}
+	norm := " " + strings.Join(normalizeAnchorTokens(text, true), " ") + " "
+	return strings.Contains(norm, " "+phrase+" ")
+}
+
+// accepts validates an aceite["citacao"] against spoken speech ONLY (never screen text),
+// accepting full spoken quotes or legitimate short 1-2 word commitments ("combinado", "fechado", "eu faço", etc.).
+func (s said) accepts(quote any) bool {
+	if s.someSpoken(quote) {
+		return true
+	}
+	phrase := matchedShortCommitment(quote)
+	if phrase == "" {
+		return false
+	}
+	return strings.Contains(s.spoken, " "+phrase+" ") || strings.Contains(s.spokenNorm, " "+phrase+" ")
+}
+
+// acceptsFor validates an aceite["citacao"] and, when speaker blocks are available, verifies that
+// short 1-2 word commitments were actually spoken by the owner near the task timestamp (±90s).
+func (s said) acceptsFor(quote, who, taskMinute, acceptMinute any) bool {
+	if s.someSpoken(quote) {
+		return true
+	}
+	phrase := matchedShortCommitment(quote)
+	if phrase == "" {
+		return false
+	}
+	if len(s.blocks) == 0 {
+		return strings.Contains(s.spoken, " "+phrase+" ") || strings.Contains(s.spokenNorm, " "+phrase+" ")
+	}
+	ownerFirst := firstNameOf(who)
+	refSec := secsOf(taskMinute)
+	if math.IsNaN(refSec) {
+		refSec = secsOf(acceptMinute)
+	}
+	for _, b := range s.blocks {
+		if ownerFirst != "" && firstNameOf(b.Who) != ownerFirst {
+			continue
+		}
+		if !math.IsNaN(refSec) && math.Abs(b.At-refSec) > shortAcceptWindowS {
+			continue
+		}
+		if textContainsShortCommitment(b.Text, phrase) {
 			return true
 		}
 	}
@@ -67,9 +389,22 @@ func (s said) all(quote any) bool {
 		return false
 	}
 	for _, piece := range found {
-		if !strings.Contains(s.spoken, piece) {
-			return false
+		normPiece := strings.Join(normalizeAnchorTokens(piece, true), " ")
+		if strings.Contains(s.spoken, piece) || (normPiece != "" && strings.Contains(s.spokenNorm, " "+normPiece+" ")) {
+			continue
 		}
+		if strings.Contains(s.screen, piece) || (normPiece != "" && strings.Contains(s.screenNorm, " "+normPiece+" ")) {
+			continue
+		}
+		if sig := significantTokens(normalizeAnchorTokens(piece, true)); len(sig) >= minWindowSigTokens {
+			if slidingWindowMatch(sig, s.spokenSig) || slidingWindowMatch(sig, s.screenSig) {
+				continue
+			}
+		}
+		if s.accepts(piece) {
+			continue
+		}
+		return false
 	}
 	return true
 }
@@ -89,7 +424,7 @@ func asMap(value any) Json {
 	return m
 }
 
-// enforce: the speech proves the task, "aceita" needs the owner's own words, the base only literal quotes.
+// enforce: the speech proves the task, "aceita" needs the owner's own words, the base only anchored quotes.
 func enforce(task Json, s said) Json {
 	if task["manter"] == false {
 		return task
@@ -121,7 +456,7 @@ func enforce(task Json, s said) Json {
 				}
 			}
 		}
-		if accepted == nil || !s.some(accepted["citacao"]) || !ownerSaid {
+		if accepted == nil || !ownerSaid || !s.acceptsFor(accepted["citacao"], accepted["quem"], proof["minuto"], accepted["minuto"]) {
 			out["situacao"], out["situacao_detalhe"] = "pedida", "ninguém disse na gravação que faz"
 		}
 	}
@@ -163,14 +498,20 @@ func findCandidates(ctx context.Context, m Material, c Context, ai AtaAI) ([]Jso
 			chunks = append(chunks, [2]float64{a, a + taskWindow})
 		}
 	}
+	shared := m.Dados + "\n\n" + c.Contexto
 	got, err := pool(chunks, 6, func(chunk [2]float64, _ int) ([]Json, error) {
 		a, z := chunk[0], chunk[1]
 		screen := m.TelaEntre(a-60, z)
 		if screen == "" {
 			screen = "nada"
 		}
-		user := m.Dados + "\n\n" + c.Contexto + "\n\nFALAS DO TRECHO (" + mmss(a) + "–" + mmss(z) + "):\n" + m.FalasEntre(a, z) + "\n\nLEITURA DA TELA NO TRECHO:\n" + screen
-		answer, err := ai.Text(ctx, "candidates", AtaPrompt("CANDIDATAS"), user, TextOptions{Max: 6000, JSON: true})
+		user := "FALAS DO TRECHO (" + mmss(a) + "–" + mmss(z) + "):\n" + m.FalasEntre(a, z) + "\n\nLEITURA DA TELA NO TRECHO:\n" + screen
+		answer, err := ai.Text(ctx, "candidates", AtaPrompt("CANDIDATAS"), user, TextOptions{
+			Max:          6000,
+			JSON:         true,
+			SharedPrefix: shared,
+			CacheSystem:  true,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -194,6 +535,30 @@ func findCandidates(ctx context.Context, m Material, c Context, ai AtaAI) ([]Jso
 
 type taskPlan struct {
 	tasks, dropped, reverted []Json
+}
+
+var ataReviewSchema = &transcribe.JSONSchemaSpec{
+	Name: "ata_task_review",
+	Schema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"decisoes": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"n":       map[string]any{"type": "integer"},
+						"decisao": map[string]any{"type": "string", "enum": []string{"fica", "passo_de", "sai"}},
+						"de":      map[string]any{"type": "integer"},
+						"motivo":  map[string]any{"type": "string"},
+						"incerto": map[string]any{"type": "boolean"},
+					},
+					"required": []string{"n", "decisao", "de", "motivo"},
+				},
+			},
+		},
+		"required": []string{"decisoes"},
+	},
 }
 
 var commitWords = regexp.MustCompile(`(?i)\b(vou|eu fa[cç]o|deixa comigo|eu mando|pode deixar)\b`)
@@ -262,7 +627,12 @@ func mergeAndReview(ctx context.Context, m Material, c Context, ai AtaAI, cands 
 		asked, owner, deadline := jsText(or(cand["pedida_por"], "?")), jsText(or(cand["dono"], "?")), jsText(or(cand["prazo"], "-"))
 		lines = append(lines, fmt.Sprintf(`%s · %s · %s · pedida por %s · dono: %s · prazo: %s · %s · "%s" · %s · tela: %s`, jsText(cand["id"]), jsText(cand["minuto"]), jsText(cand["o_que"]), asked, owner, deadline, jsText(cand["situacao"]), jsText(cand["citacao"]), orEmpty(cand["detalhes"]), orEmpty(cand["tela"])))
 	}
-	answer, err := ai.Text(ctx, "candidates", AtaPrompt("JUNTAR"), m.Dados+"\n\n"+c.Contexto+"\n\nCANDIDATAS:\n"+strings.Join(lines, "\n"), TextOptions{Max: 5000, JSON: true})
+	answer, err := ai.Text(ctx, "candidates", AtaPrompt("JUNTAR"), "CANDIDATAS:\n"+strings.Join(lines, "\n"), TextOptions{
+		Max:          5000,
+		JSON:         true,
+		SharedPrefix: m.Dados + "\n\n" + c.Contexto,
+		CacheSystem:  true,
+	})
 	if err != nil {
 		return taskPlan{}, err
 	}
@@ -336,26 +706,92 @@ func mergeAndReview(ctx context.Context, m Material, c Context, ai AtaAI, cands 
 		return n >= 1 && n <= count && (d["decisao"] == "fica" || d["decisao"] == "sai" || (d["decisao"] == "passo_de" && de >= 1 && de <= count && de != n))
 	}
 	zero := 0.0
+	reviewSystem := ataReviewPrompt()
+	parseReview := func(answer string) ([]Json, map[int]bool) {
+		out := []Json{}
+		byItem := map[int]string{}
+		conflicted := map[int]bool{}
+		for _, d := range listOfJSON(JSONIn(answer)["decisoes"]) {
+			if !valid(d) {
+				continue
+			}
+			n := int(numberOf(d["n"]))
+			sig := jsText(d["decisao"]) + ":" + strconv.FormatFloat(numberOf(d["de"]), 'f', -1, 64)
+			if prev, exists := byItem[n]; exists && prev != sig {
+				conflicted[n] = true
+			}
+			byItem[n] = sig
+			out = append(out, d)
+		}
+		return out, conflicted
+	}
 	votes, err := pool(make([]int, reviewVotes), reviewVotes, func(_ int, _ int) ([]Json, error) {
-		answer, err := ai.Text(ctx, "review", AtaPrompt("REVISAR"), review, TextOptions{Max: 3000, JSON: true, Temperature: &zero})
+		answer, err := ai.Text(ctx, "review", reviewSystem, review, TextOptions{
+			Max:         3000,
+			JSON:        true,
+			JSONSchema:  ataReviewSchema,
+			Temperature: &zero,
+			CacheSystem: true,
+		})
 		if err != nil {
 			if cancelled(ctx, err) {
 				return nil, err
 			}
 			return []Json{}, nil
 		}
-		out := []Json{}
-		for _, d := range listOfJSON(JSONIn(answer)["decisoes"]) {
-			if valid(d) {
-				out = append(out, d)
+		parsed, conflicted := parseReview(answer)
+		for _, d := range parsed {
+			if conflicted[int(numberOf(d["n"]))] {
+				d["incerto"] = true
 			}
 		}
-		return out, nil
+		return parsed, nil
 	})
 	if err != nil {
 		return taskPlan{}, err
 	}
 	decisions := voteDecisions(votes, len(tarefas))
+	ambiguous := []int{}
+	for i, d := range decisions {
+		missing := numberOf(d["votos"]) == 0
+		uncertain := d["incerto"] == true
+		if missing || uncertain {
+			ambiguous = append(ambiguous, i+1)
+		}
+	}
+	if len(ambiguous) > 0 {
+		nums := make([]string, len(ambiguous))
+		for k, n := range ambiguous {
+			nums[k] = strconv.Itoa(n)
+		}
+		tieBreakUser := review + "\n\nDESEMPATE OBRIGATÓRIO: reavalie com rigor os itens ambíguos ou ausentes [" + strings.Join(nums, ", ") + "] e devolva a decisão definitiva para eles (com incerto: false)."
+		tieAnswer, tieErr := ai.Text(ctx, "review", reviewSystem, tieBreakUser, TextOptions{
+			Max:         3000,
+			JSON:        true,
+			JSONSchema:  ataReviewSchema,
+			Temperature: &zero,
+			CacheSystem: true,
+		})
+		if tieErr != nil {
+			if cancelled(ctx, tieErr) {
+				return taskPlan{}, tieErr
+			}
+		} else {
+			tieParsed, _ := parseReview(tieAnswer)
+			ambSet := map[int]bool{}
+			for _, n := range ambiguous {
+				ambSet[n] = true
+			}
+			for _, d := range tieParsed {
+				n := int(numberOf(d["n"]))
+				if ambSet[n] && n >= 1 && n <= len(decisions) {
+					resolved := copyJSON(d)
+					resolved["n"], resolved["votos"] = float64(n), float64(1)
+					decisions[n-1] = resolved
+				}
+			}
+		}
+	}
 	committedTask := func(index int) bool {
 		if index < 0 || index >= len(tarefas) {
 			return false
@@ -512,7 +948,7 @@ func verifyTasks(ctx context.Context, m Material, c Context, ai AtaAI, plan *tas
 				}
 			}
 		}
-		sort.Strings(lines)
+		sortSpeechLines(lines)
 		header := fmt.Sprintf("TAREFA A VERIFICAR: %d. %s", i+1, jsText(t["titulo"]))
 		if truthy(t["depende_de"]) {
 			header += " (depende de: " + jsText(t["depende_de"]) + ")"
@@ -655,13 +1091,25 @@ func writeTasks(ctx context.Context, m Material, c Context, ai AtaAI, tasks, ope
 	}()
 	go func() {
 		defer func() { done <- struct{}{} }()
-		answer, err := ai.Text(ctx, "write", AtaPrompt("ESCREVER_GERAL"), m.Dados+"\n\n"+c.ContextoGeral+"\n\nTAREFAS:\n"+lista, TextOptions{Max: 5000, JSON: true})
+		answer, err := ai.Text(ctx, "write", AtaPrompt("ESCREVER_GERAL"), "TAREFAS:\n"+lista, TextOptions{
+			Max:          5000,
+			JSON:         true,
+			SharedPrefix: m.Dados + "\n\n" + c.ContextoGeral,
+			CacheSystem:  true,
+		})
 		geral, errs[1] = JSONIn(answer), err
 	}()
 	go func() {
 		defer func() { done <- struct{}{} }()
 		zero := 0.0
-		answer, err := ai.Text(ctx, "pending", AtaPrompt("PENDENCIAS"), m.Dados+"\n\n"+c.ContextoCurto+"\n\nTAREFAS JÁ LEVANTADAS:\n"+strings.Join(minLines, "\n")+"\n\nFALAS:\n"+m.Falas, TextOptions{Max: 4000, JSON: true, Temperature: &zero})
+		user := c.ContextoCurto + "\n\nTAREFAS JÁ LEVANTADAS:\n" + strings.Join(minLines, "\n")
+		answer, err := ai.Text(ctx, "pending", AtaPrompt("PENDENCIAS"), user, TextOptions{
+			Max:          4000,
+			JSON:         true,
+			Temperature:  &zero,
+			SharedPrefix: m.SharedContext(),
+			CacheSystem:  true,
+		})
 		if err != nil {
 			if cancelled(ctx, err) {
 				errs[2] = err
@@ -683,7 +1131,7 @@ func writeTasks(ctx context.Context, m Material, c Context, ai AtaAI, tasks, ope
 
 var (
 	pendingKinds = []string{"divergencias", "cobrancas_de_fora", "vai_ter", "perguntas_abertas"}
-	citedMinute  = regexp.MustCompile(`\[▸\s*(\d{1,2}:\d{2})`)
+	citedMinute  = regexp.MustCompile(`\[▸\s*(\d{1,3}:\d{2})`)
 )
 
 func padMinute(s string) string {
@@ -897,11 +1345,7 @@ func assembleTasks(c Context, tasks []Json, bodies []string, geral Json, semDono
 
 // BuildTasks is the "Levantamento de tarefas" (buildTasks).
 func BuildTasks(ctx context.Context, m Material, c Context, ai AtaAI, look LookFn, progress func(string)) (string, string, []PrintRequest, error) {
-	speech := []string{}
-	for _, b := range m.Recording.Blocks {
-		speech = append(speech, b.Text)
-	}
-	s := saidIn(speech)
+	s := saidInMaterial(m)
 	progress("Tarefas: achando as candidatas trecho a trecho")
 	cands, err := findCandidates(ctx, m, c, ai)
 	if err != nil {

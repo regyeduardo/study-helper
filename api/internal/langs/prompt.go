@@ -5,9 +5,13 @@ import (
 	"strings"
 )
 
-// Prompt is what the AI gets for one piece of a text (prototipo/SCHEMA.md, v2): the piece, the items the language already has (to reuse
-// their ids) and the rules of the format. Everything the person answers is closed: the app grades it by itself, no AI judges.
-func Prompt(languageName, code string, piece []string, known []BaseItem, ready []ReadyItem, n, of int) string {
+// SystemPrompt returns the static format/pedagogical rules suitable for provider prompt caching.
+func SystemPrompt() string {
+	return promptRules
+}
+
+// UserPrompt returns the dynamic per-piece content (the piece text, ready shared items, and the learner's known items).
+func UserPrompt(languageName, code string, piece []string, known []BaseItem, ready []ReadyItem, n, of int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `You write study material for a Brazilian who is learning a language (%s, code "%s") from a text they chose (a song, an article, a dialogue...).
 This is piece %d of %d of the text. Teach EVERYTHING a learner needs to fully understand and use the language of this piece, from every area of the CEFR, not only words.
@@ -31,8 +35,13 @@ THE PIECE:
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString(promptRules)
 	return b.String()
+}
+
+// Prompt is what the AI gets for one piece of a text (prototipo/SCHEMA.md, v2): the piece, the items the language already has (to reuse
+// their ids) and the rules of the format. Everything the person answers is closed: the app grades it by itself, no AI judges.
+func Prompt(languageName, code string, piece []string, known []BaseItem, ready []ReadyItem, n, of int) string {
+	return UserPrompt(languageName, code, piece, known, ready, n, of) + SystemPrompt()
 }
 
 const promptRules = `ANSWER with ONE JSON object only (no text around it), with these keys:

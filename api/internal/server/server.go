@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/regyeduardo/study-helper/api/internal/ai"
 	"github.com/regyeduardo/study-helper/api/internal/blobs"
 	"github.com/regyeduardo/study-helper/api/internal/drive"
 	"github.com/regyeduardo/study-helper/api/internal/langs"
@@ -115,6 +116,12 @@ type Server struct {
 	tts       *speech.TTS
 	// Google Drive client used exclusively on the server (spec 008, FR-018)
 	drive *drive.Client
+	// Spec 009: shared tuned AI HTTP client, in-memory model catalog cache, cached aiChoice, and generation metrics recorder
+	aiHTTP         *http.Client
+	catalog        *ai.ModelCatalogCache
+	metrics        *MetricsRecorder
+	aiChoiceRaw    string
+	aiChoiceCached *aiChoice
 }
 
 func New(db *sql.DB, cfg Config) *Server {
@@ -132,6 +139,22 @@ func New(db *sql.DB, cfg Config) *Server {
 		cfg.Blobs = timedBlobs{inner: cfg.Blobs}
 	}
 	srv := &Server{db: db, read: db, cfg: cfg, keys: &jwksCache{}, live: newHub(), jobs: newJobsState(), thumbsGate: newThumbsGate(), screenIndexes: newScreenIndexState(), tokens: newAccessTokens(cfg.TokenKey)}
+	srv.aiHTTP = &http.Client{
+		Transport: &http.Transport{
+			MaxIdleConns:        128,
+			MaxIdleConnsPerHost: 32,
+			MaxConnsPerHost:     32,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 15 * time.Second,
+			ForceAttemptHTTP2:   true,
+		},
+	}
+	catalogHTTP := srv.aiHTTP
+	if len(cfg.AI.Origins) > 0 && cfg.HTTPClient != nil {
+		catalogHTTP = cfg.HTTPClient
+	}
+	srv.catalog = ai.NewModelCatalogCache(catalogHTTP, cfg.AI.Origins, cfg.AI.Keys)
+	srv.metrics = newMetricsRecorder(srv)
 	srv.drive = drive.NewClient(drive.Config{
 		ClientID:     cfg.Google.ClientID,
 		ClientSecret: cfg.Google.ClientSecret,
@@ -192,6 +215,7 @@ func (srv *Server) Handler() http.Handler {
 	route("/v1/ai/{provider}/{path...}", appOn, false, srv.aiProxy)
 	route("POST /v1/notes/{id}/tutor", appOn, false, srv.tutorChat)
 	route("POST /v1/notes/{id}/map-chat", appOn, false, srv.mapChat)
+	route("GET /v1/notes/{id}/stream", appOn, false, srv.getNoteStream)
 	// spec 004: the languages mode, only with the structure on
 	route("GET /v1/languages", appOn, false, srv.listLanguages)
 	route("POST /v1/languages", appOn, false, srv.addLanguage)
@@ -257,6 +281,9 @@ func (srv *Server) Handler() http.Handler {
 	adminRoute("PUT /v1/admin/settings", srv.adminSetSettings)
 	adminRoute("GET /v1/admin/ai", srv.adminAI)
 	adminRoute("PUT /v1/admin/ai", srv.adminSetAI)
+	adminRoute("POST /v1/admin/ai/refresh-catalog", srv.adminRefreshCatalog)
+	adminRoute("GET /v1/admin/metrics", srv.adminMetrics)
+	adminRoute("GET /v1/admin/metrics/jobs/{jobId}", srv.adminJobMetrics)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fail(w, http.StatusNotFound, "not_found", nil) }))
 	return srv.timed(srv.cors(mux))
 }

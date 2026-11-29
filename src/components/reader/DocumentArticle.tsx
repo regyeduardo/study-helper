@@ -7,6 +7,8 @@ import { SaveToDrive } from '@/components/library/SaveToDrive'
 import { SharedBadge } from '@/components/library/SharedBadge'
 import { Icon } from '@/components/ui/Icon'
 import { Popover } from '@/components/ui/Popover'
+import { WaitStatus } from '@/components/ui/WaitStatus'
+import { noteStream } from '@/controllers/api.controller'
 import { MasteryMeter, MotherBadge, TypeDot } from '@/components/library/Badges'
 import { DocumentNav } from '@/components/reader/DocumentNav'
 import GithubMarkdownView, { type PaintedQuote, type ReaderSelection } from '@/components/reader/GithubMarkdownView'
@@ -31,7 +33,7 @@ import { renameSpeakerOnClick } from '@/lib/transcription/rename-everywhere'
 import { SyncLocalBanner } from '@/components/library/SyncLocal'
 import { withRecorder } from '@/lib/transcription/turns'
 import { recorderName, useAccountStore } from '@/stores/account'
-import { asNoteJob, useAccountJobsStore, writingJob } from '@/stores/account-jobs'
+import { asNoteJob, useAccountJobsStore, waitOfNoteJob, writingJob } from '@/stores/account-jobs'
 import { type Heading, useDocumentStore } from '@/stores/document'
 import { useJobsStore } from '@/stores/jobs'
 import { liveFiles, useLibraryStore } from '@/stores/library'
@@ -145,7 +147,9 @@ export function DocumentHead({ meta, onInfo, transcribed = false }: { meta: File
   const files = useLibraryStore(state => state.files)
   const folders = useLibraryStore(state => state.folders)
   const openOverlay = useUiStore(state => state.open)
-  const writing = useJobsStore(state => state.jobs.some(job => job.fileId === meta.id && job.status === 'running'))
+  const writingLocal = useJobsStore(state => state.jobs.some(job => job.fileId === meta.id && job.status === 'running'))
+  const writingAccount = useAccountJobsStore(state => Boolean(writingJob(state.jobs, meta.id)))
+  const writing = writingLocal || writingAccount
   const [details, setDetails] = useState(false)
   const detailsId = useId()
   const folder = !(shared && meta.folderId === null)
@@ -373,6 +377,21 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
   // the account writing this note shows as one written here: its stage and Cancelar, never "ainda não foi escrita" (25/11)
   const inAccount = useAccountJobsStore(state => writingJob(state.jobs, fileId))
   const writing = job ?? (inAccount ? asNoteJob(inAccount, 'generation') : undefined)
+  // Spec 009 (FR-012): hydrate active progressive markdown snapshot on open/reload/reconnect
+  useEffect(() => {
+    if (!inAccount || inAccount.state !== 'running' || live) return
+    let active = true
+    void noteStream(fileId)
+      .then(snap => {
+        if (active && snap.active && typeof snap.markdown === 'string') {
+          useJobsStore.getState().setLiveStream(fileId, snap.jobId ?? inAccount.id, snap.seq ?? 1, snap.markdown)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [fileId, inAccount?.id, inAccount?.state, live])
   const search = new URLSearchParams(useLocation().search)
   const asked = Number(search.get('t'))
   // the words of the search that opened the note (FR-074)
@@ -471,10 +490,11 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
         </div>
       )}
       {writing && (
-        <div className="reader-live" role="status">
-          <Icon name="sync" className="spinning" />
-          <span style={{ flex: 1 }}>{writing.message}…</span>
-          <button className="btn danger" onClick={() => (job ? cancel(job.id) : inAccount && void useAccountJobsStore.getState().cancel(inAccount.id).catch(() => undefined))}>
+        <div className="reader-live reader-live-wait">
+          <div className="reader-live-body">
+            <WaitStatus wait={waitOfNoteJob(writing)} />
+          </div>
+          <button type="button" className="btn danger reader-live-cancel" onClick={() => (job ? cancel(job.id) : inAccount && void useAccountJobsStore.getState().cancel(inAccount.id).catch(() => undefined))}>
             Cancelar
           </button>
         </div>
