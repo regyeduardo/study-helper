@@ -318,14 +318,14 @@ func TestMedidaReal(t *testing.T) {
 	}
 
 	type measured struct {
-		Tarefa   string  `json:"tarefa"`
-		Estado   string  `json:"estado"`
-		Segundos float64 `json:"segundos"`
-		CustoUSD float64 `json:"custo_usd"`
-		Chamadas int     `json:"chamadas"`
-		SemCusto int     `json:"respostas_sem_custo"`
-		RSSGoMB  int     `json:"rss_go_mb"`
-		RSSFFmMB int     `json:"rss_ffmpeg_mb"`
+		Tarefa   string            `json:"tarefa"`
+		Estado   string            `json:"estado"`
+		Segundos float64           `json:"segundos"`
+		CustoUSD float64           `json:"custo_usd"`
+		Chamadas int               `json:"chamadas"`
+		SemCusto int               `json:"respostas_sem_custo"`
+		RSSGoMB  int               `json:"rss_go_mb"`
+		RSSFFmMB int               `json:"rss_ffmpeg_mb"`
 		Erro     string            `json:"erro,omitempty"`
 		Etapas   any               `json:"etapas,omitempty"`
 		Modelos  map[string]string `json:"modelos,omitempty"`
@@ -383,9 +383,9 @@ func TestMedidaReal(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(out, "transcript.json"), []byte(transcript), 0o600)
 	var seen struct {
 		Recording struct {
-			Blocks      []json.RawMessage `json:"blocks"`
-			Speakers    []json.RawMessage `json:"speakers"`
-			Frames      []struct {
+			Blocks   []json.RawMessage `json:"blocks"`
+			Speakers []json.RawMessage `json:"speakers"`
+			Frames   []struct {
 				At   float64 `json:"at"`
 				Text string  `json:"text"`
 			} `json:"frames"`

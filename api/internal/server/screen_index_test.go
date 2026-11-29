@@ -147,7 +147,11 @@ func useFakeAI(t *testing.T, h *harness) *sync.Map {
 	t.Helper()
 	providers, seen := fakeProviders(t)
 	h.srv.cfg.AI = AIConfig{Keys: map[string]string{"deepinfra": "di", "openrouter": "or"}, Origins: map[string]string{"deepinfra": providers.URL, "openrouter": providers.URL}}
-	h.srv.cfg.JobRunner = func(ctx context.Context, start JobStart) error { t.Error("went to the Chromium"); <-ctx.Done(); return nil }
+	h.srv.cfg.JobRunner = func(ctx context.Context, start JobStart) error {
+		t.Error("went to the Chromium")
+		<-ctx.Done()
+		return nil
+	}
 	uses := `{"providers":[{"id":"di","type":"deepinfra"},{"id":"or","type":"openrouter"}],"models":[{"uid":"di::openai/whisper-large-v3-turbo","pid":"di","mid":"openai/whisper-large-v3-turbo"},{"uid":"or::texto","pid":"or","mid":"texto"},{"uid":"or::visao","pid":"or","mid":"visao"}],"defaults":{"transcricao":"di::openai/whisper-large-v3-turbo","estudo":"or::texto","tela":"or::visao"}}`
 	if _, err := h.db.Exec(`INSERT OR REPLACE INTO app_settings (key, value) VALUES ('ai_uses', ?)`, uses); err != nil {
 		t.Fatal(err)

@@ -103,7 +103,7 @@ func (m MarkedScreens) Shots(ctx context.Context, times []float64) (map[float64]
 type See func(ctx context.Context, images []string, prompt string) (string, error)
 
 const (
-	sameScreen    = 8
+	sameScreen = 8
 	// T208: 8 looks at once in the server (the browser asks 4): ~117 looks of a 1h30 meeting
 	seeAtOnce     = 8
 	sure          = 0.9

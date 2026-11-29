@@ -390,7 +390,9 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 		srv.jobEnds(start.ID, start.UserID, `state = 'failed', error = ?, error_code = 'internal'`, message)
 		return nil, errors.New(message)
 	}
-	fail := func(reason string) (*transcribe.Recording, error) { return failAs("A transcrição não saiu: " + reason) }
+	fail := func(reason string) (*transcribe.Recording, error) {
+		return failAs("A transcrição não saiu: " + reason)
+	}
 	say := func(message string, fraction *float64) { srv.jobSays(start.ID, start.UserID, message, fraction) }
 	say("Abrindo a mídia", nil)
 	row := plan.row
