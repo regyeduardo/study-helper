@@ -29,35 +29,44 @@ var (
 )
 
 type sharedLink struct {
-	ID        string
-	UserID    string
-	ItemID    string
-	ItemKind  string
-	WithExams bool
-	Artifacts []string
-	CreatedAt string
-	Stopped   bool
+	ID          string
+	UserID      string
+	ItemID      string
+	ItemKind    string
+	Title       string
+	Live        bool
+	SourcePlace string
+	Bytes       int64
+	WithExams   bool
+	Artifacts   []string
+	CreatedAt   string
+	Stopped     bool
 	// spec 007 (história 4): nil = Permanente; UpdatedAt is when the deadline was last chosen
 	ExpiresAt *string
+	CleanedAt *string
 	UpdatedAt string
 }
 
-const linkColumns = `id, user_id, item_id, item_kind, with_exams, artifacts, created_at, stopped_at IS NOT NULL, expires_at, updated_at`
+const linkColumns = `id, user_id, item_id, item_kind, COALESCE(title, ''), live, source_place, bytes, with_exams, artifacts, created_at, stopped_at IS NOT NULL, expires_at, cleaned_at, updated_at`
 
 // linkDeadlines are the deadlines a link may have (spec 007, FR-032): 1, 3 or 7 days, or Permanente.
 var linkDeadlines = map[string]time.Duration{"1d": 24 * time.Hour, "3d": 3 * 24 * time.Hour, "7d": 7 * 24 * time.Hour, "never": 0}
 
 func scanLink(row scanner) (*sharedLink, error) {
 	var link sharedLink
-	var withExams int
+	var liveInt, withExams int
 	var artifacts string
-	var expires sql.NullString
-	if err := row.Scan(&link.ID, &link.UserID, &link.ItemID, &link.ItemKind, &withExams, &artifacts, &link.CreatedAt, &link.Stopped, &expires, &link.UpdatedAt); err != nil {
+	var expires, cleaned sql.NullString
+	if err := row.Scan(&link.ID, &link.UserID, &link.ItemID, &link.ItemKind, &link.Title, &liveInt, &link.SourcePlace, &link.Bytes, &withExams, &artifacts, &link.CreatedAt, &link.Stopped, &expires, &cleaned, &link.UpdatedAt); err != nil {
 		return nil, err
 	}
 	if expires.Valid {
 		link.ExpiresAt = &expires.String
 	}
+	if cleaned.Valid {
+		link.CleanedAt = &cleaned.String
+	}
+	link.Live = liveInt == 1
 	link.WithExams = withExams == 1
 	_ = json.Unmarshal([]byte(artifacts), &link.Artifacts)
 	return &link, nil
@@ -91,7 +100,11 @@ func (srv *Server) linkOut(link *sharedLink, kind, title string) map[string]any 
 	if artifacts == nil {
 		artifacts = []string{}
 	}
-	return map[string]any{"id": link.ID, "itemId": link.ItemID, "kind": kind, "title": title, "live": true, "withExams": link.WithExams, "artifacts": artifacts, "createdAt": link.CreatedAt,
+	place := link.SourcePlace
+	if place == "" {
+		place = "app"
+	}
+	return map[string]any{"id": link.ID, "itemId": link.ItemID, "kind": kind, "title": title, "live": link.Live, "sourcePlace": place, "bytes": link.Bytes, "withExams": link.WithExams, "artifacts": artifacts, "createdAt": link.CreatedAt,
 		"updatedAt": link.UpdatedAt, "expiresIn": deadlineOf(link), "expiresAt": link.ExpiresAt, "expired": srv.expired(link), "url": strings.TrimRight(srv.cfg.PublicURL, "/") + "/s/" + link.ID}
 }
 
@@ -150,7 +163,7 @@ func (srv *Server) itemLink(w http.ResponseWriter, r *http.Request, s *Session) 
 		srv.allLinks(w, s)
 		return
 	}
-	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE user_id = ? AND item_id = ? AND live = 1 AND stopped_at IS NULL ORDER BY created_at DESC LIMIT 1`, s.User.ID, item))
+	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE user_id = ? AND item_id = ? AND stopped_at IS NULL AND cleaned_at IS NULL ORDER BY created_at DESC LIMIT 1`, s.User.ID, item))
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, http.StatusNotFound, "no_link", nil)
 		return
@@ -160,8 +173,8 @@ func (srv *Server) itemLink(w http.ResponseWriter, r *http.Request, s *Session) 
 		return
 	}
 	root, _ := findRow(srv.db, s.User.ID, item)
-	title := ""
-	if root != nil {
+	title := link.Title
+	if root != nil && root.Name != "" {
 		title = root.Name
 	}
 	writeJSON(w, http.StatusOK, srv.linkOut(link, kindOf(link.ItemKind, root), title))
@@ -170,11 +183,13 @@ func (srv *Server) itemLink(w http.ResponseWriter, r *http.Request, s *Session) 
 // createLink: the link of an item kept in the App, made in an instant; sharing it again gives the same link while it is on.
 func (srv *Server) createLink(w http.ResponseWriter, r *http.Request, s *Session) {
 	var body struct {
-		Item      string   `json:"item"`
-		Kind      string   `json:"kind"`
-		WithExams bool     `json:"withExams"`
-		Artifacts []string `json:"artifacts"`
-		ExpiresIn string   `json:"expiresIn"`
+		Item           string              `json:"item"`
+		Kind           string              `json:"kind"`
+		WithExams      bool                `json:"withExams"`
+		Artifacts      []string            `json:"artifacts"`
+		ExpiresIn      string              `json:"expiresIn"`
+		LocalSnapshot  *localShareSnapshot `json:"localSnapshot"`
+		MediaUploadIDs []string            `json:"mediaUploadIds"`
 	}
 	if !readJSON(r, &body) || (body.Kind != "entrada" && body.Kind != "file" && body.Kind != "folder") {
 		fail(w, http.StatusBadRequest, "invalid_body", nil)
@@ -183,6 +198,15 @@ func (srv *Server) createLink(w http.ResponseWriter, r *http.Request, s *Session
 	expiresAt, ok := srv.expiryFrom(body.ExpiresIn)
 	if !ok {
 		fail(w, http.StatusBadRequest, "invalid_expires", nil)
+		return
+	}
+	// Spec 008 (FR-023): Local item copy-share stored in R2 and counted toward 10 GB quota
+	if body.LocalSnapshot != nil {
+		title := body.LocalSnapshot.Title
+		if title == "" {
+			title = "Nota compartilhada"
+		}
+		srv.createCopyShare(w, r, s, body.Item, body.Kind, title, "local", body.WithExams, body.Artifacts, expiresAt, nil, body.LocalSnapshot, body.MediaUploadIDs)
 		return
 	}
 	root, err := findRow(srv.db, s.User.ID, body.Item)
@@ -199,6 +223,13 @@ func (srv *Server) createLink(w http.ResponseWriter, r *http.Request, s *Session
 		return
 	}
 	if root.ItemKind == "file" && (root.Place == nil || *root.Place != "app") {
+		// Spec 008 (FR-023): Google Drive item copy-share stored in R2 (any deadline) and counted toward 10 GB quota when Drive is connected
+		if root.Place != nil && *root.Place == "drive" && srv.drive != nil {
+			if _, dErr := srv.driveRefreshToken(s.User.ID); dErr == nil {
+				srv.createCopyShare(w, r, s, root.ID, kindOf(root.ItemKind, root), root.Name, "drive", body.WithExams, body.Artifacts, expiresAt, root, nil, nil)
+				return
+			}
+		}
 		fail(w, http.StatusUnprocessableEntity, "not_in_app", nil)
 		return
 	}
@@ -224,7 +255,7 @@ func (srv *Server) createLink(w http.ResponseWriter, r *http.Request, s *Session
 	}
 	chosen, _ := json.Marshal(artifacts)
 	now := ts(srv.now())
-	link = &sharedLink{ID: newID(), UserID: s.User.ID, ItemID: root.ID, ItemKind: root.ItemKind, WithExams: withExams, Artifacts: artifacts, CreatedAt: now, UpdatedAt: now}
+	link = &sharedLink{ID: newID(), UserID: s.User.ID, ItemID: root.ID, ItemKind: root.ItemKind, Live: true, SourcePlace: "app", WithExams: withExams, Artifacts: artifacts, CreatedAt: now, UpdatedAt: now}
 	if value, ok := expiresAt.(string); ok {
 		link.ExpiresAt = &value
 	}
@@ -249,6 +280,8 @@ func (srv *Server) stopLink(w http.ResponseWriter, r *http.Request, s *Session) 
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
+	// Spec 008 (FR-023): immediately remove copy-share objects from R2 and release shares_bytes quota
+	srv.cleanupShareCopy(r.Context(), s.User.ID, r.PathValue("id"))
 	srv.live.send(s.User.ID, map[string]any{"type": "share", "id": r.PathValue("id"), "stopped": true})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -267,7 +300,7 @@ func (srv *Server) patchLink(w http.ResponseWriter, r *http.Request, s *Session)
 		fail(w, http.StatusBadRequest, "invalid_expires", nil)
 		return
 	}
-	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE id = ? AND user_id = ? AND live = 1`, r.PathValue("id"), s.User.ID))
+	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE id = ? AND user_id = ?`, r.PathValue("id"), s.User.ID))
 	if errors.Is(err, sql.ErrNoRows) {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
@@ -278,6 +311,10 @@ func (srv *Server) patchLink(w http.ResponseWriter, r *http.Request, s *Session)
 	}
 	if link.Stopped {
 		fail(w, http.StatusConflict, "stopped", nil)
+		return
+	}
+	if !link.Live && link.CleanedAt != nil {
+		fail(w, http.StatusConflict, "share_copy_cleaned", map[string]any{"message": "A cópia expirada já foi removida. Crie um novo compartilhamento."})
 		return
 	}
 	now := ts(srv.now())
@@ -298,53 +335,41 @@ func (srv *Server) patchLink(w http.ResponseWriter, r *http.Request, s *Session)
 	writeJSON(w, http.StatusOK, srv.linkOut(link, kindOf(link.ItemKind, root), title))
 }
 
-// allLinks: every link of the person (not the stopped ones), the ones still on first, the newest first.
+// allLinks: every link of the person (live and copy, not stopped), the ones still on first, the newest first.
 func (srv *Server) allLinks(w http.ResponseWriter, s *Session) {
-	rows, err := srv.db.Query(`SELECT `+linkColumns+`, title FROM shared_links WHERE user_id = ? AND live = 1 AND stopped_at IS NULL ORDER BY created_at DESC`, s.User.ID)
+	rows, err := srv.db.Query(`SELECT `+linkColumns+` FROM shared_links WHERE user_id = ? AND stopped_at IS NULL ORDER BY created_at DESC`, s.User.ID)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return
 	}
-	type entry struct {
-		link  *sharedLink
-		title string
-	}
-	var on, off []entry
+	var on, off []*sharedLink
 	for rows.Next() {
-		var link sharedLink
-		var withExams int
-		var artifacts, title string
-		var expires sql.NullString
-		if rows.Scan(&link.ID, &link.UserID, &link.ItemID, &link.ItemKind, &withExams, &artifacts, &link.CreatedAt, &link.Stopped, &expires, &link.UpdatedAt, &title) != nil {
+		link, err := scanLink(rows)
+		if err != nil {
 			continue
 		}
-		link.WithExams = withExams == 1
-		_ = json.Unmarshal([]byte(artifacts), &link.Artifacts)
-		if expires.Valid {
-			link.ExpiresAt = &expires.String
-		}
-		if srv.expired(&link) {
-			off = append(off, entry{&link, title})
+		if srv.expired(link) {
+			off = append(off, link)
 		} else {
-			on = append(on, entry{&link, title})
+			on = append(on, link)
 		}
 	}
 	rows.Close()
 	out := []map[string]any{}
-	for _, item := range append(on, off...) {
-		root, _ := findRow(srv.db, s.User.ID, item.link.ItemID)
-		title := item.title
-		if root != nil {
+	for _, link := range append(on, off...) {
+		root, _ := findRow(srv.db, s.User.ID, link.ItemID)
+		title := link.Title
+		if root != nil && root.Name != "" {
 			title = root.Name
 		}
-		out = append(out, srv.linkOut(item.link, kindOf(item.link.ItemKind, root), title))
+		out = append(out, srv.linkOut(link, kindOf(link.ItemKind, root), title))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"links": out})
 }
 
 // openLink is the link that is still on, or the refusal to answer.
 func (srv *Server) openLink(w http.ResponseWriter, id string) *sharedLink {
-	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE id = ? AND live = 1`, id))
+	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE id = ?`, id))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		fail(w, http.StatusNotFound, errNoLinkRow.Error(), nil)
@@ -560,6 +585,10 @@ func (srv *Server) sharedContent(w http.ResponseWriter, r *http.Request, _ *Sess
 	if link == nil {
 		return
 	}
+	if !link.Live {
+		srv.serveCopyShareContent(w, r, link)
+		return
+	}
 	body, err := srv.sharedBody(r.Context(), link)
 	if err != nil {
 		srv.familyRefusal(w, err)
@@ -571,6 +600,9 @@ func (srv *Server) sharedContent(w http.ResponseWriter, r *http.Request, _ *Sess
 // sharedBody is the content of a link as it is now: the link, its owner, its folders and notes with their parts and media (spec 007: the
 // JSON, the Markdown and the page for agents are made of it).
 func (srv *Server) sharedBody(ctx context.Context, link *sharedLink) (map[string]any, error) {
+	if !link.Live {
+		return srv.loadCopyShareBody(ctx, link)
+	}
 	root, folders, files, err := srv.family(link)
 	if err != nil {
 		return nil, err
@@ -623,6 +655,10 @@ func (srv *Server) sharedBody(ctx context.Context, link *sharedLink) (map[string
 func (srv *Server) sharedMedia(w http.ResponseWriter, r *http.Request, _ *Session) {
 	link := srv.openLink(w, r.PathValue("id"))
 	if link == nil {
+		return
+	}
+	if !link.Live {
+		srv.serveCopyShareMedia(w, r, link, r.PathValue("item"))
 		return
 	}
 	_, _, files, err := srv.family(link)

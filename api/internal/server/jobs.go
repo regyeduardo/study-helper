@@ -38,11 +38,14 @@ const (
 	jobNeverSaidStart = "O trabalho abriu e não deu notícia em 10 minutos; tente de novo."
 )
 
-// jobCalls are the calls of the generations store (src/stores/jobs.ts) a job may make; nothing else runs.
+// jobCalls are the calls a job may make; nothing else runs.
 var jobCalls = map[string]bool{
 	"generateFromNote": true, "generateAta": true, "generatePending": true, "generateSecondTab": true, "redoTranscript": true,
 	"transcribeNote": true, "createQuestions": true, "generateArtifact": true, "generateRemaining": true, "explainSelection": true,
 	"generateFromSelection": true, "regenerate": true, "suggestTags": true,
+	// Spec 008 (FR-008, FR-012, FR-021): all remaining work runs natively in Go
+	"startNewContent": true, "provisionalTitle": true, "examDiagnosis": true, "explainGaps": true,
+	"readingExam": true, "acceptCourse": true, "rejectCourse": true, "moveItems": true,
 }
 
 // JobStart is what the runner of a job needs: where the page enters.
@@ -53,25 +56,26 @@ type JobStart struct {
 }
 
 type jobRow struct {
-	ID, UserID, Call, Kind, Title, State string
-	FileID, Stage, EtaAt, EtaBasis       *string
-	LastProgressAt, LastProgress         *string
-	StalledSince, Error, ErrorCode       *string
-	DeviceID, StartedAt, FinishedAt      *string
-	Fraction                             *float64
-	Request, Result                      json.RawMessage
-	Attempt                              int
-	CreatedAt                            string
+	ID, UserID, Call, Kind, Title, State, Scope       string
+	FileID, Stage, EtaAt, EtaBasis                    *string
+	LastProgressAt, LastProgress                      *string
+	StalledSince, Error, ErrorCode                    *string
+	DeviceID, StartedAt, FinishedAt                   *string
+	TempUploadID, ResultExpiresAt, ResultAckedAt      *string
+	Fraction                                          *float64
+	Request, Result                                   json.RawMessage
+	Attempt                                           int
+	CreatedAt                                         string
 }
 
-const jobColumns = `id, user_id, call, kind, file_id, title, request, state, stage, fraction, eta_at, eta_basis, last_progress_at, last_progress, stalled_since, result, error, error_code, attempt, device_id, created_at, started_at, finished_at`
+const jobColumns = `id, user_id, call, kind, file_id, title, COALESCE(scope, 'account'), temp_upload_id, result_expires_at, result_acked_at, request, state, stage, fraction, eta_at, eta_basis, last_progress_at, last_progress, stalled_since, result, error, error_code, attempt, device_id, created_at, started_at, finished_at`
 
 func scanJob(row scanner) (*jobRow, error) {
 	var job jobRow
-	var fileID, stage, etaAt, etaBasis, lastAt, last, stalled, result, errText, errCode, device, started, finished sql.NullString
+	var fileID, tempUpID, resExp, resAck, stage, etaAt, etaBasis, lastAt, last, stalled, result, errText, errCode, device, started, finished sql.NullString
 	var fraction sql.NullFloat64
 	var request string
-	if err := row.Scan(&job.ID, &job.UserID, &job.Call, &job.Kind, &fileID, &job.Title, &request, &job.State, &stage, &fraction, &etaAt, &etaBasis, &lastAt, &last, &stalled,
+	if err := row.Scan(&job.ID, &job.UserID, &job.Call, &job.Kind, &fileID, &job.Title, &job.Scope, &tempUpID, &resExp, &resAck, &request, &job.State, &stage, &fraction, &etaAt, &etaBasis, &lastAt, &last, &stalled,
 		&result, &errText, &errCode, &job.Attempt, &device, &job.CreatedAt, &started, &finished); err != nil {
 		return nil, err
 	}
@@ -81,7 +85,8 @@ func scanJob(row scanner) (*jobRow, error) {
 		}
 		return &value.String
 	}
-	job.FileID, job.Stage, job.EtaAt, job.EtaBasis, job.LastProgressAt, job.LastProgress = str(fileID), str(stage), str(etaAt), str(etaBasis), str(lastAt), str(last)
+	job.FileID, job.TempUploadID, job.ResultExpiresAt, job.ResultAckedAt = str(fileID), str(tempUpID), str(resExp), str(resAck)
+	job.Stage, job.EtaAt, job.EtaBasis, job.LastProgressAt, job.LastProgress = str(stage), str(etaAt), str(etaBasis), str(lastAt), str(last)
 	job.StalledSince, job.Error, job.ErrorCode, job.DeviceID, job.StartedAt, job.FinishedAt = str(stalled), str(errText), str(errCode), str(device), str(started), str(finished)
 	if fraction.Valid {
 		job.Fraction = &fraction.Float64
@@ -199,10 +204,9 @@ func (srv *Server) dispatchJobs() {
 }
 
 func (srv *Server) startJob(id, userID string) {
-	token := randomToken(32)
 	now := srv.now()
-	res, err := srv.db.Exec(`UPDATE jobs SET state = 'running', started_at = ?, ticket_hash = ?, ticket_expires_at = ?, device_id = NULL, updated_at = ? WHERE id = ? AND state = 'queued'`,
-		ts(now), sha256Hex(token), ts(now.Add(jobTicketTTL)), ts(now), id)
+	res, err := srv.db.Exec(`UPDATE jobs SET state = 'running', started_at = ?, ticket_hash = NULL, ticket_expires_at = NULL, device_id = ?, updated_at = ? WHERE id = ? AND state = 'queued'`,
+		ts(now), serverDevice, ts(now), id)
 	if err != nil {
 		return
 	}
@@ -215,7 +219,7 @@ func (srv *Server) startJob(id, userID string) {
 	srv.jobs.cancels[id] = cancel
 	srv.jobs.mu.Unlock()
 	srv.notifyJob(userID, id)
-	start := JobStart{ID: id, UserID: userID, EnterURL: strings.TrimRight(srv.cfg.PublicURL, "/") + "/v1/jobs/" + id + "/entrar?ticket=" + token}
+	start := JobStart{ID: id, UserID: userID}
 	// T207 (FR-084; dono: "0 chromium"): every job runs in Go; a call without a runner in Go fails saying so, never in a browser
 	runner := srv.cfg.JobRunner
 	if runner == nil {
@@ -290,10 +294,15 @@ func (srv *Server) jobOut(job *jobRow) map[string]any {
 	if len(job.Result) > 0 {
 		result = job.Result
 	}
+	scope := job.Scope
+	if scope == "" {
+		scope = "account"
+	}
 	out := map[string]any{
-		"id": job.ID, "call": job.Call, "kind": job.Kind, "fileId": job.FileID, "title": job.Title, "state": job.State, "queuePosition": nil,
+		"id": job.ID, "call": job.Call, "kind": job.Kind, "fileId": job.FileID, "title": job.Title, "scope": scope, "state": job.State, "queuePosition": nil,
 		"stage": job.Stage, "fraction": job.Fraction, "etaAt": job.EtaAt, "etaBasis": job.EtaBasis, "lastProgress": job.LastProgress,
-		"lastProgressAt": job.LastProgressAt, "stalledSince": job.StalledSince, "args": args, "result": result, "error": job.Error,
+		"lastProgressAt": job.LastProgressAt, "stalledSince": job.StalledSince, "args": args, "result": result, "resultExpiresAt": job.ResultExpiresAt,
+		"resultAckedAt": job.ResultAckedAt, "error": job.Error,
 		"errorCode": job.ErrorCode, "attempt": job.Attempt, "createdAt": job.CreatedAt, "startedAt": job.StartedAt, "finishedAt": job.FinishedAt,
 	}
 	if job.State == "queued" {
@@ -316,10 +325,13 @@ func (srv *Server) notifyJob(userID, id string) {
 
 func (srv *Server) createJob(w http.ResponseWriter, r *http.Request, s *Session) {
 	var body struct {
-		Call   string          `json:"call"`
-		Args   json.RawMessage `json:"args"`
-		FileID string          `json:"fileId"`
-		Title  string          `json:"title"`
+		Call         string          `json:"call"`
+		Args         json.RawMessage `json:"args"`
+		FileID       string          `json:"fileId"`
+		Title        string          `json:"title"`
+		Scope        string          `json:"scope"`
+		TempUploadID string          `json:"tempUploadId"`
+		LocalPayload json.RawMessage `json:"localPayload"`
 	}
 	if !readJSON(r, &body) {
 		fail(w, http.StatusBadRequest, "invalid_body", nil)
@@ -327,6 +339,13 @@ func (srv *Server) createJob(w http.ResponseWriter, r *http.Request, s *Session)
 	}
 	if !jobCalls[body.Call] {
 		fail(w, http.StatusBadRequest, "invalid_call", nil)
+		return
+	}
+	if body.Scope == "" {
+		body.Scope = "account"
+	}
+	if body.Scope != "account" && body.Scope != "local" {
+		fail(w, http.StatusBadRequest, "invalid_scope", nil)
 		return
 	}
 	if len(body.Args) == 0 {
@@ -342,15 +361,25 @@ func (srv *Server) createJob(w http.ResponseWriter, r *http.Request, s *Session)
 			return
 		}
 	}
-	request, _ := json.Marshal(map[string]any{"call": body.Call, "args": body.Args})
+	reqObj := map[string]any{"call": body.Call, "args": body.Args}
+	if len(body.LocalPayload) > 0 {
+		reqObj["localPayload"] = body.LocalPayload
+	}
+	if body.TempUploadID != "" {
+		reqObj["tempUploadId"] = body.TempUploadID
+	}
+	request, _ := json.Marshal(reqObj)
 	id := newID()
 	now := ts(srv.now())
-	var fileID any
+	var fileID, tempUpID any
 	if body.FileID != "" {
 		fileID = body.FileID
 	}
-	if _, err := srv.db.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, request, state, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?)`,
-		id, s.User.ID, body.Call, body.Call, fileID, body.Title, string(request), now, now); err != nil {
+	if body.TempUploadID != "" {
+		tempUpID = body.TempUploadID
+	}
+	if _, err := srv.db.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, scope, temp_upload_id, request, state, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 1, ?, ?)`,
+		id, s.User.ID, body.Call, body.Call, fileID, body.Title, body.Scope, tempUpID, string(request), now, now); err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return
 	}
@@ -448,6 +477,7 @@ func (srv *Server) cancelJob(w http.ResponseWriter, r *http.Request, s *Session)
 	if job == nil {
 		return
 	}
+	srv.cleanupJobTempUpload(job.ID, s.User.ID)
 	srv.cancelRun(job.ID)
 	srv.wakeJobs()
 	writeJSON(w, http.StatusOK, srv.jobOut(job))
@@ -488,97 +518,40 @@ func (srv *Server) dismissJob(w http.ResponseWriter, r *http.Request, s *Session
 	writeJSON(w, http.StatusOK, srv.jobOut(job))
 }
 
-// enterJob: the Chromium of a job enters with its ticket, once; the session it gets is of that job only, and it lands on the job page.
-func (srv *Server) enterJob(w http.ResponseWriter, r *http.Request, _ *Session) {
-	id, ticket := r.PathValue("id"), r.URL.Query().Get("ticket")
-	var userID string
-	err := srv.db.QueryRow(`SELECT user_id FROM jobs WHERE id = ? AND state = 'running' AND ticket_hash = ? AND ticket_expires_at > ?`, id, sha256Hex(ticket), ts(srv.now())).Scan(&userID)
-	if ticket == "" || err != nil {
-		fail(w, http.StatusForbidden, "ticket_refused", nil)
-		return
-	}
-	token := randomToken(32)
-	deviceID := newID()
-	now := srv.now()
-	if _, err := srv.db.Exec(`INSERT INTO devices (id, user_id, session_hash, name, created_at, seen_at, expires_at) VALUES (?, ?, ?, 'Gerador no servidor', ?, ?, ?)`,
-		deviceID, userID, sha256Hex(token), stamp(now), stamp(now), stamp(now.Add(24*time.Hour))); err != nil {
-		fail(w, http.StatusInternalServerError, "internal_error", nil)
-		return
-	}
-	if _, err := srv.db.Exec(`UPDATE jobs SET ticket_hash = NULL, ticket_expires_at = NULL, device_id = ?, updated_at = ? WHERE id = ?`, deviceID, ts(now), id); err != nil {
-		fail(w, http.StatusInternalServerError, "internal_error", nil)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", MaxAge: 24 * 3600, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
-	target := srv.cfg.WorkerAppURL
-	if target == "" {
-		target = srv.cfg.AppOrigin
-	}
-	http.Redirect(w, r, strings.TrimRight(target, "/")+"/trabalho/"+id, http.StatusFound)
-}
-
-// ownRunning is the job the page of this session runs; anything else is refused.
-func (srv *Server) ownRunning(w http.ResponseWriter, r *http.Request, s *Session) *jobRow {
-	job, err := srv.findJob(r.PathValue("id"), s.User.ID)
-	if err != nil || job == nil {
-		fail(w, http.StatusNotFound, "not_found", nil)
-		return nil
-	}
-	if job.DeviceID == nil || *job.DeviceID != s.DeviceID {
-		fail(w, http.StatusForbidden, "not_the_job", nil)
-		return nil
-	}
-	if job.State != "running" {
-		fail(w, http.StatusConflict, "not_running", map[string]any{"state": job.State})
-		return nil
-	}
-	return job
-}
-
-func (srv *Server) progressJob(w http.ResponseWriter, r *http.Request, s *Session) {
-	var body struct {
-		Message  string   `json:"message"`
-		Fraction *float64 `json:"fraction"`
-		// the note a call gave back at once while its writing goes on ("Explicar", "Gerar desta nota", 25/11): the device opens it now
-		Result json.RawMessage `json:"result"`
-	}
-	if !readJSON(r, &body) {
-		fail(w, http.StatusBadRequest, "invalid_body", nil)
-		return
-	}
-	job := srv.ownRunning(w, r, s)
-	if job == nil {
-		return
+// reportJobProgress records progress, ETA and optional early result for a running Go job (spec 007/008).
+func (srv *Server) reportJobProgress(id, userID, message string, fraction *float64, rawResult json.RawMessage) bool {
+	job, err := srv.findJob(id, userID)
+	if err != nil || job == nil || job.State != "running" {
+		return false
 	}
 	now := srv.now()
-	var fraction any
-	if body.Fraction != nil {
-		value := min(1, max(0, *body.Fraction))
-		body.Fraction = &value
-		fraction = value
+	var frac any
+	if fraction != nil {
+		value := min(1, max(0, *fraction))
+		fraction = &value
+		frac = value
 	}
-	etaAt, basis := srv.estimate(job, body.Fraction, now)
+	etaAt, basis := srv.estimate(job, fraction, now)
 	var eta, etaBasis any
 	if etaAt != nil {
 		eta, etaBasis = ts(*etaAt), basis
 	}
-	moved := job.LastProgress == nil || *job.LastProgress != body.Message || (body.Fraction != nil && (job.Fraction == nil || *job.Fraction != *body.Fraction))
+	moved := job.LastProgress == nil || *job.LastProgress != message || (fraction != nil && (job.Fraction == nil || *job.Fraction != *fraction))
 	lastAt := job.LastProgressAt
 	if moved {
 		value := ts(now)
 		lastAt = &value
 	}
 	var result any
-	if len(body.Result) > 0 && string(body.Result) != "null" {
-		result = string(body.Result)
+	if len(rawResult) > 0 && string(rawResult) != "null" {
+		result = string(rawResult)
 	}
 	if _, err := srv.db.Exec(`UPDATE jobs SET stage = ?, fraction = ?, eta_at = ?, eta_basis = ?, last_progress = ?, last_progress_at = ?, stalled_since = CASE WHEN ? THEN NULL ELSE stalled_since END, result = COALESCE(?, result), updated_at = ? WHERE id = ?`,
-		body.Message, fraction, eta, etaBasis, body.Message, lastAt, moved, result, ts(now), job.ID); err != nil {
-		fail(w, http.StatusInternalServerError, "internal_error", nil)
-		return
+		message, frac, eta, etaBasis, message, lastAt, moved, result, ts(now), job.ID); err != nil {
+		return false
 	}
-	srv.notifyJob(s.User.ID, job.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	srv.notifyJob(userID, job.ID)
+	return true
 }
 
 // estimate: by the pace of the fraction (a moving average, recent steps count more), or, before it moves, by the last similar jobs.
@@ -645,63 +618,43 @@ func (srv *Server) estimate(job *jobRow, fraction *float64, now time.Time) (*tim
 	return &eta, "history"
 }
 
-func (srv *Server) finishJob(w http.ResponseWriter, r *http.Request, s *Session) {
-	var body struct {
-		Result json.RawMessage `json:"result"`
-	}
-	if !readJSON(r, &body) {
-		fail(w, http.StatusBadRequest, "invalid_body", nil)
-		return
-	}
-	job := srv.ownRunning(w, r, s)
-	if job == nil {
-		return
-	}
+// completeJob marks a running Go job done with its JSON result (and 7d result_expires_at for Local jobs).
+func (srv *Server) completeJob(id, userID string, rawResult json.RawMessage) {
 	var result any
-	if len(body.Result) > 0 {
-		result = string(body.Result)
+	if len(rawResult) > 0 {
+		result = string(rawResult)
 	}
-	srv.endJob(job, s, `state = 'done', result = ?, fraction = 1, stalled_since = NULL`, result)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (srv *Server) failJob(w http.ResponseWriter, r *http.Request, s *Session) {
-	var body struct {
-		Error string `json:"error"`
-		Code  string `json:"code"`
-	}
-	if !readJSON(r, &body) {
-		fail(w, http.StatusBadRequest, "invalid_body", nil)
+	if srv.isLocalJob(id) {
+		exp := ts(srv.now().Add(localResultRetention))
+		srv.finishJobInternal(id, userID, `state = 'done', result = ?, result_expires_at = ?, fraction = 1, stalled_since = NULL`, result, exp)
 		return
 	}
-	job := srv.ownRunning(w, r, s)
-	if job == nil {
-		return
-	}
-	if strings.TrimSpace(body.Error) == "" {
-		body.Error = jobDiedMessage
-	}
-	if body.Code == "" {
-		body.Code = "internal"
-	}
-	srv.endJob(job, s, `state = 'failed', error = ?, error_code = ?`, body.Error, body.Code)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	srv.finishJobInternal(id, userID, `state = 'done', result = ?, fraction = 1, stalled_since = NULL`, result)
 }
 
-// endJob records the end, signs the job's session out and lets the Chromium go.
-func (srv *Server) endJob(job *jobRow, s *Session, set string, args ...any) {
+// markJobFailed marks a running Go job failed with error text and code.
+func (srv *Server) markJobFailed(id, userID, errText, code string) {
+	if strings.TrimSpace(errText) == "" {
+		errText = jobDiedMessage
+	}
+	if code == "" {
+		code = "internal"
+	}
+	srv.finishJobInternal(id, userID, `state = 'failed', error = ?, error_code = ?`, errText, code)
+}
+
+func (srv *Server) finishJobInternal(id, userID, set string, args ...any) {
+	srv.cleanupJobTempUpload(id, userID)
 	now := ts(srv.now())
-	values := append(args, now, now, job.ID)
+	values := append(args, now, now, id)
 	if _, err := srv.db.Exec(`UPDATE jobs SET `+set+`, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'`, values...); err != nil {
-		log.Printf("jobs: end %s: %v", job.ID, err)
+		log.Printf("jobs: end %s: %v", id, err)
 	}
-	_, _ = srv.db.Exec(`UPDATE devices SET signed_out_at = ? WHERE id = ?`, now, s.DeviceID)
-	srv.accountChanged(s.User.ID)
 	srv.jobs.mu.Lock()
-	delete(srv.jobs.paces, job.ID)
+	delete(srv.jobs.paces, id)
 	srv.jobs.mu.Unlock()
-	srv.notifyJob(s.User.ID, job.ID)
-	srv.cancelRun(job.ID)
+	srv.notifyJob(userID, id)
+	srv.cancelRun(id)
 	srv.wakeJobs()
 }
 

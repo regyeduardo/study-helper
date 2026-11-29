@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 
-import { ApiError } from '@/controllers/api.controller'
-import { type AccountJob, cancelJob, createJob, dismissJob, getJob, listJobs, retryJob } from '@/controllers/jobs.controller'
+import { type AccountJob, ackJob, cancelJob, createJob, dismissJob, getJob, listJobs, retryJob } from '@/controllers/jobs.controller'
+import { OFFLINE_APP_ON_MESSAGE } from '@/lib/generation/account-routing'
 import type { Job } from '@/stores/jobs'
 
 /**
@@ -127,32 +127,72 @@ export function unpackArgs(args: unknown[]): unknown[] {
   return args.map(arg => (arg && typeof arg === 'object' && (arg as { $indefinido?: boolean }).$indefinido === true ? undefined : arg))
 }
 
-/**
- * The account cannot take the job: a service without the jobs (404: the app published before the service), no internet, or the
- * structure off there. Then the call runs here, as before ("Mando transcrever e não acontece nada", 24/11).
- */
-function cannotTake(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 404 || error.code === 'offline' || error.code === 'structure_off')
+export interface RunOnAccountOptions {
+  scope?: 'account' | 'local'
+  offline?: boolean
+  tempUploadId?: string
+}
+
+/** Spec 008 (FR-027): returns completed Local-note jobs whose result has not yet been acknowledged by this browser. */
+export function pendingLocalJobs(jobs = useAccountJobsStore.getState().jobs): AccountJob[] {
+  return jobs.filter(job => job.scope === 'local' && job.state === 'done' && job.result !== null && job.result !== undefined && !job.resultAckedAt)
 }
 
 /**
- * A call of the generations store run by the account; gives back what the call gives back, or throws the reason it failed. `here` runs
- * the call on this device when the account cannot take it; any other refusal shows as a failed job with its reason, never silent.
+ * Spec 008 (FR-024, FR-026, FR-027):
+ * Runs a generation call 100% on the Go server. NEVER falls back silently to browser execution.
+ * - Offline: immediately rejects with OFFLINE_APP_ON_MESSAGE (no hidden offline queue).
+ * - Server failure: records an explicit failed task with clear reason and rejects.
+ * - Local scope: sends `scope: 'local'` + local note text payload and calls `POST /v1/jobs/{id}/ack` on delivery.
  */
-export async function runOnAccount(call: string, args: unknown[], fileId: string | null, title: string, here?: () => Promise<unknown>): Promise<unknown> {
+export async function runOnAccount(call: string, args: unknown[], fileId: string | null, title: string, options?: RunOnAccountOptions): Promise<unknown> {
+  const opts: RunOnAccountOptions = options && typeof options === 'object' ? options : {}
+  if (opts.offline || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    const { useJobsStore } = await import('@/stores/jobs')
+    useJobsStore.getState().trackTask(title, fileId).fail(OFFLINE_APP_ON_MESSAGE)
+    throw new Error(OFFLINE_APP_ON_MESSAGE)
+  }
+  const scope: 'account' | 'local' = opts.scope ?? 'account'
+  let localPayload: unknown
+  if (scope === 'local' && fileId) {
+    try {
+      const { useLibraryStore } = await import('@/stores/library')
+      const opened = await useLibraryStore.getState().openFile(fileId)
+      if (opened) {
+        localPayload = { id: fileId, title: opened.sidecar.meta.name, content: opened.content }
+      }
+    } catch {
+      // ignore read failure; server will validate args
+    }
+  }
   let job: AccountJob
   try {
-    job = await createJob({ call, args: packArgs(args), fileId, title })
+    job = await createJob({
+      call,
+      args: packArgs(args),
+      fileId,
+      title,
+      ...(scope === 'local' ? { scope: 'local' } : {}),
+      ...(opts.tempUploadId ? { tempUploadId: opts.tempUploadId } : {}),
+      ...(localPayload !== undefined ? { localPayload } : {}),
+    })
   } catch (error) {
-    if (here && cannotTake(error)) return here()
     const { useJobsStore } = await import('@/stores/jobs')
     useJobsStore.getState().trackTask(title, fileId).fail(`Não deu para pedir à conta: ${error instanceof Error ? error.message : String(error)}.`)
     throw error
   }
   useAccountJobsStore.getState().apply(job)
-  // the note a call gives back at once comes while the account still writes it: whoever asked gets it then, as when it runs here
   const end = await useAccountJobsStore.getState().waitFor(job.id, true)
-  if (end.state === 'done' || givesEarly(end)) return end.result
+  if (end.state === 'done' || givesEarly(end)) {
+    if (scope === 'local' && end.state === 'done') {
+      await ackJob(end.id).catch(() => undefined)
+    }
+    if (call === 'startNewContent' && end.result && typeof end.result === 'object' && 'fileId' in end.result && typeof (end.result as { fileId?: unknown }).fileId === 'string') {
+      await import('@/stores/sync').then(({ useSyncStore }) => useSyncStore.getState().syncNow()).catch(() => undefined)
+      return (end.result as { fileId: string }).fileId
+    }
+    return end.result
+  }
   if (end.state === 'cancelled') throw new Error('A geração foi cancelada.')
   throw new Error(end.error ?? 'A geração falhou na conta.')
 }

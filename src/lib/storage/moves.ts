@@ -332,3 +332,9 @@ export function sideOfItem(tree: Tree, id: string): Side {
   const place = folder ? folderPlaceOf(folder.id, tree.folders, 'drive') : filePlaceOf(tree.files.find(item => item.id === id)!, tree.folders, 'drive')
   return place === 'local' ? 'local' : place === 'app' ? 'app' : 'drive'
 }
+
+/** Spec 008 (FR-021): Moves Drive <-> App directly on the Go server (POST /v1/moves) so 0 bytes of media cross the browser. */
+export async function moveBetweenDriveAndAppOnServer(itemIds: string[], target: 'app' | 'drive'): Promise<{ id: string; state: string; title: string }> {
+  const { moveItemsApi } = await import('@/controllers/api.controller')
+  return moveItemsApi(itemIds, target)
+}

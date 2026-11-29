@@ -7,7 +7,7 @@ import { inBackground } from '@/lib/generation/background'
 import { runOnAccount } from '@/stores/account-jobs'
 import type { AiSettings, AiStep, AiUse, Artifact, AtaModelId, AtaPart, AtaStepModels, CourseAnalysis, FileMeta, FileType, FolderMeta, GenerationChoice, GenerationMeta, MediaAnalysis, MeetingDocument, Place, RecordingData, RecordingMark, SourceMeta, SourceStorage, StageTime, StoredQuestion, TranscriptionChoice } from '@/types/domain'
 import { Cancelled } from '@/controllers/ai.controller'
-import type { LitterboxTime } from '@/controllers/hosting.controller'
+import type { LitterboxTime } from '@/lib/storage/source-storage'
 import { youtubeId, youtubeTitle } from '@/controllers/sources.controller'
 import { artifactsOf, newCardsArtifact, newMapArtifact } from '@/lib/artifacts'
 import { blocking } from '@/lib/blocking'
@@ -1193,7 +1193,8 @@ export const useJobsStore = create<JobsState>((set, get) => {
           ),
         ).catch(error => get().trackTask(`Guardar a mídia: ${meta.name}`).fail(failed(error, request.storage === 'drive' && request.place === 'app' ? 'app' : 'drive')))
       }
-      // the upload failed: the work runs here with the file in hand, as before, and nothing asked is lost
+      // Spec 008 (FR-025): when appOn is active and upload failed, NEVER fall back to local transcription or Ata in the browser.
+      // The recording remains saved locally in OPFS ("Mídias") so the user can resume sending it to the server.
       const sourceOf = (ok: boolean) => (toAccount && ok ? undefined : file)
       const place = { folderId: request.folderId }
       const runWrite = (write: RecordingWrite, source: File | undefined) =>
@@ -1204,13 +1205,10 @@ export const useJobsStore = create<JobsState>((set, get) => {
           () => undefined,
           error => get().trackTask(`${AGENT_LABEL[write.agent]}: ${meta.name}`).fail(failureText(error)),
         )
-      // the transcription first, when marked; then the notes, which find it made and do not transcribe again. Without it, the first
-      // note transcribes when it needs the text, and the others wait for it so as not to transcribe twice. In the account, everything is
-      // asked at once, in this order: the service runs the jobs of the same note in turn
       void (async () => {
-        // what runs in the account reads the screens and the volume it was given (T203)
         await keptAside
         const ok = await uploaded
+        if (library().appOn && !ok) return
         const source = sourceOf(ok)
         const inAccount = toAccount && ok
         if (request.transcribe) {
@@ -1218,7 +1216,6 @@ export const useJobsStore = create<JobsState>((set, get) => {
           if (!inAccount) await heard
         }
         if (!writes.length) return
-        // the media just linked has to be known as kept here before the note asks for it
         useLibraryStore.setState({ localMedia: await listLocalMedia().catch(() => library().localMedia) })
         if (inAccount || request.transcribe) await Promise.all(writes.map(write => runWrite(write, source)))
         else for (const write of writes) await runWrite(write, source)
@@ -1805,8 +1802,8 @@ export const useJobsStore = create<JobsState>((set, get) => {
   }
 })
 
-// spec 007, história 2 (research R10b): with the structure on and the note in the App, these calls run in the account (the app itself in
-// a Chromium on the server); whoever called gets the same value back. Otherwise they run here, as before.
+// Spec 008 (FR-024): with the structure on, 100% of routed calls run in Go on the server with ZERO silent fallback to browser execution.
+// Without the structure (appOn === false), they run in the browser as before.
 {
   const here = useJobsStore.getState() as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
   const routed: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
@@ -1815,7 +1812,7 @@ export const useJobsStore = create<JobsState>((set, get) => {
     if (typeof original !== 'function') continue
     routed[call] = (...args: unknown[]) => {
       const route = routeOf(call, args)
-      return route ? runOnAccount(call, args, route.fileId, route.title, () => original(...args)) : original(...args)
+      return route ? runOnAccount(call, args, route.fileId, route.title, { scope: route.scope, offline: route.offline }) : original(...args)
     }
   }
   useJobsStore.setState(routed as unknown as Partial<JobsState>)

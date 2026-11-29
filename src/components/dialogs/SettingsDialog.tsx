@@ -359,9 +359,9 @@ export function SettingsDialog({ initial, focusId }: { initial?: SettingsTab; fo
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [close])
-  // With the structure of the app on, the app gives the AI: its section goes away (FR-032).
+  // With the structure of the app on, the server provides AI and reads links/YouTube (spec 006 FR-032, spec 008 FR-006): both sections hide while keeping saved keys intact.
   const structureOn = useStructureOn()
-  const tabs = structureOn ? TABS.filter(([id]) => id !== 'ai') : TABS
+  const tabs = structureOn ? TABS.filter(([id]) => id !== 'ai' && id !== 'links') : TABS
   const current = tabs.some(([id]) => id === tab) ? tab : 'others'
   const label = tabs.find(([id]) => id === current)?.[1] ?? 'Configurações'
   return (

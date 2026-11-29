@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 
 import type { ArtifactKind, ShareContent, ShareKind, ShareRecord } from '@/types/domain'
 import { EntryShareTree } from '@/components/dialogs/EntryShareTree'
-import { DeadlinePicker, LiveShareDialog, sharesFromApp } from '@/components/dialogs/LiveShareDialog'
+import { DeadlinePicker, LiveShareDialog } from '@/components/dialogs/LiveShareDialog'
 import { entryKind } from '@/components/library/EntryList'
 import { WaitStatus } from '@/components/ui/WaitStatus'
 import { Dialog } from '@/components/ui/Dialog'
@@ -146,10 +146,10 @@ function fallbackNotice(failure: unknown): string | null {
   return null
 }
 
-/** Who uses the app structure shares from the App (live link, no share-worker); who does not, as before. */
+/** Spec 008 (FR-022): Who uses the app structure ALWAYS shares through the Go server (App live link OR Drive/Local copy-share in R2). Zero share-worker, zero Turnstile. */
 export function ShareDialog({ target, id }: { target: ShareKind; id: string }) {
-  const live = useLibraryStore(state => sharesFromApp(target, id, state.appOn, state.files, state.folders))
-  return live ? <LiveShareDialog target={target} id={id} /> : <WorkerShareDialog target={target} id={id} />
+  const appOn = useLibraryStore(state => state.appOn)
+  return appOn ? <LiveShareDialog target={target} id={id} /> : <WorkerShareDialog target={target} id={id} />
 }
 
 function WorkerShareDialog({ target, id }: { target: ShareKind; id: string }) {

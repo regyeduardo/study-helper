@@ -169,8 +169,20 @@ export function TutorDialog({ fileId, conversationId, chat = false }: { fileId: 
     setBusy(true)
     setError('')
     try {
-      const session = new GenerationSession(settings)
-      const reply = chat && family.current ? await askChat(await family.current, asked, session) : await askTutor(await (note.current ?? noteText(fileId)), nextMode, asked, session, (await heard.current) ?? '')
+      const library = useLibraryStore.getState()
+      let reply: string
+      if (library.appOn) {
+        const { tutorChatApi } = await import('@/controllers/api.controller')
+        const side = (library.repo as { sideOf?: (id: string) => string | undefined } | null)?.sideOf?.(fileId)
+        const isLocal = side === 'local'
+        const localNote = isLocal ? { name: library.files.find(f => f.id === fileId)?.name ?? '', content: await (note.current ?? noteText(fileId)) } : undefined
+        const messages = asked.map(t => ({ role: (t.who === 'você' ? 'user' : 'assistant') as 'user' | 'assistant', content: t.text }))
+        const answer = await tutorChatApi(isLocal ? 'local' : fileId, messages.length ? messages : [{ role: 'user', content: 'Inicie o modo de estudo sobre esta nota.' }], localNote)
+        reply = answer.reply
+      } else {
+        const session = new GenerationSession(settings)
+        reply = chat && family.current ? await askChat(await family.current, asked, session) : await askTutor(await (note.current ?? noteText(fileId)), nextMode, asked, session, (await heard.current) ?? '')
+      }
       const answered: TutorTurn[] = [...asked, { who: 'tutor', text: reply }]
       // renamed while the answer was coming: the name now is the one that stays
       const latest = conversation.current && conversation.current.id === talk?.id ? conversation.current : talk

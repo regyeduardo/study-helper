@@ -1,19 +1,9 @@
-import { mediaOf } from '@/lib/file-types'
 import { useLibraryStore } from '@/stores/library'
 
 /**
- * When a generation goes to the account (spec 007, história 2, research R10b, FR-010 and FR-017): with the structure on, internet,
- * and a note kept in the App (with its media in the App, when it has one), the server runs it; otherwise it runs on this device as
- * before: no structure, a note in the Google Drive or in Local, a call with a file in hand, no internet. On the server's own job page
- * nothing is sent back to the account (it would go round forever).
+ * When a generation goes to the account (spec 007/008): with the structure on, generations run in Go on the server;
+ * without the structure, they run on this device as before.
  */
-
-let workerMode = false
-
-/** On the job page of the server: every call runs right there. */
-export function setWorkerMode(on: boolean): void {
-  workerMode = on
-}
 
 type Pick = (args: unknown[]) => string | null
 const first: Pick = args => (typeof args[0] === 'string' ? args[0] : null)
@@ -34,6 +24,14 @@ export const ROUTED_CALLS: Record<string, Pick> = {
   generateArtifact: args => (args[0] && typeof args[0] === 'object' && typeof (args[0] as { fileId?: unknown }).fileId === 'string' ? (args[0] as { fileId: string }).fileId : null),
   // a course folder: its lessons are born in the App
   generateRemaining: () => null,
+  // Spec 008 (FR-008, FR-012): Novo conteúdo e trabalhos auxiliares rodam 100% no servidor Go
+  startNewContent: () => null,
+  provisionalTitle: first,
+  examDiagnosis: first,
+  explainGaps: first,
+  readingExam: first,
+  acceptCourse: first,
+  rejectCourse: first,
 }
 
 const LABELS: Record<string, string> = {
@@ -50,31 +48,44 @@ const LABELS: Record<string, string> = {
   generateFromSelection: 'Gerando',
   generateArtifact: 'Mapa ou cartões',
   generateRemaining: 'Aulas do curso',
+  startNewContent: 'Novo conteúdo',
+  provisionalTitle: 'Título',
+  examDiagnosis: 'Diagnóstico da Prova',
+  explainGaps: 'Explicando lacunas',
+  readingExam: 'Prova de leitura',
+  acceptCourse: 'Criando aulas do curso',
+  rejectCourse: 'Gerando explicação',
 }
 
-const isFile = (value: unknown) => typeof Blob !== 'undefined' && value instanceof Blob
+/** Spec 008 (FR-026): explicit offline notice when appOn === true; never queues silently or falls back to browser AI. */
+export const OFFLINE_APP_ON_MESSAGE = 'Precisa de internet para gerar ou transcrever com a estrutura do app.'
 
-/** The note a call starts from and the title of its job, when the call goes to the account; null when it runs here. */
-export function routeOf(call: string, args: unknown[]): { fileId: string | null; title: string } | null {
-  if (workerMode) return null
+export interface AccountRoute {
+  fileId: string | null
+  title: string
+  scope: 'account' | 'local'
+  offline?: boolean
+}
+
+/**
+ * Spec 008 (FR-024, FR-026, FR-027):
+ * - When `appOn === false`: returns `null` (runs locally in the browser as before).
+ * - When `appOn === true`: routes 100% of calls (App, Google Drive AND Local notes) to the Go server — never returns `null` for silent fallback.
+ * - When offline with `appOn === true`: returns `{ ..., offline: true }` so `runOnAccount` fails explicitly without queuing or local execution.
+ */
+export function routeOf(call: string, args: unknown[]): AccountRoute | null {
   const pick = ROUTED_CALLS[call]
   if (!pick) return null
   const library = useLibraryStore.getState()
   if (!library.appOn || library.sharedView) return null
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return null
-  if (args.some(arg => isFile(arg) || (arg && typeof arg === 'object' && Object.values(arg as object).some(isFile)))) return null
+  const offline = typeof navigator !== 'undefined' && navigator.onLine === false
   const fileId = pick(args)
   const label = LABELS[call] ?? 'Gerando'
-  if (!fileId) return { fileId: null, title: label }
+  if (!fileId) return { fileId: null, title: label, scope: 'account', ...(offline ? { offline: true } : {}) }
   const repo = library.repo as { sideOf?: (id: string) => string | undefined } | null
-  if (!repo?.sideOf || repo.sideOf(fileId) !== 'app') return null
   const meta = library.files.find(file => file.id === fileId)
-  if (!meta) return null
-  const origin = meta.origin
-  const inApp = (origin?.storedFileId ?? '').startsWith('app:')
-  // a media kept only in this browser is heard here (a recording saved to the App keeps its copy here too: the App has it)
-  if (!inApp && library.localMedia.some(item => item.fileIds.includes(fileId))) return null
-  // a media that is not in the App (only in this browser, in the Drive, in a temporary service) is heard here, as before
-  if (origin && mediaOf(meta) !== 'text' && origin.storage !== 'none' && !inApp) return null
-  return { fileId, title: `${label} · ${meta.name}` }
+  const side = repo?.sideOf?.(fileId) ?? meta?.place ?? 'app'
+  const scope: 'account' | 'local' = side === 'local' ? 'local' : 'account'
+  const title = meta ? `${label} · ${meta.name}` : label
+  return { fileId, title, scope, ...(offline ? { offline: true } : {}) }
 }

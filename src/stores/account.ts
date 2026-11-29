@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { useServerAccount } from '@/stores/server-account'
 
 import {
   getGoogleProfileController,
@@ -160,6 +161,12 @@ export const useAccountStore = create<AccountState>((set, get) => {
     active: () => get().accounts.find(account => account.id === get().activeId) ?? LOCAL_ACCOUNT,
 
     addGoogleAccount: async (options = {}) => {
+      // Spec 008 (FR-002): with app structure on, Google sign-in goes exclusively through the Go server (/v1/auth/google/start), never GSI/auth-worker.
+      // Checked synchronously (no await!) so browser popup blockers never drop the user gesture when structure is off.
+      if (useServerAccount.getState().me?.user.appEnabled) {
+        useServerAccount.getState().signInWithGoogle()
+        return new Promise<Account>(() => {})
+      }
       const durable = isDurableLoginConfigured()
       const leave = async () => startGoogleRedirect({ intent: { kind: 'add', sendLocal: await (options.sendLocal ?? false) }, selectAccount: true })
       if (options.redirect || prefersRedirectLogin()) return leave()

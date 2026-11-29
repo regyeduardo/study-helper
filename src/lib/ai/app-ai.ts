@@ -1,30 +1,48 @@
 import type { AiConfig } from '@/types/domain'
+import type { ModelCapability } from '@/controllers/api.controller'
 import { create } from 'zustand'
 
 import { env } from '@/lib/env'
 import { PROVIDERS } from '@/lib/ai/providers'
 
 /**
- * The app's AI (spec 006): with the structure on, the AI of every use is the one the administration chose for everyone, and every
- * call goes through our server, which puts the key of its env. The person never picks a model and the browser never has a key.
- * The person's own AI (providers, keys, models, defaults) stays kept as it was and is used again when the structure goes off (FR-007):
- * this config lives only here, in memory, and is never written to the person's settings.
+ * The app's AI (spec 006/008): with the structure on, the AI of every use is the one the administration chose for everyone, and
+ * the browser NEVER falls back to personal keys or calls external AI providers directly — even before `/v1/ai/config` arrives
+ * or when the server is unreachable (FR-005).
  */
 
 /** Stands for the server's key: the server drops it and puts the real one. */
 export const APP_KEY = 'app'
 
+const EMPTY_APP_AI: AiConfig = { providers: [], models: [], defaults: {}, steps: {} }
+
 interface AppAiState {
-  /** The AI everyone with the structure uses; null without the structure (then the person's own). */
+  /** Whether the app structure is currently enabled (governs isolation immediately, FR-005). */
+  structureOn: boolean
+  /** The AI everyone with the structure uses; null without the structure or before initial load completes. */
   config: AiConfig | null
   /** The providers with a key on the server. */
   providers: string[]
+  /** Per-model input capabilities returned by GET /v1/ai/config (FR-013). */
+  capabilities: Record<string, ModelCapability>
 }
 
-export const useAppAiStore = create<AppAiState>(() => ({ config: null, providers: [] }))
+export const useAppAiStore = create<AppAiState>(() => ({ structureOn: false, config: null, providers: [], capabilities: {} }))
+
+export function isAppAiActive(): boolean {
+  const { structureOn, config } = useAppAiStore.getState()
+  return structureOn || config !== null
+}
 
 export function appAiConfig(): AiConfig | null {
-  return useAppAiStore.getState().config
+  const { structureOn, config } = useAppAiStore.getState()
+  if (config) return config
+  // Spec 008 (FR-005): while structure is on and config hasn't arrived yet, return an empty server config — NEVER fall back to user's personal keys.
+  return structureOn ? EMPTY_APP_AI : null
+}
+
+export function appModelCapability(uid: string): ModelCapability | null {
+  return useAppAiStore.getState().capabilities[uid] ?? null
 }
 
 /** The administration's choice, ready to use: only providers with a key on the server, each with the server's key. */
@@ -59,12 +77,24 @@ export function fromAppConfig(config: AiConfig): AiConfig {
 /** The address of each provider the app's AI can reach. */
 const ORIGINS: [string, string][] = PROVIDERS.filter(provider => provider.baseUrl).map(provider => [provider.id, new URL(provider.baseUrl).origin])
 
+let pendingLoad: Promise<void> | null = null
+
+/** Wait for the initial `/v1/ai/config` load when the structure is on; throws clearly if the server is unavailable. */
+export async function ensureAppAiReady(): Promise<void> {
+  if (!isAppAiActive()) return
+  if (useAppAiStore.getState().config) return
+  if (pendingLoad) await pendingLoad
+  if (!useAppAiStore.getState().config) {
+    throw new Error('O servidor do app não respondeu para carregar a configuração de IA. Tente novamente em instantes.')
+  }
+}
+
 /**
- * Every AI call goes through here. With the app's AI on, a call to a provider goes to our server instead
- * (`/v1/ai/<provider>/<the same path>`), without the browser's key and with the session; anything else goes as it is.
+ * Every AI call goes through here. With the structure on (FR-005), external provider URLs NEVER go directly from the browser:
+ * if `/v1/ai/config` hasn't arrived yet it waits or fails clearly instead of leaking to external providers.
  */
-export function aiFetch(input: string, init: RequestInit = {}): Promise<Response> {
-  if (useAppAiStore.getState().config) {
+export async function aiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  if (isAppAiActive()) {
     let url: URL | null = null
     try {
       url = new URL(input)
@@ -72,12 +102,16 @@ export function aiFetch(input: string, init: RequestInit = {}): Promise<Response
       url = null
     }
     const provider = url ? ORIGINS.find(([, origin]) => origin === url!.origin)?.[0] : undefined
-    if (url && provider) {
+    if (provider) {
+      await ensureAppAiReady()
       const headers = new Headers(init.headers)
       for (const name of ['authorization', 'x-api-key', 'x-goog-api-key']) headers.delete(name)
       headers.set('X-Estudo', '1')
-      url.searchParams.delete('key')
-      return fetch(`${env.apiUrl}/v1/ai/${provider}${url.pathname}${url.search}`, { ...init, headers, credentials: 'include', referrerPolicy: 'no-referrer' })
+      url!.searchParams.delete('key')
+      return fetch(`${env.apiUrl}/v1/ai/${provider}${url!.pathname}${url!.search}`, { ...init, headers, credentials: 'include', referrerPolicy: 'no-referrer' })
+    }
+    if (url && !input.startsWith(env.apiUrl)) {
+      throw new Error('Com a estrutura do app ligada, o navegador não chama provedores externos diretamente.')
     }
   }
   return fetch(input, init)
@@ -86,28 +120,37 @@ export function aiFetch(input: string, init: RequestInit = {}): Promise<Response
 let refresh: ReturnType<typeof setInterval> | null = null
 
 /**
- * Follows the structure: on, the app's AI comes from the server and is asked again every minute (a change in the administration
- * reaches everyone in up to a minute, SC-003); off, it goes away and the person's own AI is used again, as it was.
+ * Follows the structure: on, sets `structureOn` synchronously (FR-005) and fetches `/v1/ai/config` every minute;
+ * off, clears the server config so the person's own AI returns intact (006 FR-007).
  */
 export function followAppAi(on: boolean): void {
   if (!on) {
     if (refresh) clearInterval(refresh)
     refresh = null
-    if (useAppAiStore.getState().config) useAppAiStore.setState({ config: null, providers: [] })
+    pendingLoad = null
+    useAppAiStore.setState({ structureOn: false, config: null, providers: [], capabilities: {} })
     return
   }
+  useAppAiStore.setState({ structureOn: true })
   const read = async () => {
     const { appAi } = await import('@/controllers/api.controller')
     try {
       const answer = await appAi()
-      useAppAiStore.setState({ config: toAppConfig(answer.uses, answer.providers), providers: answer.providers })
+      useAppAiStore.setState({
+        structureOn: true,
+        config: toAppConfig(answer.uses, answer.providers),
+        providers: answer.providers,
+        capabilities: answer.capabilities ?? {},
+      })
     } catch {
-      // the server did not answer now: the last one known stays, and the next minute asks again
+      // the server did not answer now: structureOn stays true so personal AI is never used; next minute tries again
     }
   }
   if (!refresh) {
     refresh = setInterval(() => void read(), 60_000)
-    void read()
+    pendingLoad = read().finally(() => {
+      pendingLoad = null
+    })
   }
 }
 

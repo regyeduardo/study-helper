@@ -70,93 +70,9 @@ func (srv *Server) configuredAI() []string {
 	return out
 }
 
+// aiProxy is permanently closed in spec 008 (FR-014): all AI calls run inside dedicated Go server operations.
 func (srv *Server) aiProxy(w http.ResponseWriter, r *http.Request, s *Session) {
-	provider := r.PathValue("provider")
-	origin, known := srv.aiOrigin(provider)
-	if !known {
-		fail(w, http.StatusNotFound, "unknown_provider", nil)
-		return
-	}
-	key := srv.cfg.AI.Keys[provider]
-	if key == "" {
-		fail(w, http.StatusServiceUnavailable, "ai_not_configured", map[string]any{"provider": provider})
-		return
-	}
-	target := strings.TrimRight(origin, "/") + "/" + r.PathValue("path")
-	if r.URL.RawQuery != "" {
-		target += "?" + r.URL.RawQuery
-	}
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target, r.Body)
-	if err != nil {
-		fail(w, http.StatusBadRequest, "invalid_body", nil)
-		return
-	}
-	out.ContentLength = r.ContentLength
-	for name, values := range r.Header {
-		if aiDropped[http.CanonicalHeaderKey(name)] || strings.HasPrefix(http.CanonicalHeaderKey(name), "Sec-") {
-			continue
-		}
-		for _, value := range values {
-			out.Header.Add(name, value)
-		}
-	}
-	switch provider {
-	case "anthropic":
-		out.Header.Set("X-Api-Key", key)
-		if out.Header.Get("Anthropic-Version") == "" {
-			out.Header.Set("Anthropic-Version", "2023-06-01")
-		}
-	case "gemini":
-		// the OpenAI-like address takes the Bearer; the Gemini one, x-goog-api-key
-		out.Header.Set("Authorization", "Bearer "+key)
-		out.Header.Set("X-Goog-Api-Key", key)
-	default:
-		out.Header.Set("Authorization", "Bearer "+key)
-	}
-	// never the server's limit for the whole answer (15 s, made for Google): the AI writes for minutes and came cut in the middle.
-	// The call ends when the browser's does (r.Context()).
-	client := http.DefaultClient
-	if srv.cfg.HTTPClient != nil && srv.cfg.AI.Origins[provider] == "" {
-		client = &http.Client{Transport: srv.cfg.HTTPClient.Transport}
-	}
-	res, err := client.Do(out)
-	if err != nil {
-		fail(w, http.StatusBadGateway, "ai_unreachable", map[string]any{"provider": provider})
-		return
-	}
-	defer res.Body.Close()
-	for name, values := range res.Header {
-		if name == "Set-Cookie" || name == "Content-Length" || name == "Connection" || strings.HasPrefix(name, "Access-Control-") {
-			continue
-		}
-		for _, value := range values {
-			w.Header().Add(name, value)
-		}
-	}
-	w.WriteHeader(res.StatusCode)
-	// the use of the account (FR-055): an answer given, with the tokens the provider says it counted
-	tokens := &aiTokens{}
-	if res.StatusCode < 400 {
-		defer func() { srv.countAIUse(s.User.ID, tokens) }()
-	}
-	// the answer goes as it comes (the AI writes in parts)
-	flusher, _ := w.(http.Flusher)
-	buffer := make([]byte, 16<<10)
-	for {
-		n, readErr := res.Body.Read(buffer)
-		if n > 0 {
-			tokens.read(buffer[:n])
-			if _, err := w.Write(buffer[:n]); err != nil {
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if readErr != nil {
-			return
-		}
-	}
+	fail(w, http.StatusGone, "ai_proxy_closed", map[string]any{"message": "As chamadas de IA são executadas diretamente pelas operações do servidor."})
 }
 
 // aiUses is what the administration chose for each use, as kept ({} when nothing yet).
@@ -168,13 +84,94 @@ func (srv *Server) aiUses() json.RawMessage {
 	return json.RawMessage(value)
 }
 
-// aiConfig: the providers the app's AI has and the model of each use, for a person with the structure on. Never a key.
+// modelCapabilities describes what input modalities a configured model accepts (spec 008, FR-013).
+type modelCapabilities struct {
+	Text  bool `json:"text"`
+	Image bool `json:"image"`
+	Audio bool `json:"audio"`
+	Video bool `json:"video"`
+	PDF   bool `json:"pdf"`
+}
+
+func inferModelCapabilities(provider, modelID string) modelCapabilities {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.ToLower(strings.TrimSpace(modelID))
+	// Pure speech-to-text models (Whisper, Voxtral-transcribe, Deepgram, etc.)
+	if strings.Contains(m, "whisper") || strings.Contains(m, "stt") || strings.Contains(m, "speech-to-text") || strings.Contains(m, "transcribe") {
+		return modelCapabilities{Text: false, Image: false, Audio: true, Video: false, PDF: false}
+	}
+	// Gemini family: full multimodal (text, image, audio, video, pdf)
+	if p == "gemini" || strings.Contains(m, "gemini") {
+		return modelCapabilities{Text: true, Image: true, Audio: true, Video: true, PDF: true}
+	}
+	// Claude 3/3.5/3.7/4 family: text, image, pdf
+	if p == "anthropic" || strings.Contains(m, "claude") {
+		return modelCapabilities{Text: true, Image: true, Audio: false, Video: false, PDF: true}
+	}
+	// OpenAI GPT-4o / GPT-4.1 / GPT-5 / o3 / o4 multimodal
+	if strings.Contains(m, "gpt-4o") || strings.Contains(m, "gpt-4.1") || strings.Contains(m, "gpt-5") || strings.Contains(m, "o3") || strings.Contains(m, "o4") {
+		audio := strings.Contains(m, "audio") || strings.Contains(m, "4o")
+		return modelCapabilities{Text: true, Image: true, Audio: audio, Video: false, PDF: true}
+	}
+	// Qwen-VL / Pixtral / Llama-Vision / Grok-vision / Mistral-small-3.1+
+	if strings.Contains(m, "vl") || strings.Contains(m, "vision") || strings.Contains(m, "pixtral") || strings.Contains(m, "grok-2") || strings.Contains(m, "grok-3") || strings.Contains(m, "grok-4") {
+		video := strings.Contains(m, "qwen2.5-vl") || strings.Contains(m, "qwen3-vl")
+		return modelCapabilities{Text: true, Image: true, Audio: false, Video: video, PDF: false}
+	}
+	// Voxtral chat/audio models
+	if strings.Contains(m, "voxtral") {
+		return modelCapabilities{Text: true, Image: false, Audio: true, Video: false, PDF: false}
+	}
+	return modelCapabilities{Text: true}
+}
+
+// aiCapabilities returns capabilities keyed by model uid (and provider:id) for all models chosen by the admin.
+func (srv *Server) aiCapabilities(usesRaw json.RawMessage) map[string]modelCapabilities {
+	out := map[string]modelCapabilities{}
+	var uses struct {
+		Providers []struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		} `json:"providers"`
+		Models []struct {
+			UID string `json:"uid"`
+			PID string `json:"pid"`
+			ID  string `json:"id"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(usesRaw, &uses) != nil {
+		return out
+	}
+	provType := map[string]string{}
+	for _, p := range uses.Providers {
+		if p.Type != "" {
+			provType[p.ID] = p.Type
+		} else {
+			provType[p.ID] = p.ID
+		}
+	}
+	for _, m := range uses.Models {
+		if m.UID == "" || m.ID == "" {
+			continue
+		}
+		pt := provType[m.PID]
+		if pt == "" {
+			pt = m.PID
+		}
+		out[m.UID] = inferModelCapabilities(pt, m.ID)
+	}
+	return out
+}
+
+// aiConfig: the providers the app's AI has, the model of each use, and each model's capabilities (spec 008, FR-013). Never a key.
 func (srv *Server) aiConfig(w http.ResponseWriter, r *http.Request, s *Session) {
-	writeJSON(w, http.StatusOK, map[string]any{"providers": srv.configuredAI(), "uses": srv.aiUses()})
+	uses := srv.aiUses()
+	writeJSON(w, http.StatusOK, map[string]any{"providers": srv.configuredAI(), "uses": uses, "capabilities": srv.aiCapabilities(uses)})
 }
 
 func (srv *Server) adminAI(w http.ResponseWriter, r *http.Request, s *Session) {
-	writeJSON(w, http.StatusOK, map[string]any{"providers": srv.configuredAI(), "known": AIProviders(), "uses": srv.aiUses()})
+	uses := srv.aiUses()
+	writeJSON(w, http.StatusOK, map[string]any{"providers": srv.configuredAI(), "known": AIProviders(), "uses": uses, "capabilities": srv.aiCapabilities(uses)})
 }
 
 func (srv *Server) adminSetAI(w http.ResponseWriter, r *http.Request, s *Session) {

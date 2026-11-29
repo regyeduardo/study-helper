@@ -3,6 +3,7 @@ package server
 import (
 	"database/sql"
 	"net/http"
+	"strings"
 )
 
 const (
@@ -20,18 +21,25 @@ func (srv *Server) me(w http.ResponseWriter, _ *http.Request, s *Session) {
 	if fresh, err := scanUser(srv.read.QueryRow(`SELECT `+userColumns+` FROM user u WHERE u.id = ?`, s.User.ID)); err == nil {
 		user = fresh
 	}
-	// spec 005: when the hierarchy was taken to the account (null = still the way of before)
-	var hierarchyAt sql.NullString
-	_ = srv.read.QueryRow(`SELECT hierarchy_at FROM user WHERE id = ?`, user.ID).Scan(&hierarchyAt)
+	// spec 005 & spec 008: hierarchy migration, Drive index migration and Google Drive refresh token state
+	var hierarchyAt, driveMigratedAt sql.NullString
+	_ = srv.read.QueryRow(`SELECT hierarchy_at, drive_index_migrated_at FROM user WHERE id = ?`, user.ID).Scan(&hierarchyAt, &driveMigratedAt)
+	var scopes sql.NullString
+	var needsReconnect int
+	hasAuthRow := srv.read.QueryRow(`SELECT scopes, needs_reconnect FROM auth_google WHERE user_id = ?`, user.ID).Scan(&scopes, &needsReconnect) == nil
+	hasGoogleDrive := hasAuthRow && strings.Contains(scopes.String, "drive.appdata") && needsReconnect == 0
+	driveReconnectRequired := user.HasGoogle && !hasGoogleDrive
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": map[string]any{
 			"id": user.ID, "email": user.Email, "name": nullable(user.Name.String, user.Name.Valid), "photoUrl": nullable(user.PhotoURL.String, user.PhotoURL.Valid),
 			"status": user.Status, "appEnabled": user.AppEnabled, "admin": srv.adminOf(user), "deleteAt": user.DeleteAt,
-			"hasPassword": user.HasPassword, "hasGoogle": user.HasGoogle, "hierarchyAt": nullable(hierarchyAt.String, hierarchyAt.Valid),
+			"hasPassword": user.HasPassword, "hasGoogle": user.HasGoogle, "hasGoogleDrive": hasGoogleDrive,
+			"driveReconnectRequired": driveReconnectRequired, "driveIndexMigratedAt": nullable(driveMigratedAt.String, driveMigratedAt.Valid),
+			"hierarchyAt": nullable(hierarchyAt.String, hierarchyAt.Valid),
 		},
 		"requireCode": required == "1" && !srv.adminOf(user),
 		"device":      map[string]any{"id": s.DeviceID, "name": s.Device},
-		"space":       map[string]any{"notes": user.NotesBytes, "media": user.MediaBytes, "reserved": user.Reserved, "limit": spaceLimit, "warnAt": spaceWarning},
+		"space":       map[string]any{"notes": user.NotesBytes, "media": user.MediaBytes, "shares": user.SharesBytes, "reserved": user.Reserved, "limit": spaceLimit, "warnAt": spaceWarning},
 	})
 }
 

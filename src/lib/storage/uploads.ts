@@ -1,5 +1,5 @@
 import { ApiError } from '@/controllers/api.controller'
-import { completeUpload, putUploadPart, startUpload } from '@/controllers/library-api.controller'
+import { completeUpload, putUploadPart, startUpload, type UploadPurpose } from '@/controllers/library-api.controller'
 import { AppSpaceFullError } from '@/lib/storage/repository'
 
 /**
@@ -55,13 +55,13 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 /** Worth trying again: no connection, or the server failing for a moment. */
 const transient = (error: unknown) => error instanceof ApiError && (error.code === 'offline' || error.status >= 500)
 
-export async function uploadMedia(job: { item: string; media: string; file: Blob; name: string; mime?: string }, options: UploadOptions = {}): Promise<{ upload: string; key: string; bytes: number; mime: string }> {
+export async function uploadMedia(job: { purpose?: UploadPurpose; item: string; media: string; file: Blob; name: string; mime?: string }, options: UploadOptions = {}): Promise<{ upload: string; key: string; bytes: number; mime: string }> {
   const { onProgress, retries = 3, wait = sleep, partTimeout = 180_000, signal } = options
   const totalBytes = job.file.size
   const mime = job.mime || job.file.type || 'application/octet-stream'
   let start
   try {
-    start = await startUpload({ item: job.item, media: job.media, name: job.name, mime, bytes: totalBytes })
+    start = await startUpload({ purpose: job.purpose, item: job.item, media: job.media, name: job.name, mime, bytes: totalBytes })
   } catch (error) {
     if (error instanceof ApiError && error.code === 'no_space') throw new AppSpaceFullError(totalBytes, Number(error.data.missing) || totalBytes)
     throw error

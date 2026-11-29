@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 
 import type { SourceStorage } from '@/types/domain'
 import { Icon } from '@/components/ui/Icon'
-import type { LitterboxTime } from '@/controllers/hosting.controller'
+import type { LitterboxTime } from '@/lib/storage/source-storage'
 import type { StorageOption } from '@/lib/storage/source-storage'
 import type { KeepLevel } from '@/stores/jobs'
 import { formatBytes } from '@/utils/format'

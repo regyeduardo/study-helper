@@ -13,7 +13,10 @@ export interface LiveLink {
   itemId: string
   kind: ShareKind
   title: string
-  live: true
+  /** true for App live links; false for Drive/Local copy-shares kept in R2 under the 10 GB quota (spec 008 FR-023). */
+  live: boolean
+  sourcePlace?: 'app' | 'drive' | 'local'
+  bytes?: number
   withExams: boolean
   artifacts: ArtifactKind[]
   createdAt: string
@@ -24,6 +27,14 @@ export interface LiveLink {
   /** The address people copy and agents read (api…/s/<id>) */
   url?: string
   updatedAt?: string
+}
+
+export interface LocalShareSnapshot {
+  title: string
+  content: string
+  files?: unknown[]
+  folders?: unknown[]
+  artifacts?: unknown[]
 }
 
 /** The deadlines of a link (spec 007, FR-032): 1, 3 or 7 days, or Permanente. */
@@ -68,8 +79,20 @@ export async function itemLiveLink(itemId: string): Promise<LiveLink | null> {
   }
 }
 
-export async function createLiveLink(request: { item: string; kind: ShareKind; withExams: boolean; artifacts: ArtifactKind[]; expiresIn?: LinkDeadline }): Promise<LiveLink> {
+export async function createLiveLink(request: {
+  item: string
+  kind: ShareKind
+  withExams: boolean
+  artifacts: ArtifactKind[]
+  expiresIn?: LinkDeadline
+  localSnapshot?: LocalShareSnapshot
+  mediaUploadIds?: string[]
+}): Promise<LiveLink> {
   return (await (await send('POST', '/v1/shares', { json: request })).json()) as LiveLink
+}
+
+export async function updateCopyShare(id: string, localSnapshot: LocalShareSnapshot): Promise<LiveLink> {
+  return (await (await send('PUT', `/v1/shares/${encodeURIComponent(id)}`, { json: { localSnapshot } })).json()) as LiveLink
 }
 
 /** "Mudar prazo" (spec 007, FR-033): counting from now, on the same address; an expired link opens again. */

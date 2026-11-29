@@ -51,6 +51,14 @@ export const WAIT_CATALOG: readonly WaitEntry[] = [
   { id: 'subir-fila', label: 'Subir o que esperava sem internet', where: 'Pé da lateral', unit: 'notas', basis: 'parts', normalStepMs: s(30) },
   { id: 'sincronizar', label: 'Sincronizar (Local para Drive ou App)', where: 'Janela do meio', unit: 'itens e bytes', basis: 'parts', normalStepMs: s(30) },
   { id: 'medir', label: 'Medir (painel de medidas)', where: 'Painel', unit: 'operações', basis: 'parts', normalStepMs: s(30) },
+  // Spec 008 (FR-028, contracts/ui-and-network.md §4): esperas novas e migradas para o servidor
+  { id: 'novo-conteudo-servidor', label: 'Novo conteúdo no servidor', where: 'Janela de nova nota e Gerações', unit: 'etapas e bytes', basis: 'parts+history', normalStepMs: min(3) },
+  { id: 'mover-locais-servidor', label: 'Mover entre Google Drive e App no servidor', where: 'Janela do meio e Gerações', unit: 'itens e bytes', basis: 'parts', normalStepMs: min(3) },
+  { id: 'migrar-indice-drive', label: 'Migrar índice do Google Drive (com backup)', where: 'Janela do meio', unit: 'etapas', basis: 'parts', normalStepMs: s(60) },
+  { id: 'indice-telas-drive', label: 'Indexar telas de vídeo no Google Drive', where: 'Gerações', unit: 'quadros', basis: 'parts', normalStepMs: min(3) },
+  { id: 'conversa-tutor-mapa', label: 'Resposta do Tutor e do Mapa mental', where: 'Na conversa', unit: 'etapas', basis: 'history', normalStepMs: s(90) },
+  { id: 'retomar-envio-gravacao', label: 'Retomar envio de gravação', where: 'Barra do envio e gravação', unit: 'bytes', basis: 'parts', normalStepMs: min(2) },
+  { id: 'trabalho-nota-local', label: 'Processar nota Local no servidor', where: 'Gerações e nota Local', unit: 'etapas e bytes', basis: 'parts+history', normalStepMs: min(3) },
 ]
 
 export function waitEntry(id: string): WaitEntry {

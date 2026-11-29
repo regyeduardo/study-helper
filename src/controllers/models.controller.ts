@@ -1,4 +1,4 @@
-import { aiFetch } from '@/lib/ai/app-ai'
+import { aiFetch, isAppAiActive, useAppAiStore } from '@/lib/ai/app-ai'
 import type { AiProvider } from '@/types/domain'
 import type { Media, MediaInfo } from '@/lib/ai/config'
 import { providerOf } from '@/lib/ai/providers'
@@ -255,8 +255,23 @@ const READERS: Record<AiProvider['type'], (access: ProviderAccess) => Promise<Ca
   custom: readCustom,
 }
 
-/** The provider's model list, read now (never stored). Public lists do not need the key. */
+/** The provider's model list, read now (never stored). With app structure on (FR-013), returns capabilities straight from `/v1/ai/config` without calling external provider catalogs. */
 export async function fetchModelList(access: ProviderAccess): Promise<CatalogModel[]> {
+  if (isAppAiActive()) {
+    const { config, capabilities } = useAppAiStore.getState()
+    if (!config) return []
+    const pids = new Set(config.providers.filter(p => p.type === access.type).map(p => p.id))
+    return config.models
+      .filter(model => pids.has(model.pid))
+      .map(model => {
+        const cap = capabilities[model.uid]
+        return {
+          id: model.mid,
+          name: model.name || model.mid,
+          media: cap ? { texto: cap.text, imagem: cap.image, audio: cap.audio, video: cap.video, pdf: cap.pdf } : null,
+        }
+      })
+  }
   if (providerOf(access.type).needsKey && !access.key) throw new ReadError('nokey')
   return READERS[access.type](access)
 }

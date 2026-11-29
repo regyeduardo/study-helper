@@ -8,6 +8,7 @@ import { watchVisualViewport } from '@/lib/viewport'
 import { router } from '@/routes'
 import { useAccountStore } from '@/stores/account'
 import { useUiStore } from '@/stores/ui'
+import '@/styles/fonts.css'
 import '@/styles/app.css'
 import '@/styles/phone.css'
 

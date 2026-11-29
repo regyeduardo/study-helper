@@ -140,11 +140,12 @@ describe('quem não usa a estrutura do app continua como está', () => {
     expect(calls.some(call => call.url.startsWith(`${API}/v1/shares`))).toBe(false)
   })
 
-  it('com a estrutura, mas uma nota da família fora do App, também', async () => {
+  it('com a estrutura e nota fora do App, segue pelo servidor do app como cópia na cota (spec 008 FR-022/FR-023)', async () => {
     useLibraryStore.setState({ files: sidecars.map(sidecar => (sidecar.meta.id === 'aula' ? { ...sidecar.meta, place: 'drive' as const } : sidecar.meta)) })
     openDialog()
-    expect(await screen.findByText(/itens vão/)).toBeInTheDocument()
-    expect(calls.some(call => call.url.startsWith(`${API}/v1/shares`))).toBe(false)
+    expect(await screen.findByText(/cota de 10 GB/i)).toBeInTheDocument()
+    expect(window.turnstile!.render).not.toHaveBeenCalled()
+    expect(calls.some(call => call.url.startsWith(`${API}/v1/shares`))).toBe(true)
   })
 })
 

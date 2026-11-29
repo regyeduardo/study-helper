@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"strings"
 	"sync"
@@ -12,25 +11,51 @@ import (
 	"time"
 )
 
-// Generating in the account (spec 007, história 2, research R10b; contracts/api-jobs.md): the service keeps a queue of jobs and opens,
-// for each one, the app itself in a headless Chromium, which runs the same call of the generations store the device would and reports
-// its progress and its result. Here the "Chromium" is a fake that does what the worker page does, through the same routes.
+// Generating in the account (spec 007/008): the service keeps a queue of jobs executed directly in Go (obsolete Chromium worker routes removed in spec 008 FR-016).
 
-// worker plays the app page of a job: it enters with the ticket and talks to the job's routes with the job's own session.
+// worker plays a fake Go job runner in queue tests, reporting progress/result via Go internal helpers.
 type worker struct {
 	h      *harness
-	client *http.Client
 	id     string
+	userID string
 }
 
 func (w *worker) post(path string, body any) (*http.Response, map[string]any) {
-	return w.h.do(w.client, call{method: http.MethodPost, path: "/v1/jobs/" + w.id + path, body: body})
+	raw, _ := json.Marshal(body)
+	var m map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &m)
+	switch path {
+	case "/progress":
+		var msg string
+		var frac *float64
+		_ = json.Unmarshal(m["message"], &msg)
+		if rawF, ok := m["fraction"]; ok && string(rawF) != "null" {
+			var f float64
+			if json.Unmarshal(rawF, &f) == nil {
+				frac = &f
+			}
+		}
+		if w.h.srv.reportJobProgress(w.id, w.userID, msg, frac, m["result"]) {
+			return &http.Response{StatusCode: http.StatusOK}, map[string]any{"ok": true}
+		}
+		return &http.Response{StatusCode: http.StatusConflict}, map[string]any{"error": "not_running"}
+	case "/finish":
+		w.h.srv.completeJob(w.id, w.userID, m["result"])
+		return &http.Response{StatusCode: http.StatusOK}, map[string]any{"ok": true}
+	case "/fail":
+		var errText, code string
+		_ = json.Unmarshal(m["error"], &errText)
+		_ = json.Unmarshal(m["code"], &code)
+		w.h.srv.markJobFailed(w.id, w.userID, errText, code)
+		return &http.Response{StatusCode: http.StatusOK}, map[string]any{"ok": true}
+	}
+	return &http.Response{StatusCode: http.StatusNotFound}, nil
 }
 
 type fakeChromium struct {
 	mu      sync.Mutex
 	started []JobStart
-	// behave is what the page does; nil: it finishes at once with "ok"
+	// behave is what the runner does; nil: it finishes at once with "ok"
 	behave func(w *worker, ctx context.Context) error
 	h      *harness
 }
@@ -40,14 +65,7 @@ func (f *fakeChromium) run(ctx context.Context, start JobStart) error {
 	f.started = append(f.started, start)
 	behave := f.behave
 	f.mu.Unlock()
-	jar, _ := cookiejar.New(nil)
-	client := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := client.Get(start.EnterURL)
-	if err != nil {
-		return err
-	}
-	res.Body.Close()
-	w := &worker{h: f.h, client: client, id: start.ID}
+	w := &worker{h: f.h, id: start.ID, userID: start.UserID}
 	if behave == nil {
 		w.post("/finish", map[string]any{"result": "ok"})
 		return nil
@@ -68,7 +86,6 @@ func jobsHarness(t *testing.T, generators int) (*harness, *fakeChromium) {
 	// T207: these test the queue, not the calls (a job of a note that is not there fails at once, in Go)
 	h.srv.jobs.every = fake.run
 	h.srv.cfg.Generators = generators
-	h.srv.cfg.WorkerAppURL = appOrigin
 	return h, fake
 }
 
@@ -127,9 +144,8 @@ func TestJobRunsInTheAccountAndGivesBackTheValue(t *testing.T) {
 	if done["finishedAt"] == nil || done["startedAt"] == nil {
 		t.Fatalf("times %v", done)
 	}
-	// the enter address carries a ticket and leads the job's own session to the app's job page
-	if !strings.Contains(fake.started[0].EnterURL, "/v1/jobs/"+job["id"].(string)+"/entrar?ticket=") {
-		t.Fatalf("enter %s", fake.started[0].EnterURL)
+	if fake.started[0].EnterURL != "" {
+		t.Fatalf("expected empty EnterURL without Chromium worker, got %s", fake.started[0].EnterURL)
 	}
 }
 
@@ -212,33 +228,12 @@ func TestOnlyTheJobsOwnSessionReports(t *testing.T) {
 	_, job := newJob(t, h, client, "generateFromNote", "n1")
 	id := job["id"].(string)
 	waitState(t, h, client, id, "running")
-	// the job is running before its page uses the ticket: wait for the page to enter, or the test itself would use the ticket
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var entered bool
-		_ = h.db.QueryRow(`SELECT device_id IS NOT NULL FROM jobs WHERE id = ?`, id).Scan(&entered)
-		if entered {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the page of the job never entered")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Spec 008 (FR-016): browser devices cannot call obsolete Chromium worker routes
+	if res, _ := h.do(client, call{method: http.MethodPost, path: "/v1/jobs/" + id + "/finish", body: map[string]any{"result": "falso"}}); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("device finished the job: %d, want 404", res.StatusCode)
 	}
-	// the person's own device cannot pretend to be the job
-	if res, _ := h.do(client, call{method: http.MethodPost, path: "/v1/jobs/" + id + "/finish", body: map[string]any{"result": "falso"}}); res.StatusCode != http.StatusForbidden {
-		t.Fatalf("device finished the job: %d", res.StatusCode)
-	}
-	// the ticket is used once
-	fake.mu.Lock()
-	enter := fake.started[0].EnterURL
-	fake.mu.Unlock()
-	res, err := http.Get(enter)
-	if err != nil {
-		t.Fatalf("ticket used twice: %v", err)
-	}
-	if res.StatusCode != http.StatusForbidden {
-		t.Fatalf("ticket used twice: %d", res.StatusCode)
+	if res, _ := h.do(client, call{method: http.MethodGet, path: "/v1/jobs/" + id + "/entrar?ticket=abc"}); res.StatusCode != http.StatusNotFound {
+		t.Fatalf("entrar route still exists: %d, want 404", res.StatusCode)
 	}
 	close(release)
 	waitState(t, h, client, id, "done")
@@ -573,20 +568,23 @@ func (h *harness) listen(userID string) *heard {
 	return l
 }
 
-// T062: the job page talks to the app's AI (spec 006) as the account, with the job's session.
+// T062 / spec 008: Go jobs read the app's AI configuration directly on the server (no Chromium session).
 func TestTheJobSessionReachesTheAppsAI(t *testing.T) {
 	h, fake := jobsHarness(t, 2)
 	seen := make(chan int, 1)
 	fake.behave = func(w *worker, ctx context.Context) error {
-		res, _ := w.h.do(w.client, call{path: "/v1/ai/config"})
-		seen <- res.StatusCode
+		if len(w.h.srv.aiUses()) > 0 {
+			seen <- http.StatusOK
+		} else {
+			seen <- http.StatusInternalServerError
+		}
 		w.post("/finish", map[string]any{"result": "ok"})
 		return nil
 	}
 	client, _ := h.account("enabled", true, "ana@exemplo.com")
 	_, job := newJob(t, h, client, "generateFromNote", "n1")
 	if status := <-seen; status != http.StatusOK {
-		t.Fatalf("the job's session got %d from the app's AI", status)
+		t.Fatalf("Go job could not read app AI config: %d", status)
 	}
 	waitState(t, h, client, job["id"].(string), "done")
 }
@@ -632,16 +630,17 @@ func TestAPageThatNeverEntersFailsWithTheReason(t *testing.T) {
 	_, job := newJob(t, h, client, "transcribeNote", "n1")
 	id := job["id"].(string)
 	waitState(t, h, client, id, "running")
-	h.now = h.now.Add(jobTicketTTL + time.Minute)
+	// Spec 008 (FR-016): jobs run natively in Go (no Chromium page to enter); a silent stuck job fails after jobSilentStart.
+	h.now = h.now.Add(jobSilentStart + time.Minute)
 	h.srv.checkStalls()
 	got := waitState(t, h, client, id, "failed")
-	if !strings.Contains(got["error"].(string), "não abriu") {
+	if !strings.Contains(got["error"].(string), "não deu notícia") {
 		t.Fatalf("motivo %v", got["error"])
 	}
 	select {
 	case <-stopped:
 	case <-time.After(3 * time.Second):
-		t.Fatal("o Chromium do trabalho não foi parado")
+		t.Fatal("o trabalho travado não foi cancelado")
 	}
 }
 

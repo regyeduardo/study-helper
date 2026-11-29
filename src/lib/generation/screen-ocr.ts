@@ -1,6 +1,7 @@
 // The app's local OCR: a few Web Workers side by side (one wasm thread each), started only when a video is read.
 // The first worker downloads the models and the wasm once; the others start after it, from the browser cache.
 import type { OcrText, ScreenOcr } from '@/lib/generation/ata-types'
+import { useAppAiStore } from '@/lib/ai/app-ai'
 
 const MAX_WORKERS = 4
 const BROKEN = 'O OCR local não abriu neste navegador.'
@@ -12,9 +13,9 @@ interface Job {
   reject(error: Error): void
 }
 
-/** null where there are no workers (tests, Node scripts). */
+/** null where there are no workers (tests, Node scripts) or when the app structure is on (server reads screens, FR-004). */
 export function browserOcr(): ScreenOcr | null {
-  if (typeof Worker === 'undefined') return null
+  if (typeof Worker === 'undefined' || useAppAiStore.getState().structureOn) return null
   const size = Math.max(1, Math.min(MAX_WORKERS, Math.floor((navigator.hardwareConcurrency || 2) / 2)))
   const queue: Job[] = []
   const running = new Map<Worker, Job>()

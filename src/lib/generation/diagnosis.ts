@@ -56,7 +56,18 @@ export function readDiagnosis(payload: unknown): Diagnosis {
   return { gaps, single: body.formato !== 'por_tema' || gaps.length <= 1 }
 }
 
-export async function diagnoseMistakes(missed: MissedQuestion[], settings: AiSettings, signal?: AbortSignal): Promise<Diagnosis> {
+export async function diagnoseMistakes(missed: MissedQuestion[], settings: AiSettings, signal?: AbortSignal, fileId?: string): Promise<Diagnosis> {
+  const { isAppAiActive } = await import('@/lib/ai/app-ai')
+  if (isAppAiActive()) {
+    const { runOnAccount } = await import('@/stores/account-jobs')
+    const raw = (await runOnAccount('examDiagnosis', [{ fileId: fileId ?? '', answers: missed }], fileId ?? null, 'Diagnóstico da Prova')) as { diagnosis?: string }
+    const parsed = readDiagnosis(extractJson(raw?.diagnosis ?? ''))
+    if (parsed.gaps.length) return parsed
+    if (raw?.diagnosis?.trim()) {
+      return { gaps: [{ title: 'Revisão recomendada', missing: raw.diagnosis.trim(), questions: missed.map(m => m.number) }], single: true }
+    }
+    throw new Error('A IA não devolveu um diagnóstico que dê pra usar. Tente de novo.')
+  }
   const session = new GenerationSession(settings, signal)
   for (let attempt = 0; attempt < 3; attempt++) {
     const diagnosis = readDiagnosis(extractJson(await session.chat(describeMissed(missed), DIAGNOSIS_PROMPT)))

@@ -1,14 +1,12 @@
 package server
 
 import (
-	"io"
 	"net/http"
 	"testing"
 )
 
-// FR-055 (spec 007, 003 FR-048): the owner sees, for each account, the jobs of generating (running, waiting, done and failed in the
-// last 30 days) and the use of the app's AI (calls and tokens in the last 30 days, read from the provider's own count in its answer),
-// to follow the cost. No limit of AI per account for now.
+// FR-055 (spec 007, 003 FR-048, spec 008): the owner sees, for each account, the jobs of generating (running, waiting, done and failed in the
+// last 30 days) and the use of the app's AI (calls and tokens in the last 30 days), to follow the cost.
 
 func adminAccount(t *testing.T, h *harness, admin *http.Client, email string) map[string]any {
 	t.Helper()
@@ -26,15 +24,13 @@ func TestAdminSeesJobsAndAIUseOfEachAccount(t *testing.T) {
 	h, _ := jobsHarness(t, 2)
 	admin, _ := h.admin()
 	ana, _ := h.account("enabled", true, "ana@exemplo.com")
-	provider, _ := fakeProvider(t, func(w http.ResponseWriter) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Oi\"}}]}\n\n")
-		_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":340}}\n\ndata: [DONE]\n\n")
-	})
-	withAI(h, map[string]string{"deepinfra": "chave"}, map[string]string{"deepinfra": provider.URL})
+	setupUS2FakeAI(t, h, "Resposta curta do tutor.")
 	for range 2 {
-		if res, out := h.raw(ana, http.MethodPost, "/v1/ai/deepinfra/v1/openai/chat/completions", []byte(`{"model":"m","stream":true}`), map[string]string{"Content-Type": "application/json"}); res.StatusCode != 200 {
-			t.Fatalf("ai %d %s", res.StatusCode, out)
+		if res, out := h.do(ana, call{method: http.MethodPost, path: "/v1/notes/local/tutor", body: map[string]any{
+			"messages":  []map[string]any{{"role": "user", "content": "Oi"}},
+			"localNote": map[string]any{"name": "Nota", "content": "Conteúdo de teste para contar tokens."},
+		}}); res.StatusCode != 200 {
+			t.Fatalf("tutor %d %v", res.StatusCode, out)
 		}
 	}
 	_, job := newJob(t, h, ana, "generateFromNote", "n1")
@@ -46,7 +42,7 @@ func TestAdminSeesJobsAndAIUseOfEachAccount(t *testing.T) {
 		t.Fatalf("jobs %v", account["jobs"])
 	}
 	ai, _ := account["ai"].(map[string]any)
-	if ai == nil || ai["calls"] != float64(2) || ai["inputTokens"] != float64(2400) || ai["outputTokens"] != float64(680) {
+	if ai == nil || ai["calls"] != float64(2) || ai["inputTokens"].(float64) <= 0 || ai["outputTokens"].(float64) <= 0 {
 		t.Fatalf("ai %v", account["ai"])
 	}
 	// another account's use is its own

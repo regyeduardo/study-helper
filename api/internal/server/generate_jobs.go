@@ -164,6 +164,30 @@ func (srv *Server) goGenerationOf(id, userID string) func(ctx context.Context, s
 		}
 	case "transcribeNote":
 		return srv.transcriptionRun(id, userID, asked.Args)
+	case "startNewContent":
+		var arg json.RawMessage
+		if len(asked.Args) > 0 {
+			arg = asked.Args[0]
+		}
+		return func(ctx context.Context, start JobStart) error {
+			return srv.runStartNewContent(ctx, start, userID, arg)
+		}
+	case "provisionalTitle", "examDiagnosis", "explainGaps", "readingExam", "acceptCourse", "rejectCourse":
+		var arg json.RawMessage
+		if len(asked.Args) > 0 {
+			arg = asked.Args[0]
+		}
+		return func(ctx context.Context, start JobStart) error {
+			return srv.runAuxiliaryJob(ctx, start, userID, call, arg)
+		}
+	case "moveItems":
+		var arg json.RawMessage
+		if len(asked.Args) > 0 {
+			arg = asked.Args[0]
+		}
+		return func(ctx context.Context, start JobStart) error {
+			return srv.runMoveItems(ctx, start, userID, arg)
+		}
 	}
 	return srv.refused(userID, "Chamada desconhecida: "+call)
 }

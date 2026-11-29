@@ -14,6 +14,8 @@ export interface AccountJob {
   kind: string
   fileId: string | null
   title: string
+  /** Spec 008 (FR-027): 'account' for App/Drive items, 'local' for Local-note server jobs. */
+  scope?: 'account' | 'local'
   state: AccountJobState
   queuePosition: number | null
   stage: string | null
@@ -25,6 +27,8 @@ export interface AccountJob {
   stalledSince: string | null
   args: unknown[]
   result: unknown
+  resultExpiresAt?: string | null
+  resultAckedAt?: string | null
   error: string | null
   errorCode: string | null
   attempt: number
@@ -38,6 +42,9 @@ export interface NewAccountJob {
   args: unknown[]
   fileId: string | null
   title: string
+  scope?: 'account' | 'local'
+  tempUploadId?: string
+  localPayload?: unknown
 }
 
 const path = (id: string, action = '') => `/v1/jobs/${encodeURIComponent(id)}${action}`
@@ -57,10 +64,5 @@ export const getJob = (id: string) => apiCall<AccountJob>('GET', path(id))
 export const cancelJob = (id: string) => apiCall<AccountJob>('POST', path(id, '/cancel'))
 export const retryJob = (id: string) => apiCall<AccountJob>('POST', path(id, '/retry'))
 export const dismissJob = (id: string) => apiCall<AccountJob>('POST', path(id, '/dismiss'))
-
-// the job page (on the server)
-/** `result`: the note a call gave back at once while its writing goes on (25/11), so the device opens it as before. */
-export const reportProgress = (id: string, message: string, fraction: number | null, result?: unknown) =>
-  apiCall<{ ok: true }>('POST', path(id, '/progress'), { message, fraction, ...(result !== undefined ? { result } : {}) })
-export const reportFinish = (id: string, result: unknown) => apiCall<{ ok: true }>('POST', path(id, '/finish'), { result: result === undefined ? null : result })
-export const reportFailure = (id: string, error: string, code = 'internal') => apiCall<{ ok: true }>('POST', path(id, '/fail'), { error, code })
+/** Spec 008 (FR-027): confirm delivery of a Local-note job result so the server purges it immediately. */
+export const ackJob = (id: string) => apiCall<{ acked: boolean }>('POST', path(id, '/ack'))

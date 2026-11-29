@@ -23,19 +23,19 @@ import (
 // Contract api-arquivos.md with English names.
 
 var (
-	allowedMime = regexp.MustCompile(`^(video/|audio/|image/)[a-z0-9.+-]+$|^application/pdf$|^text/plain$`)
+	allowedMime = regexp.MustCompile(`^(video/|audio/|image/)[a-z0-9.+-]+$|^application/pdf$|^text/plain$|^application/vnd\.openxmlformats-officedocument\.wordprocessingml\.document$`)
 	safeExt     = regexp.MustCompile(`^\.[a-z0-9]{1,8}$`)
 )
 
 type upload struct {
-	ID, UserID, ItemID, MediaID, Key, FileName, Mime, Status string
-	Declared, PartSize                                       int64
+	ID, UserID, ItemID, MediaID, Key, FileName, Mime, Status, Purpose string
+	Declared, PartSize                                                int64
 }
 
 func findUpload(q querier, userID, id string) (*upload, error) {
 	var u upload
-	err := q.QueryRow(`SELECT id, user_id, item_id, media_id, object_key, file_name, mime, status, declared_bytes, part_size FROM uploads WHERE id = ? AND user_id = ?`, id, userID).
-		Scan(&u.ID, &u.UserID, &u.ItemID, &u.MediaID, &u.Key, &u.FileName, &u.Mime, &u.Status, &u.Declared, &u.PartSize)
+	err := q.QueryRow(`SELECT id, user_id, item_id, media_id, object_key, file_name, mime, status, purpose, declared_bytes, part_size FROM uploads WHERE id = ? AND user_id = ?`, id, userID).
+		Scan(&u.ID, &u.UserID, &u.ItemID, &u.MediaID, &u.Key, &u.FileName, &u.Mime, &u.Status, &u.Purpose, &u.Declared, &u.PartSize)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -67,9 +67,11 @@ func uploadParts(q interface {
 	return parts, nil
 }
 
-// space is what the account uses and has reserved, read fresh.
+// space is what the account uses and has reserved, read fresh (notes + media + shares + reserved).
 func (srv *Server) space(q querier, userID string) (notes, media, reserved int64, err error) {
-	err = q.QueryRow(`SELECT notes_bytes, media_bytes, reserved_bytes FROM user WHERE id = ?`, userID).Scan(&notes, &media, &reserved)
+	var shares int64
+	err = q.QueryRow(`SELECT notes_bytes, media_bytes, shares_bytes, reserved_bytes FROM user WHERE id = ?`, userID).Scan(&notes, &media, &shares, &reserved)
+	media += shares
 	return
 }
 
@@ -86,14 +88,25 @@ func setMedia(q querier, userID, itemID string, media *mediaRef, mediaBytes int6
 // startUpload reserves the space and opens the upload; the same media again gives back the open one with its parts (resume).
 func (srv *Server) startUpload(w http.ResponseWriter, r *http.Request, s *Session) {
 	var body struct {
-		Item  string `json:"item"`
-		Media string `json:"media"`
-		Name  string `json:"name"`
-		Mime  string `json:"mime"`
-		Bytes int64  `json:"bytes"`
+		Purpose string `json:"purpose"`
+		Item    string `json:"item"`
+		Media   string `json:"media"`
+		Name    string `json:"name"`
+		Mime    string `json:"mime"`
+		Bytes   int64  `json:"bytes"`
 	}
 	if !readJSON(r, &body) || !safeID.MatchString(body.Media) || body.Bytes <= 0 || strings.TrimSpace(body.Name) == "" {
 		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	purpose := body.Purpose
+	if purpose == "" {
+		purpose = "media"
+	}
+	switch purpose {
+	case "media", "temp", "local_job", "share_copy":
+	default:
+		fail(w, http.StatusBadRequest, "invalid_purpose", nil)
 		return
 	}
 	mime := strings.ToLower(strings.TrimSpace(strings.SplitN(body.Mime, ";", 2)[0]))
@@ -101,10 +114,14 @@ func (srv *Server) startUpload(w http.ResponseWriter, r *http.Request, s *Sessio
 		fail(w, http.StatusUnsupportedMediaType, "type_refused", nil)
 		return
 	}
-	row, err := findRow(srv.db, s.User.ID, body.Item)
-	if err != nil || row == nil || row.RemovedAt != nil || row.ItemKind != "file" {
-		fail(w, http.StatusNotFound, "not_found", nil)
-		return
+	var row *libraryRow
+	if purpose == "media" {
+		var err error
+		row, err = findRow(srv.db, s.User.ID, body.Item)
+		if err != nil || row == nil || row.RemovedAt != nil || row.ItemKind != "file" {
+			fail(w, http.StatusNotFound, "not_found", nil)
+			return
+		}
 	}
 	var open string
 	if srv.db.QueryRow(`SELECT id FROM uploads WHERE user_id = ? AND item_id = ? AND media_id = ? AND status = 'open'`, s.User.ID, body.Item, body.Media).Scan(&open) == nil {
@@ -113,24 +130,37 @@ func (srv *Server) startUpload(w http.ResponseWriter, r *http.Request, s *Sessio
 		writeJSON(w, http.StatusOK, map[string]any{"upload": open, "partSize": u.PartSize, "parts": parts})
 		return
 	}
-	notes, media, reserved, err := srv.space(srv.db, s.User.ID)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "internal_error", nil)
-		return
-	}
-	if free := spaceLimit - notes - media - reserved; body.Bytes > free {
-		if free < 0 {
-			free = 0
+	countsQuota := purpose == "media" || purpose == "share_copy"
+	if countsQuota {
+		notes, media, reserved, err := srv.space(srv.db, s.User.ID)
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "internal_error", nil)
+			return
 		}
-		fail(w, http.StatusRequestEntityTooLarge, "no_space", map[string]any{"missing": body.Bytes - free, "free": free})
-		return
+		if free := spaceLimit - notes - media - reserved; body.Bytes > free {
+			if free < 0 {
+				free = 0
+			}
+			fail(w, http.StatusRequestEntityTooLarge, "no_space", map[string]any{"missing": body.Bytes - free, "free": free})
+			return
+		}
 	}
 	ext := strings.ToLower(filepath.Ext(body.Name))
 	if !safeExt.MatchString(ext) {
 		ext = ""
 	}
-	key := fmt.Sprintf("u/%s/i/%s/media/%s%s", s.User.ID, body.Item, body.Media, ext)
-	id, err := srv.cfg.Blobs.CreateMultipart(r.Context(), key, mime, map[string]string{"user": s.User.ID, "item": body.Item, "part": "media"})
+	var key string
+	var expiresAt any
+	switch purpose {
+	case "temp", "local_job":
+		key = fmt.Sprintf("tmp/jobs/%s/%s%s", s.User.ID, body.Media, ext)
+		expiresAt = ts(srv.now().Add(24 * time.Hour))
+	case "share_copy":
+		key = fmt.Sprintf("u/%s/shares/tmp/%s%s", s.User.ID, body.Media, ext)
+	default:
+		key = fmt.Sprintf("u/%s/i/%s/media/%s%s", s.User.ID, body.Item, body.Media, ext)
+	}
+	id, err := srv.cfg.Blobs.CreateMultipart(r.Context(), key, mime, map[string]string{"user": s.User.ID, "item": body.Item, "part": purpose})
 	if err != nil {
 		fail(w, http.StatusBadGateway, "storage_failed", nil)
 		return
@@ -142,27 +172,31 @@ func (srv *Server) startUpload(w http.ResponseWriter, r *http.Request, s *Sessio
 	}
 	defer tx.Rollback()
 	now := ts(srv.now())
-	_, err = tx.Exec(`INSERT INTO uploads (id, user_id, item_id, media_id, object_key, file_name, mime, declared_bytes, part_size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, s.User.ID, body.Item, body.Media, key, body.Name, mime, body.Bytes, srv.cfg.PartSize, now, now)
+	_, err = tx.Exec(`INSERT INTO uploads (id, user_id, item_id, media_id, object_key, file_name, mime, declared_bytes, part_size, purpose, expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, s.User.ID, body.Item, body.Media, key, body.Name, mime, body.Bytes, srv.cfg.PartSize, purpose, expiresAt, now, now)
 	var seq int64
-	if err == nil {
+	if err == nil && countsQuota {
 		_, err = tx.Exec(`UPDATE user SET reserved_bytes = reserved_bytes + ? WHERE id = ?`, body.Bytes, s.User.ID)
 	}
-	if err == nil {
+	if err == nil && purpose == "media" {
 		seq, err = nextSeq(tx, s.User.ID)
-	}
-	if err == nil {
-		// the media already kept keeps counting until the new one completes
-		err = setMedia(tx, s.User.ID, body.Item, &mediaRef{ID: body.Media, Key: key, Mime: mime, Bytes: body.Bytes, Status: "uploading"}, row.MediaBytes, seq)
+		if err == nil {
+			// the media already kept keeps counting until the new one completes
+			err = setMedia(tx, s.User.ID, body.Item, &mediaRef{ID: body.Media, Key: key, Mime: mime, Bytes: body.Bytes, Status: "uploading"}, row.MediaBytes, seq)
+		}
 	}
 	if err != nil || tx.Commit() != nil {
 		_ = srv.cfg.Blobs.AbortMultipart(r.Context(), key, id)
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return
 	}
-	srv.notifyMap(s.User.ID, seq)
-	srv.notifySpace(s.User.ID)
-	writeJSON(w, http.StatusCreated, map[string]any{"upload": id, "partSize": srv.cfg.PartSize, "parts": []receivedPart{}})
+	if purpose == "media" {
+		srv.notifyMap(s.User.ID, seq)
+	}
+	if countsQuota {
+		srv.notifySpace(s.User.ID)
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"upload": id, "partSize": srv.cfg.PartSize, "parts": []receivedPart{}, "purpose": purpose})
 }
 
 func (srv *Server) getUpload(w http.ResponseWriter, r *http.Request, s *Session) {
@@ -255,12 +289,20 @@ func (srv *Server) completeUpload(w http.ResponseWriter, r *http.Request, s *Ses
 		return
 	}
 	defer tx.Rollback()
+	now := srv.now()
+	if u.Purpose != "media" {
+		if _, err := tx.Exec(`UPDATE uploads SET status = 'completed', updated_at = ? WHERE id = ?`, ts(now), u.ID); err != nil || tx.Commit() != nil {
+			fail(w, http.StatusInternalServerError, "internal_error", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"key": u.Key, "bytes": total, "mime": u.Mime, "purpose": u.Purpose})
+		return
+	}
 	row, err := findRow(tx, s.User.ID, u.ItemID)
 	if err != nil || row == nil {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
-	now := srv.now()
 	// a media kept before (replaced by this one) stops counting and goes to the orphans
 	replaced := int64(0)
 	if row.MediaBytes > 0 {
@@ -323,8 +365,13 @@ func (srv *Server) dropUpload(u *upload) (int64, error) {
 	if _, err := tx.Exec(`UPDATE uploads SET status = 'abandoned', updated_at = ? WHERE id = ?`, ts(srv.now()), u.ID); err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(`UPDATE user SET reserved_bytes = MAX(0, reserved_bytes - ?) WHERE id = ?`, u.Declared, u.UserID); err != nil {
-		return 0, err
+	if u.Purpose == "media" || u.Purpose == "share_copy" {
+		if _, err := tx.Exec(`UPDATE user SET reserved_bytes = MAX(0, reserved_bytes - ?) WHERE id = ?`, u.Declared, u.UserID); err != nil {
+			return 0, err
+		}
+	}
+	if u.Purpose != "media" {
+		return 0, tx.Commit()
 	}
 	row, err := findRow(tx, u.UserID, u.ItemID)
 	if err != nil {
@@ -396,6 +443,11 @@ func (srv *Server) getMedia(w http.ResponseWriter, r *http.Request, s *Session) 
 
 // streamMedia answers the media of a note, whole or in parts (Range): the note's own page, or a live link of it (shares.go).
 func (srv *Server) streamMedia(w http.ResponseWriter, r *http.Request, userID string, row *libraryRow) {
+	// Spec 008 (FR-019): media kept in Google Drive streams directly through the Go server with Range support.
+	if (row.Place != nil && *row.Place == "drive") || (row.Media != nil && strings.HasPrefix(row.Media.Key, "drive:")) {
+		srv.streamDriveMedia(w, r, userID, row)
+		return
+	}
 	switch row.Media.Status {
 	case "deleted":
 		fail(w, http.StatusGone, "media_deleted", nil)

@@ -12,6 +12,12 @@ export interface ServerUser {
   deleteAt: string | null
   hasPassword: boolean
   hasGoogle: boolean
+  /** Spec 008 (FR-002): true when the server holds a valid Google Drive refresh token. */
+  hasGoogleDrive?: boolean
+  /** Spec 008 (FR-002): true for Google accounts that need a one-time reconnection through the server. */
+  driveReconnectRequired?: boolean
+  /** Spec 008 (FR-017): when the Drive index was migrated to the server. */
+  driveIndexMigratedAt?: string | null
   /** When the person's hierarchy was taken to the account (spec 005, R8); null or absent = still the way of before. */
   hierarchyAt?: string | null
 }
@@ -20,7 +26,15 @@ export interface ServerMe {
   user: ServerUser
   requireCode: boolean
   device: { id: string; name: string }
-  space: { notes: number; media: number; reserved: number; limit: number; warnAt: number }
+  space: { notes: number; media: number; shares?: number; reserved: number; limit: number; warnAt: number }
+}
+
+export interface ModelCapability {
+  text: boolean
+  image: boolean
+  audio: boolean
+  video: boolean
+  pdf: boolean
 }
 
 export interface ServerDevice {
@@ -127,10 +141,33 @@ export const adminAccounts = () => request<{ accounts: AdminAccount[] }>('GET', 
 export const adminRevoke = (id: string) => request<{ deleteAt: string }>('POST', `/v1/admin/accounts/${encodeURIComponent(id)}/revoke`)
 export const adminSettings = () => request<{ requireCode: boolean }>('GET', '/v1/admin/settings')
 export const adminSetSettings = (requireCode: boolean) => request<{ requireCode: boolean }>('PUT', '/v1/admin/settings', { requireCode })
-/** Spec 006: the app's AI for a person with the structure on (never a key) and the administration's choice of it. */
-export const appAi = () => request<{ providers: string[]; uses: unknown }>('GET', '/v1/ai/config')
-export const adminAi = () => request<{ providers: string[]; known: string[]; uses: unknown }>('GET', '/v1/admin/ai')
+/** Spec 006/008: the app's AI for a person with the structure on (never a key), including per-model capabilities (FR-013). */
+export const appAi = () => request<{ providers: string[]; uses: unknown; capabilities?: Record<string, ModelCapability> }>('GET', '/v1/ai/config')
+export const adminAi = () => request<{ providers: string[]; known: string[]; uses: unknown; capabilities?: Record<string, ModelCapability> }>('GET', '/v1/admin/ai')
 export const adminSetAi = (uses: unknown) => request<{ uses: unknown }>('PUT', '/v1/admin/ai', { uses })
+
+/** Spec 008 (FR-011, FR-017, FR-021, FR-027): server REST endpoints for chats, moves, Drive migration/sync, and Local job ack. */
+export interface ServerChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+export interface LocalNoteContext {
+  name: string
+  content: string
+  map?: string
+}
+export const tutorChatApi = (noteId: string, messages: ServerChatMessage[], localNote?: LocalNoteContext) =>
+  request<{ reply: string }>('POST', `/v1/notes/${encodeURIComponent(noteId)}/tutor`, { messages, localNote })
+export const mapChatApi = (noteId: string, messages: ServerChatMessage[], options: { mapId?: string; mapSource?: string; localNote?: LocalNoteContext } = {}) =>
+  request<{ reply: string }>('POST', `/v1/notes/${encodeURIComponent(noteId)}/map-chat`, { messages, ...options })
+export const moveItemsApi = (itemIds: string[], target: 'app' | 'drive') =>
+  request<{ id: string; state: string; title: string }>('POST', '/v1/moves', { itemIds, target })
+export const migrateDriveIndexApi = () =>
+  request<{ migrated: boolean; alreadyMigrated?: boolean; backupId?: string; migratedAt?: string }>('POST', '/v1/library/index/migrate-drive', {})
+export const syncDriveApi = () =>
+  request<{ imported: number; updated: number; seq: number }>('POST', '/v1/drive/sync', {})
+export const ackJobApi = (jobId: string) =>
+  request<{ acked: boolean }>('POST', `/v1/jobs/${encodeURIComponent(jobId)}/ack`, {})
 
 function day(value: unknown): string {
   const date = new Date(String(value))

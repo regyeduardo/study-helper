@@ -272,6 +272,14 @@ export class AppRepository implements Repository {
     this.resolver = resolver
   }
 
+  /** Spec 008 (FR-017): reads the account index directly from Go without reloading the full map. */
+  async loadIndex(): Promise<LibraryIndex | null> {
+    const stored = await getIndex()
+    if (!stored) return this.index?.value ?? null
+    this.index = { version: stored.version, value: { ...defaultIndex(), ...parse<Partial<LibraryIndex>>(stored.content, {}) } }
+    return this.index.value
+  }
+
   async load(): Promise<Snapshot> {
     this.rows.clear()
     const map = await getMap(0)

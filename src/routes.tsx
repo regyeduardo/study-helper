@@ -13,8 +13,6 @@ const loadAdmin = () => import('@/pages/admin')
 const loadLanguages = () => import('@/pages/idiomas')
 const loadLanguage = () => import('@/pages/idiomas/language')
 const loadStudy = () => import('@/pages/idiomas/study')
-// spec 007, história 2: the job page of the server, outside the app's frame
-const WorkerPage = lazy(() => import('@/pages/trabalho'))
 const AdminPage = lazy(loadAdmin)
 const LanguagesPage = lazy(loadLanguages)
 const LanguagePage = lazy(loadLanguage)
@@ -28,7 +26,6 @@ const later = (page: ReactNode) => <Suspense fallback={null}>{page}</Suspense>
 
 export const router = createBrowserRouter(
   [
-    { path: '/trabalho/:id', element: later(<WorkerPage />) },
     {
       element: <App />,
       children: [

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/regyeduardo/study-helper/api/internal/blobs"
+	"github.com/regyeduardo/study-helper/api/internal/drive"
 	"github.com/regyeduardo/study-helper/api/internal/langs"
 	"github.com/regyeduardo/study-helper/api/internal/sources"
 	"github.com/regyeduardo/study-helper/api/internal/speech"
@@ -69,8 +70,6 @@ type Config struct {
 	MediaGenerators int
 	// FFmpegPath is the ffmpeg of the thumbnails of the screens ("ffmpeg" when empty; T197).
 	FFmpegPath string
-	// WorkerAppURL is where the app's job page is (the app's address when empty)
-	WorkerAppURL string
 	// Logf writes a line to the service's log (log.Printf when nil).
 	Logf func(format string, args ...any)
 	// ReadDB is the read-only pool of the same database (spec 007, research R5); nil reads from the writing connection, as before.
@@ -114,6 +113,8 @@ type Server struct {
 	// the languages mode (spec 004)
 	generator *langs.Generator
 	tts       *speech.TTS
+	// Google Drive client used exclusively on the server (spec 008, FR-018)
+	drive *drive.Client
 }
 
 func New(db *sql.DB, cfg Config) *Server {
@@ -131,6 +132,14 @@ func New(db *sql.DB, cfg Config) *Server {
 		cfg.Blobs = timedBlobs{inner: cfg.Blobs}
 	}
 	srv := &Server{db: db, read: db, cfg: cfg, keys: &jwksCache{}, live: newHub(), jobs: newJobsState(), thumbsGate: newThumbsGate(), screenIndexes: newScreenIndexState(), tokens: newAccessTokens(cfg.TokenKey)}
+	srv.drive = drive.NewClient(drive.Config{
+		ClientID:     cfg.Google.ClientID,
+		ClientSecret: cfg.Google.ClientSecret,
+		TokenURL:     cfg.Google.TokenURL,
+		HTTP:         cfg.HTTPClient,
+		Now:          cfg.Now,
+		OnReconnect:  srv.markDriveReconnect,
+	})
 	if cfg.ReadDB != nil {
 		srv.read = cfg.ReadDB
 	}
@@ -178,9 +187,11 @@ func (srv *Server) Handler() http.Handler {
 	route("POST /v1/library/hierarchy/backup", signedIn, false, srv.hierarchyBackup)
 	route("POST /v1/library/hierarchy/done", signedIn, false, srv.hierarchyDone)
 	route("GET /v1/live", signedIn, false, srv.liveChannel)
-	// spec 006: the app's AI, only with the structure on; the key is the server's
+	// spec 006/008: the app's AI config + capabilities; generic proxy closed (FR-014); interactive chats via REST (FR-011)
 	route("GET /v1/ai/config", appOn, false, srv.aiConfig)
 	route("/v1/ai/{provider}/{path...}", appOn, false, srv.aiProxy)
+	route("POST /v1/notes/{id}/tutor", appOn, false, srv.tutorChat)
+	route("POST /v1/notes/{id}/map-chat", appOn, false, srv.mapChat)
 	// spec 004: the languages mode, only with the structure on
 	route("GET /v1/languages", appOn, false, srv.listLanguages)
 	route("POST /v1/languages", appOn, false, srv.addLanguage)
@@ -203,6 +214,9 @@ func (srv *Server) Handler() http.Handler {
 	app("POST /v1/library/parts/batch", srv.partsBatch)
 	app("GET /v1/library/index", srv.getIndex)
 	app("PUT /v1/library/index", srv.putIndex)
+	app("POST /v1/library/index/migrate-drive", srv.migrateDriveIndex)
+	route("POST /v1/drive/sync", appOn, false, srv.syncDrive)
+	app("POST /v1/moves", srv.createMove)
 	app("POST /v1/uploads", srv.startUpload)
 	app("GET /v1/uploads/{id}", srv.getUpload)
 	app("PUT /v1/uploads/{id}/parts/{n}", srv.putUploadPart)
@@ -217,24 +231,22 @@ func (srv *Server) Handler() http.Handler {
 	app("DELETE /v1/media/{item}/{media}", srv.deleteMedia)
 	// história 7: the live link of an item in the App; reading it needs no session (shares.go)
 	route("GET /v1/shares", signedIn, false, srv.itemLink)
-	route("POST /v1/shares", appOn, false, srv.createLink)
+	route("POST /v1/shares", appOn, false, srv.withBlobs(srv.createLink))
+	route("PUT /v1/shares/{id}", appOn, false, srv.withBlobs(srv.updateLink))
 	route("DELETE /v1/shares/{id}", signedIn, false, srv.stopLink)
 	route("PATCH /v1/shares/{id}", signedIn, false, srv.patchLink)
 	route("GET /v1/shared/{id}", public, false, srv.withBlobs(srv.sharedContent))
 	route("GET /v1/shared/{id}/media/{item}", public, false, srv.withBlobs(srv.sharedMedia))
 	// spec 007 (FR-038): the address people copy and agents read: a page made here, .md and .json
 	route("GET /s/{ref}", public, false, srv.withBlobs(srv.sharedPage))
-	// spec 007, história 2: generating in the account; the job page enters with a ticket and reports with the job's own session
+	// spec 007/008: generating in the account (100% in Go; obsolete Chromium worker routes removed per FR-016)
 	route("POST /v1/jobs", appOn, false, srv.createJob)
 	route("GET /v1/jobs", signedIn, false, srv.listJobs)
 	route("GET /v1/jobs/{id}", signedIn, false, srv.getJob)
 	route("POST /v1/jobs/{id}/cancel", signedIn, false, srv.cancelJob)
 	route("POST /v1/jobs/{id}/retry", appOn, false, srv.retryJob)
 	route("POST /v1/jobs/{id}/dismiss", signedIn, false, srv.dismissJob)
-	route("GET /v1/jobs/{id}/entrar", public, false, srv.enterJob)
-	route("POST /v1/jobs/{id}/progress", signedIn, false, srv.progressJob)
-	route("POST /v1/jobs/{id}/finish", signedIn, false, srv.finishJob)
-	route("POST /v1/jobs/{id}/fail", signedIn, false, srv.failJob)
+	route("POST /v1/jobs/{id}/ack", appOn, false, srv.ackJob)
 	adminRoute := func(pattern string, handle handlerFunc) { mux.Handle(pattern, srv.adminOnly(handle)) }
 	adminRoute("GET /v1/admin/codes", srv.adminCodes)
 	adminRoute("POST /v1/admin/codes", srv.adminCreateCode)

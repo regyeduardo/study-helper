@@ -21,7 +21,7 @@ import {
   KeepLevelPicker,
   SourceStoragePicker,
 } from "@/components/dialogs/SourceStoragePicker";
-import type { LitterboxTime } from "@/controllers/hosting.controller";
+import type { LitterboxTime } from "@/lib/storage/source-storage";
 import { youtubeId } from "@/controllers/sources.controller";
 import { ATA_MODELS, PART_ORDER } from "@/lib/generation/ata";
 import type { ContentInput } from "@/lib/generation/inputs";

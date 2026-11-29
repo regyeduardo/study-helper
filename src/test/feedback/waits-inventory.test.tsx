@@ -19,7 +19,7 @@ afterEach(() => vi.useRealTimers())
 
 describe('o inventário', () => {
   it('tem todas as esperas do contrato, cada uma com onde aparece, a unidade e a base da previsão', () => {
-    expect(WAIT_CATALOG).toHaveLength(28)
+    expect(WAIT_CATALOG).toHaveLength(35)
     for (const entry of WAIT_CATALOG) {
       expect(entry.where, entry.id).toBeTruthy()
       expect(entry.unit, entry.id).toBeTruthy()

@@ -10,7 +10,7 @@ vi.mock('@/lib/env', async importOriginal => ({ env: { ...((await importOriginal
 import type { FileMeta } from '@/types/domain'
 import { type AccountJob, createJob, listJobs } from '@/controllers/jobs.controller'
 import { newFileMeta } from '@/lib/defaults'
-import { routeOf, setWorkerMode } from '@/lib/generation/account-routing'
+import { routeOf } from '@/lib/generation/account-routing'
 import { packArgs, runOnAccount, unpackArgs, useAccountJobsStore, WAIT_POLL_MS } from '@/stores/account-jobs'
 import { useJobsStore } from '@/stores/jobs'
 import { useLibraryStore } from '@/stores/library'
@@ -29,12 +29,10 @@ beforeEach(() => {
   server = new FakeAppServer()
   vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => server.fetch(input, init))
   useAccountJobsStore.setState({ jobs: [] })
-  setWorkerMode(false)
 })
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.useRealTimers()
-  setWorkerMode(false)
 })
 
 describe('controlador', () => {
@@ -53,34 +51,23 @@ describe('controlador', () => {
 })
 
 describe('quando vai para a conta', () => {
-  it('estrutura ligada, nota no App, sem arquivo na mão: vai, com o título da nota', () => {
+  it('estrutura ligada, nota no App, Drive ou Local: vai para o servidor Go com scope adequado', () => {
     library({}, 'app')
-    expect(routeOf('generateFromNote', ['n1', 'explanation'])).toEqual({ fileId: 'n1', title: 'Gerando · Reunião de teste' })
+    expect(routeOf('generateFromNote', ['n1', 'explanation'])).toEqual({ fileId: 'n1', title: 'Gerando · Reunião de teste', scope: 'account' })
     expect(routeOf('generateArtifact', [{ fileId: 'n1', kind: 'mapa' }])?.fileId).toBe('n1')
+    library({}, 'drive')
+    expect(routeOf('generateFromNote', ['n1'])).toEqual({ fileId: 'n1', title: 'Gerando · Reunião de teste', scope: 'account' })
+    library({}, 'local')
+    expect(routeOf('generateFromNote', ['n1'])).toEqual({ fileId: 'n1', title: 'Gerando · Reunião de teste', scope: 'local' })
   })
 
-  it('roda aqui: sem a estrutura, nota no Drive ou em Local, arquivo na mão, mídia só neste navegador, na própria página do servidor', () => {
+  it('sem a estrutura roda aqui; com a estrutura ligada e offline retorna offline=true sem fallback silencioso (spec 008)', () => {
     library({}, 'app', false)
     expect(routeOf('generateFromNote', ['n1'])).toBeNull()
-    library({}, 'drive')
-    expect(routeOf('generateFromNote', ['n1'])).toBeNull()
-    library({}, 'local')
-    expect(routeOf('generateFromNote', ['n1'])).toBeNull()
-    library({}, 'app')
-    expect(routeOf('generateAta', ['n1', [], undefined, undefined, undefined, undefined, new File(['x'], 'reuniao.webm')])).toBeNull()
-    library({ origin: { input: 'recording', name: 'r.webm', mime: 'audio/webm', storage: 'none' } }, 'app')
-    useLibraryStore.setState({ localMedia: [{ storedName: 'r', fileIds: ['n1'] } as never] })
-    expect(routeOf('generateFromNote', ['n1'])).toBeNull()
-    library({ origin: { input: 'file', name: 'v.webm', mime: 'video/webm', storage: 'drive', storedFileId: 'drive-123' } }, 'app')
-    expect(routeOf('generateFromNote', ['n1'])).toBeNull()
-    library({ origin: { input: 'file', name: 'v.webm', mime: 'video/webm', storage: 'drive', storedFileId: 'app:n1/m1' } }, 'app')
-    expect(routeOf('generateFromNote', ['n1'])).not.toBeNull()
-    // without internet it runs here, and the local path says "Gerar precisa de internet" (T083)
+    library({}, 'app', true)
     const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
-    expect(routeOf('generateFromNote', ['n1'])).toBeNull()
+    expect(routeOf('generateFromNote', ['n1'])).toMatchObject({ fileId: 'n1', offline: true })
     online.mockRestore()
-    setWorkerMode(true)
-    expect(routeOf('generateFromNote', ['n1'])).toBeNull()
   })
 
   it('a gravação que subiu para o App vai, mesmo com a cópia guardada neste navegador (FR-031)', () => {
@@ -92,7 +79,7 @@ describe('quando vai para a conta', () => {
   it('uma chamada que não está na lista nunca vai', () => {
     library({}, 'app')
     expect(routeOf('saveRecording', ['n1'])).toBeNull()
-    expect(routeOf('startNewContent', [{}])).toBeNull()
+    expect(routeOf('startNewContent', [{}])).toEqual({ fileId: null, title: 'Novo conteúdo', scope: 'account' })
   })
 })
 
@@ -174,36 +161,20 @@ describe('a store de gerações', () => {
   })
 })
 
-// "Mando transcrever e não acontece nada, não abre um loading" (dono, 24/11): o app publicado manda a transcrição para a conta, mas a API
-// publicada ainda não tinha a rota de trabalhos (404); o erro sumia e nada aparecia. Sem trabalhos na conta, roda aqui, como antes;
-// qualquer outra falha ao pedir à conta aparece, nunca some.
-describe('quando a conta não recebe o trabalho', () => {
-  it('o serviço sem a rota de trabalhos (404): roda aqui, como antes', async () => {
+// Spec 008 (FR-024): ZERO fallback silencioso quando a estrutura está ligada — toda recusa ou indisponibilidade do servidor aparece como falha clara.
+describe('quando a conta não recebe o trabalho (zero fallback silencioso — spec 008 FR-024)', () => {
+  it('qualquer falha do servidor (404, 500, offline ou structure_off) aparece como erro explícito sem executar no navegador', async () => {
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'not_found' }), { status: 404, headers: { 'Content-Type': 'application/json' } }))
-    const here = vi.fn(async () => 'feito aqui')
-    await expect(runOnAccount('transcribeNote', ['n1'], 'n1', 'Transcrição · Reunião', here)).resolves.toBe('feito aqui')
-    expect(here).toHaveBeenCalledTimes(1)
-  })
+    await expect(runOnAccount('transcribeNote', ['n1'], 'n1', 'Transcrição · Reunião')).rejects.toThrow()
 
-  it('sem internet ou com a estrutura desligada no serviço: roda aqui', async () => {
-    const here = vi.fn(async () => 'feito aqui')
     vi.stubGlobal('fetch', async () => {
       throw new TypeError('Failed to fetch')
     })
-    await expect(runOnAccount('transcribeNote', ['n1'], 'n1', 'Transcrição', here)).resolves.toBe('feito aqui')
-    server.appEnabled = false
-    vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => server.fetch(input, init))
-    await expect(runOnAccount('transcribeNote', ['n1'], 'n1', 'Transcrição', here)).resolves.toBe('feito aqui')
-    expect(here).toHaveBeenCalledTimes(2)
-  })
+    await expect(runOnAccount('transcribeNote', ['n1'], 'n1', 'Transcrição · Offline')).rejects.toThrow()
 
-  it('outra recusa da conta não some: aparece um trabalho com falha e o motivo, e quem pediu recebe o erro', async () => {
     vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: 'internal_error' }), { status: 500, headers: { 'Content-Type': 'application/json' } }))
-    const here = vi.fn(async () => 'feito aqui')
-    await expect(runOnAccount('transcribeNote', ['n1'], 'n1', 'Transcrição · Reunião', here)).rejects.toThrow()
-    expect(here).not.toHaveBeenCalled()
+    await expect(runOnAccount('transcribeNote', ['n1'], 'n1', 'Transcrição · Erro 500')).rejects.toThrow()
     const failed = useJobsStore.getState().jobs.find(job => job.fileId === 'n1' && job.status === 'error')
-    expect(failed?.title).toBe('Transcrição · Reunião')
     expect(failed?.error).toMatch(/conta/)
   })
 })

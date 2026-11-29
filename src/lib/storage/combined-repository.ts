@@ -6,6 +6,7 @@ import { fileOfRow, type HierarchyRepository, type HierarchySnapshot } from '@/l
 import { LocalRepository } from '@/lib/storage/local-repository'
 import { defaultPlace, filePlaceOf, folderPlaceOf } from '@/lib/storage/place'
 import type { ConflictResolver, RemoteChanges, Repository, StorageUsage, StoredSize, StoredSource, Transfer } from '@/lib/storage/repository'
+import { useServerAccount } from '@/stores/server-account'
 
 /** Where an item is kept right now: the account's Google Drive, this browser (Local) or the App (spec 003, entrega 4). */
 export type Side = 'drive' | 'local' | 'app'
@@ -135,21 +136,35 @@ export class CombinedRepository implements Repository {
     return this.drive instanceof DriveRepository ? this.drive.space : undefined
   }
 
-  /** The devices of the account live in its Drive. */
+  /** Spec 008 (FR-017, FR-018, SC-001): true when the App structure + server hierarchy are active on a live browser DriveRepository (so load/sync come from Go without direct browser Drive listing). */
+  private get serverOwnsTree(): boolean {
+    return Boolean(this.appRepo && this.tree && this.drive instanceof DriveRepository)
+  }
+
+  /** Spec 008 (FR-018): true when the Go server itself holds Google Drive OAuth access to proxy Drive note parts directly. */
+  private get serverProxiesDriveContent(): boolean {
+    return Boolean(this.serverOwnsTree && useServerAccount.getState().me?.user.hasGoogleDrive)
+  }
+
+  /** The devices of the account live in its Drive (or on the Go server when App structure is on, FR-017). */
   listDevices(): ReturnType<DriveRepository['listDevices']> {
+    if (this.serverOwnsTree) return Promise.resolve([])
     return this.drive instanceof DriveRepository ? this.drive.listDevices() : Promise.resolve([])
   }
 
   heartbeat(device: Parameters<DriveRepository['heartbeat']>[0]): Promise<void> {
+    if (this.serverOwnsTree) return Promise.resolve()
     return this.drive instanceof DriveRepository ? this.drive.heartbeat(device) : Promise.resolve()
   }
 
-  /** The index as it is in the Drive, without this browser's copy. */
+  /** The index as it is in the Drive, without this browser's copy (skipped when App structure is on). */
   indexFromDrive(): Promise<LibraryIndex | null> {
+    if (this.serverOwnsTree) return Promise.resolve(null)
     return this.drive instanceof DriveRepository ? this.drive.indexFromDrive() : Promise.resolve(null)
   }
 
   removeDevice(deviceId: string): Promise<void> {
+    if (this.serverOwnsTree) return Promise.resolve()
     return this.drive instanceof DriveRepository ? this.drive.removeDevice(deviceId) : Promise.resolve()
   }
 
@@ -191,6 +206,16 @@ export class CombinedRepository implements Repository {
 
   async load(): Promise<Snapshot> {
     const mark = this.indexWritten
+    // Spec 008 (FR-017, FR-018, SC-001): when serverOwnsTree is true, NEVER call browser Google Drive API directly on load.
+    if (this.serverOwnsTree && this.tree && this.appRepo) {
+      const [tree, appIndex, local] = await Promise.all([
+        this.tree.load(),
+        this.appRepo instanceof AppRepository ? this.appRepo.loadIndex().catch(() => null) : Promise.resolve(null),
+        this.local.load(),
+      ])
+      const indexHolder: Snapshot | null = appIndex ? { folders: [], files: [], index: appIndex } : null
+      return this.sinceRead(mark, await this.fromTree(tree, indexHolder, local))
+    }
     if (this.tree) {
       // the Drive out (or without sign-in) does not hide the hierarchy: only its notes do not open
       const [tree, drive, local] = await Promise.all([this.tree.load(), this.drive.load().catch(() => null), this.local.load()])
@@ -202,6 +227,16 @@ export class CombinedRepository implements Repository {
 
   async pullChanges(): Promise<RemoteChanges> {
     const mark = this.indexWritten
+    if (this.serverOwnsTree && this.tree && this.appRepo) {
+      const [tree, appIndex, local] = await Promise.all([
+        this.tree.pullChanges(),
+        this.appRepo instanceof AppRepository ? this.appRepo.loadIndex().catch(() => null) : Promise.resolve(null),
+        this.local.load(),
+      ])
+      const sent = await this.sendHeld()
+      const indexHolder: Snapshot | null = appIndex ? { folders: [], files: [], index: appIndex } : null
+      return { snapshot: this.sinceRead(mark, await this.fromTree(this.tree.snapshot(), indexHolder, local)), changedFileIds: [...new Set([...tree.changedFileIds, ...sent])] }
+    }
     if (this.tree) {
       const [tree, drive, local] = await Promise.all([this.tree.pullChanges(), this.drive.pullChanges().catch(() => null), this.local.load()])
       const sent = await this.sendHeld()
@@ -338,7 +373,12 @@ export class CombinedRepository implements Repository {
   }
 
   async saveIndex(index: LibraryIndex): Promise<void> {
-    await this.drive.saveIndex(index)
+    // Spec 008 (FR-017): with App structure on, the library index is saved exclusively in the Go server.
+    if (this.appRepo) {
+      await this.appRepo.saveIndex(index)
+    } else {
+      await this.drive.saveIndex(index)
+    }
     this.written = index
     this.indexWritten++
   }
@@ -358,7 +398,8 @@ export class CombinedRepository implements Repository {
   }
 
   async usage(): Promise<StorageUsage> {
-    return this.drive.usage()
+    // Spec 008 (FR-017): with App structure on, storage usage comes from the Go server, never Drive.
+    return this.appRepo ? this.appRepo.usage() : this.drive.usage()
   }
 
   async fileSizes(fileIds?: string[]): Promise<Record<string, StoredSize>> {
@@ -371,18 +412,21 @@ export class CombinedRepository implements Repository {
       }
       const drive = fileIds?.filter(id => this.sides.get(id) === 'drive')
       const local = fileIds?.filter(id => this.sides.get(id) === 'local')
-      const [fromDrive, fromLocal] = await Promise.all([!drive || drive.length ? this.drive.fileSizes(drive).catch(() => ({})) : {}, !local || local.length ? this.local.fileSizes(local) : {}])
+      const [fromDrive, fromLocal] = await Promise.all([
+        !this.serverOwnsTree && (!drive || drive.length) ? this.drive.fileSizes(drive).catch(() => ({})) : {},
+        !local || local.length ? this.local.fileSizes(local) : {},
+      ])
       return { ...fromDrive, ...app, ...fromLocal }
     }
     if (!fileIds) {
-      const [drive, local, app] = await Promise.all([this.drive.fileSizes(), this.local.fileSizes(), this.appRepo?.fileSizes() ?? {}])
+      const [drive, local, app] = await Promise.all([this.serverOwnsTree ? {} : this.drive.fileSizes(), this.local.fileSizes(), this.appRepo?.fileSizes() ?? {}])
       return { ...drive, ...app, ...local }
     }
     const local = fileIds.filter(id => this.sides.get(id) === 'local')
     const app = this.appRepo ? fileIds.filter(id => this.sides.get(id) === 'app') : []
     const drive = fileIds.filter(id => !local.includes(id) && !app.includes(id))
     const [fromDrive, fromLocal, fromApp] = await Promise.all([
-      drive.length ? this.drive.fileSizes(drive) : {},
+      !this.serverOwnsTree && drive.length ? this.drive.fileSizes(drive) : {},
       local.length ? this.local.fileSizes(local) : {},
       app.length && this.appRepo ? this.appRepo.fileSizes(app) : {},
     ])
@@ -412,7 +456,7 @@ export class CombinedRepository implements Repository {
   /** The repository that keeps a note's content, ready to read or write it. */
   private async contentRepo(side: Side, fileId: string): Promise<Repository> {
     if (side === 'local') return this.local
-    if (side === 'app') {
+    if (side === 'app' || this.serverProxiesDriveContent) {
       const app = this.appRepo
       if (!app) throw new Error('Esta nota está no App. Ligue "Usar a estrutura do app" para abri-la.')
       // the row the hierarchy brought is the newest this device has
@@ -544,7 +588,7 @@ export class CombinedRepository implements Repository {
           const course =
             version && this.appRepo instanceof AppRepository
               ? await this.appRepo.courseOf(folder.id, version)
-              : this.drive instanceof DriveRepository
+              : !this.serverOwnsTree && this.drive instanceof DriveRepository
                 ? await this.drive.courseOf(folder.id)
                 : null
           if (!course) return folder

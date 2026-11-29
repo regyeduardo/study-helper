@@ -149,7 +149,9 @@ export interface UploadStart {
   parts: { n: number; etag: string }[]
 }
 
-export const startUpload = async (request: { item: string; media: string; name: string; mime: string; bytes: number }) => (await (await send('POST', '/v1/uploads', { json: request })).json()) as UploadStart
+export type UploadPurpose = 'media' | 'temp' | 'local_job' | 'share_copy'
+
+export const startUpload = async (request: { purpose?: UploadPurpose; item: string; media: string; name: string; mime: string; bytes: number }) => (await (await send('POST', '/v1/uploads', { json: request })).json()) as UploadStart
 export const getUpload = async (id: string) => (await (await send('GET', `/v1/uploads/${encodeURIComponent(id)}`)).json()) as { parts: { n: number; etag: string }[]; partSize: number; bytes: number; status: string }
 /**
  * One part; `signal` gives it a time limit (a part that does not answer fails as no connection, and is sent again). `onSent` hears

@@ -25,6 +25,7 @@ type User struct {
 	DeleteAt      *string
 	NotesBytes    int64
 	MediaBytes    int64
+	SharesBytes   int64
 	Reserved      int64
 	HasPassword   bool
 	HasGoogle     bool
@@ -37,13 +38,13 @@ type Session struct {
 	Device   string
 }
 
-const userColumns = `u.id, u.email, u.email_verified, u.name, u.photo_url, u.status, u.app_enabled, u.delete_at, u.notes_bytes, u.media_bytes, u.reserved_bytes, u.password_hash IS NOT NULL, u.google_sub IS NOT NULL`
+const userColumns = `u.id, u.email, u.email_verified, u.name, u.photo_url, u.status, u.app_enabled, u.delete_at, u.notes_bytes, u.media_bytes, u.shares_bytes, u.reserved_bytes, u.password_hash IS NOT NULL, u.google_sub IS NOT NULL`
 
 func scanUser(row interface{ Scan(...any) error }, extra ...any) (User, error) {
 	var user User
 	var deleteAt sql.NullString
 	var enabled int
-	dest := append([]any{&user.ID, &user.Email, &user.EmailVerified, &user.Name, &user.PhotoURL, &user.Status, &enabled, &deleteAt, &user.NotesBytes, &user.MediaBytes, &user.Reserved, &user.HasPassword, &user.HasGoogle}, extra...)
+	dest := append([]any{&user.ID, &user.Email, &user.EmailVerified, &user.Name, &user.PhotoURL, &user.Status, &enabled, &deleteAt, &user.NotesBytes, &user.MediaBytes, &user.SharesBytes, &user.Reserved, &user.HasPassword, &user.HasGoogle}, extra...)
 	if err := row.Scan(dest...); err != nil {
 		return user, err
 	}

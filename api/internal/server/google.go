@@ -261,7 +261,7 @@ func (srv *Server) googleAccount(claims *idClaims, tokens *googleTokens) (string
 		if err != nil {
 			return "", err
 		}
-		if _, err := srv.db.Exec(`INSERT INTO auth_google (user_id, refresh_token_encrypted, scopes, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET refresh_token_encrypted = excluded.refresh_token_encrypted, scopes = excluded.scopes, updated_at = excluded.updated_at`, id, sealed, tokens.Scope, now); err != nil {
+		if _, err := srv.db.Exec(`INSERT INTO auth_google (user_id, refresh_token_encrypted, scopes, needs_reconnect, last_error, updated_at) VALUES (?, ?, ?, 0, NULL, ?) ON CONFLICT(user_id) DO UPDATE SET refresh_token_encrypted = excluded.refresh_token_encrypted, scopes = excluded.scopes, needs_reconnect = 0, last_error = NULL, updated_at = excluded.updated_at`, id, sealed, tokens.Scope, now); err != nil {
 			return "", err
 		}
 	}

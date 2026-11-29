@@ -45,6 +45,7 @@ import { AppRepository } from '@/lib/storage/app-repository'
 import { CombinedRepository } from '@/lib/storage/combined-repository'
 import { migrateHierarchy } from '@/lib/storage/hierarchy-migration'
 import { HierarchyRepository } from '@/lib/storage/hierarchy-repository'
+import { DriveRepository } from '@/lib/storage/drive-repository'
 import { openDriveLibrary } from '@/lib/storage/hidden-migration'
 import { LocalRepository } from '@/lib/storage/local-repository'
 import { MoveJournal, showingOf } from '@/lib/storage/moves'
@@ -52,7 +53,7 @@ import type { Repository, StoredSize } from '@/lib/storage/repository'
 import { removeStoredSource } from '@/lib/storage/source-storage'
 import { useAccountStore } from '@/stores/account'
 import type { TrackedTask } from '@/stores/jobs'
-import { useServerAccount } from '@/stores/server-account'
+import { rememberedAppOn, useServerAccount } from '@/stores/server-account'
 import { readingMinutes, wordCount } from '@/utils/format'
 
 export const TRASH_DAYS = 30
@@ -466,22 +467,36 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
         if (!tokenProvider) repo = new LocalRepository()
         else {
           const session = openServerSession(accountId, tokenProvider)
-          const { useJobsStore } = await import('@/stores/jobs')
-          let task: TrackedTask | null = null
-          const library = await openDriveLibrary(accountId, tokenProvider, (message, fraction) => {
-            task ??= useJobsStore.getState().trackTask('Mudando para a pasta oculta do Drive')
-            task.update(message, fraction)
-          })
-          if (library.warning) (task as TrackedTask | null)?.fail(library.warning)
-          else (task as TrackedTask | null)?.done('Tudo na pasta oculta do Drive')
-          // without internet, the last session of the account says what opens (história 6): its hierarchy and the App, from the cache
-          if (library.offline) {
-            offlineOpening = true
-            await session
+          // Spec 008 (FR-001, FR-017, SC-001): if this browser already knows the app structure is on, wait for the server session and NEVER call Google Drive from the browser.
+          if (serverAppOn() || rememberedAppOn()) await session
+          if (get().accountId !== accountId) return
+          let driveRepo: DriveRepository
+          let hiddenPending = false
+          let hiddenWarning: string | null = null
+          if (serverAppOn() || rememberedAppOn()) {
+            driveRepo = new DriveRepository(accountId, tokenProvider)
+            offlineOpening = useServerAccount.getState().status === 'offline'
+          } else {
+            const { useJobsStore } = await import('@/stores/jobs')
+            let task: TrackedTask | null = null
+            const library = await openDriveLibrary(accountId, tokenProvider, (message, fraction) => {
+              task ??= useJobsStore.getState().trackTask('Mudando para a pasta oculta do Drive')
+              task.update(message, fraction)
+            })
+            if (library.warning) (task as TrackedTask | null)?.fail(library.warning)
+            else (task as TrackedTask | null)?.done('Tudo na pasta oculta do Drive')
+            // without internet, the last session of the account says what opens (história 6): its hierarchy and the App, from the cache
+            if (library.offline) {
+              offlineOpening = true
+              await session
+            }
+            driveRepo = library.repo
+            hiddenPending = library.hiddenPending
+            hiddenWarning = library.warning
           }
           if (get().accountId !== accountId) return
           // The account's Drive and this browser's Local in one tree (spec 003, história 9); a move left open shows its origin until checked.
-          const combined = new CombinedRepository(library.repo, new LocalRepository(`study-helper-local-${accountId}`, accountId))
+          const combined = new CombinedRepository(driveRepo, new LocalRepository(`study-helper-local-${accountId}`, accountId))
           combined.setShowing(showingOf(await new MoveJournal(accountId).all().catch(() => [])))
           combined.onRefused = tellRefused
           if (serverAppOn()) combined.setApp(new AppRepository(accountId))
@@ -489,7 +504,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
           set({ appOn: Boolean(combined.app) })
           watchHierarchy(combined)
           repo = combined
-          set({ hiddenPending: library.hiddenPending, hiddenWarning: library.warning })
+          set({ hiddenPending, hiddenWarning })
         }
       } catch (error) {
         set({ loadError: error instanceof Error ? error.message : 'Não consegui abrir a biblioteca.', ready: true })

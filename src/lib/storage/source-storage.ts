@@ -1,21 +1,26 @@
 import type { SourceMeta, SourceStorage } from '@/types/domain'
-import {
-  deleteFromFilebinController,
-  HOSTS,
-  type HostId,
-  isHostOnlineController,
-  type LitterboxTime,
-  uploadToFilebinController,
-  uploadToGofileController,
-  uploadToLitterboxController,
-  uploadToOnlyfilesController,
-  uploadToTmpfilesController,
-} from '@/controllers/hosting.controller'
 import { recordingName, sourceTypeOf } from '@/lib/file-types'
 import { keepLocalMedia, linkLocalMedia, type LocalMedia, readLocalMedia } from '@/lib/recording/media-library'
 import { CombinedRepository } from '@/lib/storage/combined-repository'
 import type { Repository, Transfer } from '@/lib/storage/repository'
 import { useLibraryStore } from '@/stores/library'
+
+export type LitterboxTime = '1h' | '12h' | '24h' | '72h'
+
+/** Spec 008 (FR-007): legacy third-party temporary hosts are removed; never fetch them directly from the browser. */
+export const LEGACY_TEMP_HOST_MESSAGE = 'Esta mídia estava num serviço temporário antigo e não está mais disponível.'
+
+const LEGACY_TEMP_HOSTS = ['gofile.io', 'catbox.moe', 'filebin.net', 'tmpfiles.org', 'onlyfiles.io']
+
+export function isLegacyTempHost(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl) return false
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase()
+    return LEGACY_TEMP_HOSTS.some(domain => host === domain || host.endsWith(`.${domain}`))
+  } catch {
+    return false
+  }
+}
 
 /** `Id` is a media place; the recording also offers the App. */
 export interface StorageOption<Id extends string = SourceStorage> {
@@ -66,7 +71,7 @@ export async function storeSource(
   choice: SourceStorage,
   fileId: string,
   repo: Repository,
-  litterboxTime: LitterboxTime,
+  _litterboxTime: LitterboxTime,
   /** How much went, while it goes (the window says it, and a stop is told apart from a slow send). */
   transfer?: Transfer,
 ): Promise<Pick<SourceMeta, 'storage' | 'storedUrl' | 'storedFileId' | 'expiresAt'>> {
@@ -75,17 +80,7 @@ export async function storeSource(
     const stored = await (transfer ? repo.putSource(fileId, file, file.name, transfer) : repo.putSource(fileId, file, file.name))
     return { storage: 'drive', storedFileId: stored.ref, expiresAt: null }
   }
-  const host = HOSTS.find(item => item.id === choice)!
-  if (!(await isHostOnlineController(host))) throw new Error(`O ${host.name} parece fora do ar agora. Escolha outro lugar para guardar.`)
-  const upload: Record<HostId, () => Promise<{ url: string; expiresAt: string | null }>> = {
-    gofile: () => uploadToGofileController(file),
-    litterbox: () => uploadToLitterboxController(file, litterboxTime),
-    filebin: () => uploadToFilebinController(file),
-    tmpfiles: () => uploadToTmpfilesController(file),
-    onlyfiles: () => uploadToOnlyfilesController(file),
-  }
-  const hosted = await upload[choice as HostId]()
-  return { storage: choice, storedUrl: hosted.url, expiresAt: hosted.expiresAt }
+  throw new Error(LEGACY_TEMP_HOST_MESSAGE)
 }
 
 const GONE_FROM_BROWSER = 'O arquivo não está mais neste navegador.'
@@ -164,7 +159,6 @@ export function sourceExpired(origin: SourceMeta | null): boolean {
 
 export async function removeStoredSource(origin: SourceMeta, repo: Repository): Promise<SourceMeta> {
   if (origin.storage === 'drive' && origin.storedFileId) await repo.removeSource(origin.storedFileId)
-  if (origin.storage === 'filebin' && origin.storedUrl) await deleteFromFilebinController(origin.storedUrl)
   return { ...origin, storedFileId: undefined, storedUrl: undefined, removedAt: new Date().toISOString() }
 }
 
@@ -177,15 +171,23 @@ interface Streams {
  * Where the player streams a kept media from, without downloading it first: the browser asks for it in parts. Null where it cannot
  * (Local, the Drive in a browser without the app's worker): then `downloadStoredSource` brings it whole.
  */
-export async function storedStream(origin: SourceMeta, repo: Repository): Promise<string | null> {
+export async function storedStream(origin: SourceMeta, repo: Repository, fileId?: string): Promise<string | null> {
   const ref = origin.storage === 'drive' && !origin.removedAt ? origin.storedFileId : undefined
   if (!ref) return null
+  // Spec 008 (FR-019): with app structure on, Drive media streams via Go (/v1/media/{item}/{media}), never via media-stream-sw calling Google.
+  if (useLibraryStore.getState().appOn && !ref.startsWith('app:') && fileId) {
+    const { mediaUrl } = await import('@/controllers/library-api.controller')
+    return mediaUrl(fileId, ref.replace(/^drive:/, ''))
+  }
   const side = repo instanceof CombinedRepository ? (ref.startsWith('app:') ? repo.app : repo.drive) : repo
   return side && 'streamSource' in side ? (side as Repository & Streams).streamSource(ref) : null
 }
 
 export async function downloadStoredSource(origin: SourceMeta, repo: Repository): Promise<Blob | string> {
   if (origin.storage === 'drive' && origin.storedFileId) return repo.getSource(origin.storedFileId)
-  if (origin.storedUrl) return origin.storedUrl
+  if (origin.storedUrl) {
+    if (isLegacyTempHost(origin.storedUrl)) throw new Error(LEGACY_TEMP_HOST_MESSAGE)
+    return origin.storedUrl
+  }
   throw new Error('A fonte não está mais guardada.')
 }

@@ -78,6 +78,12 @@ function rememberedSession(): ServerMe | null {
   }
 }
 
+/** Spec 008 (FR-001, SC-001): whether this browser already remembers an active app-structure session (avoids touching Google Drive on cold reload). */
+export function rememberedAppOn(): boolean {
+  const user = rememberedSession()?.user
+  return Boolean(user && user.status === 'enabled' && user.appEnabled)
+}
+
 /** Runs a call and throws the sentence the person reads. */
 async function readable<T>(run: () => Promise<T>): Promise<T> {
   try {

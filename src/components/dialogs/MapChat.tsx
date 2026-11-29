@@ -68,8 +68,25 @@ export function MapChat({ fileId, map, layout, open, onToggle, onBusy, actions }
     // The blink of the last request ends with this one.
     const base = clearHighlight(map)
     try {
-      note.current ??= noteText(fileId)
-      const reply = await askMap(await note.current, base, said, new GenerationSession(targetFor(settings, 'mapa', choice.model)))
+      const library = useLibraryStore.getState()
+      let reply: Awaited<ReturnType<typeof askMap>>
+      if (library.appOn) {
+        const { mapChatApi } = await import('@/controllers/api.controller')
+        const side = (library.repo as { sideOf?: (id: string) => string | undefined } | null)?.sideOf?.(fileId)
+        const isLocal = side === 'local'
+        note.current ??= noteText(fileId)
+        const mapSource = JSON.stringify(base.diagram)
+        const localNote = isLocal ? { name: library.files.find(f => f.id === fileId)?.name ?? '', content: await note.current, map: mapSource } : undefined
+        const messages = [
+          ...base.chat.map(t => ({ role: (t.who === 'você' ? 'user' : 'assistant') as 'user' | 'assistant', content: t.text })),
+          { role: 'user' as const, content: said },
+        ]
+        const res = await mapChatApi(isLocal ? 'local' : fileId, messages, { mapId: base.id, mapSource, localNote })
+        reply = { answer: res.reply, changed: [] }
+      } else {
+        note.current ??= noteText(fileId)
+        reply = await askMap(await note.current, base, said, new GenerationSession(targetFor(settings, 'mapa', choice.model)))
+      }
       const at = nowIso()
       const asked: MapChatTurn = { who: 'você', text: said, at }
       const next = reply.diagram

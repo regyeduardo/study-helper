@@ -1,7 +1,7 @@
 import { create } from 'zustand'
 
 import type { AtaModelId, AtaPart, AtaStepModels, Attempt, FileType, MediaAnalysis, ShareKind, SourceStorage, StoredQuestion } from '@/types/domain'
-import type { LitterboxTime } from '@/controllers/hosting.controller'
+import type { LitterboxTime } from '@/lib/storage/source-storage'
 import { isNarrowScreen } from '@/hooks/use-is-narrow'
 import { clearFilters as withFiltersCleared, type LibraryFilters, NO_FILTERS } from '@/lib/library-filters'
 import type { Agent, KeepLevel, NoteAgent } from '@/stores/jobs'

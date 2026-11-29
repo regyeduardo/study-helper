@@ -83,7 +83,8 @@ export const useSyncStore = create<SyncState>((set, get) => ({
     try {
       const { snapshot, changedFileIds } = await repo.pullChanges()
       useLibraryStore.getState().applySnapshot(snapshot, changedFileIds)
-      const drive = driveOf(repo)
+      const appOn = useLibraryStore.getState().appOn
+      const drive = appOn ? null : driveOf(repo)
       if (drive) {
         const device = currentDevice()
         await drive.heartbeat({ id: device.id, name: device.name, lastSeen: nowIso(), accountId: drive.accountId })
