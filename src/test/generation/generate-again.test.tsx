@@ -383,16 +383,16 @@ describe('the Ata of a recording is its own note', () => {
     )
     const dialog = screen.getByRole('dialog', { name: 'Gerar a Ata' })
     expect(saveIn(dialog)).toHaveTextContent('Revisão do orçamento (pasta nova)')
-    fireEvent.click(within(dialog).getByLabelText('Levantamento de tarefas'))
+    expect(within(dialog).queryByRole('group', { name: 'Partes da ata' })).not.toBeInTheDocument()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Gerar' }))
     await waitFor(() => expect(useLibraryStore.getState().files).toHaveLength(2))
     const ata = useLibraryStore.getState().files.find(item => item.id !== id)!
     const home = folderNamed('Revisão do orçamento')!
-    expect(ata).toMatchObject({ name: 'Ata: Revisão do orçamento', type: 'meeting', status: 'ready', parentFileId: id, folderId: home.id, made: { parts: ['resumo', 'tarefas'], model: 'custom::geral' } })
+    expect(ata).toMatchObject({ name: 'Ata: Revisão do orçamento', type: 'meeting', status: 'ready', parentFileId: id, folderId: home.id, made: { parts: ['resumo'], model: 'custom::geral' } })
     expect(file(id).folderId).toBe(home.id)
-    expect(memory.contents.get(ata.id)).toContain('## Levantamento de tarefas')
+    expect(memory.contents.get(ata.id)).toContain('## Resumo')
     expect(memory.contents.get(ata.id)).toContain('[▸ 00:30](#t=30)')
-    expect(memory.sidecars.get(ata.id)!.documents![0]).toMatchObject({ kind: 'ata', parts: ['resumo', 'tarefas'] })
+    expect(memory.sidecars.get(ata.id)!.documents![0]).toMatchObject({ kind: 'ata', parts: ['resumo'] })
     expect(memory.sidecars.get(id)!.documents).toBeUndefined()
     expect(useJobsStore.getState().jobs[0]).toMatchObject({ status: 'done', fileId: ata.id })
     render(
@@ -485,7 +485,7 @@ describe('Gerar de novo', () => {
     const dialog = screen.getByRole('dialog', { name: 'Gerar de novo a Ata' })
     expect(dialog).toHaveTextContent('Da última vez: Ata Padrão · Forte')
     expect(within(dialog).getByLabelText('Modelo da ata')).toHaveValue('')
-    expect(within(dialog).getAllByRole('checkbox').filter(box => (box as HTMLInputElement).checked).map(box => box.parentElement?.textContent)).toEqual(['Resumo', 'Perguntas em aberto'])
+    expect(within(dialog).queryByRole('group', { name: 'Partes da ata' })).not.toBeInTheDocument()
     expect(within(dialog).getByLabelText('Modelo da IA')).toHaveValue('custom::forte')
     expect(within(dialog).getByRole('radio', { name: /Substituir esta nota/ })).toHaveAttribute('aria-checked', 'true')
     expect(within(dialog).queryByRole('group', { name: 'Salvar em' })).not.toBeInTheDocument()
@@ -556,7 +556,7 @@ describe('Instrução extra para a IA', () => {
   const field = (dialog: HTMLElement) => within(dialog).getByLabelText('Instrução extra para a IA (opcional)')
   const sent = (system: string) => calls.filter(call => systemPromptOf(call) === system).map(userContentOf)
 
-  it('Ata of a recording, through the transcription: typed in Mais opções, it reaches the context, the parts and the tasks, and the note keeps it', async () => {
+  it('Ata of a recording, through the transcription: typed in Mais opções, it reaches the context and the summary, and the note keeps it', async () => {
     const id = await recordingNote()
     render(
       <MemoryRouter>
@@ -565,13 +565,12 @@ describe('Instrução extra para a IA', () => {
     )
     const dialog = screen.getByRole('dialog', { name: 'Gerar a Ata' })
     expect(field(dialog).closest('details')).not.toHaveAttribute('open')
-    fireEvent.click(within(dialog).getByLabelText('Levantamento de tarefas'))
     fireEvent.change(field(dialog), { target: { value: FOCUS } })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Gerar' }))
     await waitFor(() => expect(useLibraryStore.getState().files).toHaveLength(2))
     const reached = calls.filter(call => userContentOf(call).includes(BLOCK)).map(systemPromptOf)
-    expect(reached).toEqual(expect.arrayContaining([P.ENTENDER, P.CANDIDATAS, P.ESCREVER_GERAL, `${P.BASE}\n\n${P.RESUMO}`]))
-    expect(useLibraryStore.getState().files.find(item => item.id !== id)!.made).toMatchObject({ parts: ['resumo', 'tarefas'], instruction: FOCUS })
+    expect(reached).toEqual(expect.arrayContaining([P.ENTENDER, `${P.BASE}\n\n${P.RESUMO}`]))
+    expect(useLibraryStore.getState().files.find(item => item.id !== id)!.made).toMatchObject({ parts: ['resumo'], instruction: FOCUS })
   })
 
   it('Gerar de novo comes with the last instruction, open to see; cleared, the request goes as before and the note forgets it', async () => {

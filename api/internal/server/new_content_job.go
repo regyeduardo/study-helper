@@ -17,7 +17,7 @@ import (
 // Spec 008 (FR-008, FR-009, FR-010, FR-012): startNewContent and auxiliary Go jobs run natively in the server.
 
 type newContentRequest struct {
-	Input       string `json:"input"` // url | youtube | text | topic | file
+	Input       string `json:"input"` // link | url | youtube | text | topic | file
 	URL         string `json:"url"`
 	Text        string `json:"text"`
 	Topic       string `json:"topic"`
@@ -29,6 +29,7 @@ type newContentRequest struct {
 	FolderID    string `json:"folderId"`
 	Agent       string `json:"agent"`
 	Instruction string `json:"instruction"`
+	Model       string `json:"model"`
 }
 
 // parseNewContentRequest accepts both the flat contract shape (input: "text") and the frontend NewContentRequest shape (input: { kind: "text", text: "..." }, name, prompt).
@@ -54,6 +55,10 @@ func parseNewContentRequest(raw json.RawMessage) (newContentRequest, bool) {
 		FileName    string `json:"fileName"`
 		Mime        string `json:"mime"`
 		Instruction string `json:"instruction"`
+		Model       string `json:"model"`
+		Models      *struct {
+			Write string `json:"write"`
+		} `json:"models"`
 	}
 	if json.Unmarshal(raw, &rich) != nil || rich.Input.Kind == "" {
 		return newContentRequest{}, false
@@ -65,6 +70,10 @@ func parseNewContentRequest(raw json.RawMessage) (newContentRequest, bool) {
 	instruction := strings.TrimSpace(rich.Instruction)
 	if instruction == "" {
 		instruction = strings.TrimSpace(rich.Prompt)
+	}
+	model := strings.TrimSpace(rich.Model)
+	if model == "" && rich.Models != nil {
+		model = strings.TrimSpace(rich.Models.Write)
 	}
 	return newContentRequest{
 		Input:       rich.Input.Kind,
@@ -79,6 +88,7 @@ func parseNewContentRequest(raw json.RawMessage) (newContentRequest, bool) {
 		FolderID:    rich.FolderID,
 		Agent:       rich.Agent,
 		Instruction: instruction,
+		Model:       model,
 	}, true
 }
 
@@ -237,8 +247,8 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 	if !ok {
 		return srv.jobFailed(start, userID, unreadable)
 	}
-	// Always delete temporary upload ("Não guardar" / local_job) when job finishes, fails or is cancelled (FR-009).
-	if req.UploadID != "" && (req.Storage == "" || req.Storage == "none") {
+	// Always delete temporary upload ("temp" / "local_job") when job finishes, fails or is cancelled (FR-009).
+	if req.UploadID != "" {
 		defer srv.cleanupTempUpload(context.Background(), userID, req.UploadID)
 	}
 
@@ -248,7 +258,7 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 	var err error
 
 	switch req.Input {
-	case "url", "youtube":
+	case "link", "url", "youtube":
 		if strings.TrimSpace(req.URL) == "" {
 			return srv.jobFailed(start, userID, "Informe um link para gerar o conteúdo.")
 		}
@@ -315,29 +325,88 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 	}
 	var noteContent string
 	noteType := "explanation"
-	if req.Agent == "lesson" || req.Agent == "aula" {
-		noteType = "lesson"
-	}
-	if req.Agent == "reading" {
-		// "Só guardar para ler": saves the source text directly without calling AI.
+	streamKind := "explanation"
+	use := "explicacao"
+	beatMsg := "Escrevendo a explicação"
+	switch strings.ToLower(strings.TrimSpace(req.Agent)) {
+	case "lesson", "aula":
+		noteType = "class"
+		streamKind = "lesson"
+		use = "aula"
+		beatMsg = "Escrevendo a aula"
+	case "meeting", "ata":
+		noteType = "meeting"
+		streamKind = "ata"
+		use = "ata"
+		beatMsg = "Escrevendo a ata"
+	case "reading":
 		noteType = "reading"
+	}
+	originInput := req.Input
+	if originInput == "link" {
+		originInput = "url"
+	}
+	if noteType == "reading" {
+		// "Só guardar para ler": saves the source text directly without calling AI.
 		noteContent = sourceText
 	} else {
-		srv.jobSays(start.ID, userID, "Escrevendo a nota", nil)
+		srv.jobSays(start.ID, userID, beatMsg, nil)
 		spend := &jobSpending{}
-		ask := srv.chatFor("aula", "estudo", spend.add)
+		ask := srv.chatPicked(req.Model, use, "estudo", spend.add)
 		if ask == nil {
 			return srv.jobFailed(start, userID, "A IA do app não está configurada para Escrita. Avise o administrador.")
 		}
 		if !srv.isLocalJob(start.ID) {
-			fileID, _, streamErr := srv.streamNoteIntoApp(ctx, start, userID, req.FolderID, title, noteType, noteType, "Escrevendo a nota", map[string]any{
-				"origin": map[string]any{"input": req.Input, "url": req.URL, "name": req.FileName, "storage": req.Storage},
-			}, func(callCtx context.Context) (string, error) {
-				return generate.WriteSimpleNote(callCtx, ask, title, req.Agent, sourceText, req.Instruction)
+			extra := map[string]any{
+				"origin": map[string]any{"input": originInput, "url": req.URL, "name": req.FileName, "storage": req.Storage},
+				"status": "generating",
+			}
+			fileID, createErr := srv.createNoteInApp(ctx, userID, req.FolderID, title, noteType, "", extra)
+			if createErr != nil {
+				return srv.jobFailed(start, userID, "Não deu para salvar a nota: "+createErr.Error())
+			}
+			// Hand back the note id right away so the client closes the dialog and opens the streaming note.
+			srv.jobGives(start.ID, userID, map[string]any{"fileId": fileID, "title": title, "noteType": noteType, "place": "app"})
+			emitSnap, _ := srv.newNoteStreamer(userID, fileID, start.ID, streamKind, beatMsg)
+			var accMu sync.Mutex
+			var acc strings.Builder
+			callCtx := generate.WithCallProfile(ctx, generate.CallProfile{
+				Stage: "stream_" + streamKind,
+				OnDelta: func(delta string) {
+					accMu.Lock()
+					acc.WriteString(delta)
+					cur := acc.String()
+					accMu.Unlock()
+					emitSnap("writing", cur, 0, 0)
+				},
 			})
+			content, streamErr := generate.WriteSimpleNote(callCtx, ask, title, req.Agent, sourceText, req.Instruction)
 			if streamErr != nil {
+				endStatus := "failed"
+				endReason := streamErr.Error()
+				if ctx.Err() != nil {
+					endStatus = "cancelled"
+					endReason = "Cancelado por você."
+				}
+				srv.live.endStreamWithReason(userID, fileID, start.ID, endStatus, endReason)
+				_ = srv.changeNote(userID, fileID, func(row *libraryRow, meta map[string]any) (string, bool) {
+					meta["status"] = "pending"
+					return row.Name, true
+				})
 				return srv.jobFailed(start, userID, "A IA não conseguiu escrever a nota: "+streamErr.Error())
 			}
+			if _, wErr := srv.writePart(ctx, userID, fileID, "text", []byte(content)); wErr != nil {
+				srv.live.endStreamWithReason(userID, fileID, start.ID, "failed", wErr.Error())
+				return srv.jobFailed(start, userID, "Não deu para salvar a nota: "+wErr.Error())
+			}
+			_ = srv.changeNote(userID, fileID, func(row *libraryRow, meta map[string]any) (string, bool) {
+				meta["status"] = "ready"
+				meta["words"] = wordCount(content)
+				meta["readingMinutes"] = readingMinutes(content)
+				meta["updated"] = srv.stamp()
+				return row.Name, true
+			})
+			srv.live.endStreamWithReason(userID, fileID, start.ID, "done", "")
 			result, _ := json.Marshal(map[string]any{"fileId": fileID, "title": title, "noteType": noteType, "place": "app"})
 			srv.completeJob(start.ID, userID, result)
 			return nil
@@ -361,7 +430,7 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 
 	srv.jobSays(start.ID, userID, "Salvando na biblioteca", nil)
 	fileID, err := srv.createNoteInApp(ctx, userID, req.FolderID, title, noteType, noteContent, map[string]any{
-		"origin": map[string]any{"input": req.Input, "url": req.URL, "name": req.FileName, "storage": req.Storage},
+		"origin": map[string]any{"input": originInput, "url": req.URL, "name": req.FileName, "storage": req.Storage},
 	})
 	if err != nil {
 		return srv.jobFailed(start, userID, "Não deu para salvar a nota: "+err.Error())

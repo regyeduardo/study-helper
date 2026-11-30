@@ -126,12 +126,12 @@ describe('onde guardar só aparece em "Registro e arquivo"', () => {
 })
 
 describe('Ata', () => {
-  it('de uma gravação de reunião, começa em "Só o registro" e não oferece "Sem rastro"', async () => {
+  it('de uma gravação de reunião, começa em "Registro e arquivo" e não oferece "Sem rastro"', async () => {
     await withFile(fileOf('Reunião 28-10.mp4', 'video/mp4'))
     await waitFor(() => expect(screen.getByRole('radio', { name: /Ata de reunião/ })).toHaveAttribute('aria-checked', 'true'))
     expect(names(levels())).toEqual(['Só o registro', 'Registro e arquivo'])
-    expect(checked(levels())).toBe('Só o registro')
-    expect(where()).toBeNull()
+    expect(checked(levels())).toBe('Registro e arquivo')
+    expect(where()).not.toBeNull()
   })
 
   it('"Sem rastro" escolhido antes vira "Só o registro" ao escolher a Ata, e é o que vai no pedido', async () => {

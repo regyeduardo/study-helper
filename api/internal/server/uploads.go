@@ -23,7 +23,7 @@ import (
 // Contract api-arquivos.md with English names.
 
 var (
-	allowedMime = regexp.MustCompile(`^(video/|audio/|image/)[a-z0-9.+-]+$|^application/pdf$|^text/plain$|^application/vnd\.openxmlformats-officedocument\.wordprocessingml\.document$`)
+	allowedMime = regexp.MustCompile(`^(video/|audio/|image/|text/)[a-z0-9.+-]+$|^application/(pdf|json|xml|x-subrip|vnd\.openxmlformats-officedocument\.wordprocessingml\.document)$`)
 	safeExt     = regexp.MustCompile(`^\.[a-z0-9]{1,8}$`)
 )
 

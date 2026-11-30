@@ -273,7 +273,7 @@ describe('Novo conteúdo de um vídeo: a Ata com as partes', () => {
 
   it('"Transcrição + vídeo" usa a mídia em mãos, mesmo sem guardá-la, e a transcrição, na mesma chamada', async () => {
     vi.mocked(transcribe).mockResolvedValueOnce({ text: 'reunião', engine: 'groq', language: 'pt', durationSeconds: 300, speakers: 3, recording: meeting } as never)
-    const id = (await useJobsStore.getState().startNewContent(request(VIDEO, 'ambos', { agent: 'meeting', ataParts: ['resumo'] })))!
+    const id = (await useJobsStore.getState().startNewContent(request(VIDEO, 'ambos', { agent: 'meeting', ataParts: ['resumo'], keep: 'registro' })))!
     await waitFor(() => expect(ata(id)).toBeDefined())
     const sent = calls.filter(hasMedia)
     expect(sent).toHaveLength(1)

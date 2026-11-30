@@ -355,10 +355,12 @@ describe('Novo conteúdo', () => {
     })
   })
 
-  it('"Só guardar para ler" não pergunta', async () => {
+  it('"Só transcrever" e "Só guardar a mídia" não perguntam', async () => {
     await open(video())
     await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
-    fireEvent.click(screen.getByRole('radio', { name: /Só guardar para ler/ }))
+    fireEvent.click(screen.getByRole('radio', { name: /Só transcrever/ }))
+    noField()
+    fireEvent.click(screen.getByRole('radio', { name: /Só guardar a mídia/ }))
     noField()
   })
 

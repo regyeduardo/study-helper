@@ -7,7 +7,7 @@ import { analyzedBefore, MediaAnalysisField, useMediaAnalysis } from '@/componen
 import { ModelPick, useModelChoice } from '@/components/dialogs/ModelPick'
 import { Dialog } from '@/components/ui/Dialog'
 import { mediaOf } from '@/lib/file-types'
-import { ATA_MODELS, PART_LABEL, PART_ORDER } from '@/lib/generation/ata'
+import { ATA_MODELS, PART_ORDER } from '@/lib/generation/ata'
 import { useJobsStore } from '@/stores/jobs'
 import { useLibraryStore } from '@/stores/library'
 import { asking } from '@/stores/retry'
@@ -16,7 +16,7 @@ import { type GenerationPrefill, useUiStore } from '@/stores/ui'
 export const toggledPart = (parts: AtaPart[], part: AtaPart): AtaPart[] => (parts.includes(part) ? parts.filter(item => item !== part) : [...parts, part])
 
 /**
- * "Modelo da ata" (Padrão = the parts) and the checkboxes of the parts that go into the ONE Ata document (Resumo checked by default).
+ * "Modelo da ata" (Padrão or one of the models) for the ONE Ata document.
  * The Ata is a note of its own; `again`: the Ata note made before, whose choices and instruction come back (Gerar de novo).
  * `prefill`: the window as it was when that Ata failed.
  */
@@ -26,7 +26,10 @@ export function AtaPartsDialog({ fileId, again, prefill }: { fileId: string; aga
   const file = useLibraryStore(state => state.files.find(item => item.id === fileId))
   const before = useLibraryStore(state => state.files.find(item => item.id === again))
   const settings = useLibraryStore(state => state.index.settings)
-  const [parts, setParts] = useState<AtaPart[]>(prefill?.parts ?? before?.made?.parts ?? ['resumo'])
+  const [parts] = useState<AtaPart[]>(() => {
+    const kept = prefill?.parts ?? before?.made?.parts
+    return kept?.length ? kept : ['resumo']
+  })
   const [model, setModel] = useState<AtaModelId | null>(prefill ? (prefill.ataModel ?? null) : (before?.made?.ataModel ?? null))
   const choice = useModelChoice('ata', false, prefill ? (prefill.model ? { pick: prefill.model } : {}) : lastModel(before, settings))
   // the Ata of a video goes step by step, each step with its model, or all in one call (FR-072)
@@ -38,8 +41,7 @@ export function AtaPartsDialog({ fileId, again, prefill }: { fileId: string; aga
   const [instruction, setInstruction] = useState(prefill?.instruction ?? before?.made?.instruction ?? '')
   // redoing, the instruction is what changes: it comes in sight
   const [inSight] = useState(Boolean(before) || Boolean(instruction))
-  const toggle = (part: AtaPart) => setParts(current => toggledPart(current, part))
-  const ready = (Boolean(model) || parts.length > 0) && choice.ready
+  const ready = choice.ready
   const start = () => {
     if (!ready) return
     close()
@@ -47,16 +49,18 @@ export function AtaPartsDialog({ fileId, again, prefill }: { fileId: string; aga
     const place = replace && before ? { replace: before.id } : folder.place
     // the instruction goes only when there is one; a video always says what the AI analyzes
     const said = isVideo ? ([instruction.trim(), undefined, analysis.sent] as const) : instruction.trim() ? ([instruction] as const) : []
+    const chosenParts = PART_ORDER.filter(part => parts.includes(part))
+    const sentParts: AtaPart[] = chosenParts.length ? chosenParts : ['resumo']
     // a failure brings this window back as it is now
     const retry = {
       kind: 'ata-parts' as const,
       fileId,
       ...(again ? { again } : {}),
-      prefill: { ...(choice.touched && choice.pick ? { model: choice.pick } : {}), instruction, parts, ataModel: model, ...(analysis.sent ? { analyze: analysis.sent } : {}), ...(isVideo ? { steps: steps.sent } : {}), ...(before ? { replace } : {}), ...(typeof folder.place === 'object' ? { folderId: folder.place.folderId } : {}) },
+      prefill: { ...(choice.touched && choice.pick ? { model: choice.pick } : {}), instruction, parts: sentParts, ataModel: model, ...(analysis.sent ? { analyze: analysis.sent } : {}), ...(isVideo ? { steps: steps.sent } : {}), ...(before ? { replace } : {}), ...(typeof folder.place === 'object' ? { folderId: folder.place.folderId } : {}) },
     }
     const ids = replace && before ? [fileId, before.id] : [fileId]
     if (model) void asking(ids, retry, () => generateAta(fileId, [], model, ai, place, ...said))
-    else void asking(ids, retry, () => generateAta(fileId, PART_ORDER.filter(part => parts.includes(part)), undefined, ai, place, ...said))
+    else void asking(ids, retry, () => generateAta(fileId, sentParts, undefined, ai, place, ...said))
   }
   return (
     <>
@@ -77,14 +81,14 @@ export function AtaPartsDialog({ fileId, again, prefill }: { fileId: string; aga
       >
         <div className="db">
           <p className="muted" style={{ marginTop: 0 }}>
-            {model ? `Sai um documento só${file ? ` de "${file.name}"` : ''}, no esqueleto do modelo ${ATA_MODELS[model].name}.` : `Marque o que entra na ata${file ? ` de "${file.name}"` : ''}. Sai um documento só, com as partes nesta ordem.`}
+            {model ? `Sai um documento só${file ? ` de "${file.name}"` : ''}, no esqueleto do modelo ${ATA_MODELS[model].name}.` : `Sai um documento só${file ? ` de "${file.name}"` : ''}, no modelo Padrão.`}
           </p>
           {before && (
             <p className="faint" style={{ margin: 0, fontSize: 12.5 }}>
               {`Da última vez: ${madeLine(before, settings)}`}
             </p>
           )}
-          <AtaPartsFields parts={parts} onToggle={toggle} model={model} onModel={setModel} />
+          <AtaModelField model={model} onModel={setModel} />
           <ModelPick choice={choice} />
           {isVideo && <MediaAnalysisField analysis={analysis} />}
           {isVideo && analysis.value === 'quadros' && <AtaStepsField steps={steps} />}
@@ -98,8 +102,7 @@ export function AtaPartsDialog({ fileId, again, prefill }: { fileId: string; aga
   )
 }
 
-/** A model hides the parts: the Ata comes out in that model's skeleton. */
-/** "Modelo da ata": Padrão (the parts) or one of the models, which makes ONE document in its skeleton. */
+/** "Modelo da ata": Padrão or one of the models, which makes ONE document in its skeleton. */
 export function AtaModelField({ model, onModel }: { model: AtaModelId | null; onModel(model: AtaModelId | null): void }) {
   const id = useId()
   return (
@@ -119,26 +122,6 @@ export function AtaModelField({ model, onModel }: { model: AtaModelId | null; on
   )
 }
 
-export function AtaPartsFields({ parts, onToggle, model, onModel }: { parts: AtaPart[]; onToggle(part: AtaPart): void; model: AtaModelId | null; onModel(model: AtaModelId | null): void }) {
-  return (
-    <>
-      <AtaModelField model={model} onModel={onModel} />
-      {!model && (
-        <fieldset style={{ border: 0, padding: 0, margin: 0, display: 'grid', gap: 8 }}>
-          <legend className="lab">Partes da ata</legend>
-          {PART_ORDER.map(part => (
-            <label key={part} style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
-              <input type="checkbox" checked={parts.includes(part)} onChange={() => onToggle(part)} />
-              {PART_LABEL[part]}
-            </label>
-          ))}
-        </fieldset>
-      )}
-      {!model && !parts.length && (
-        <p className="faint" role="status" style={{ fontSize: 13 }}>
-          Marque ao menos uma parte.
-        </p>
-      )}
-    </>
-  )
+export function AtaPartsFields({ model, onModel }: { parts?: AtaPart[]; onToggle?(part: AtaPart): void; model: AtaModelId | null; onModel(model: AtaModelId | null): void }) {
+  return <AtaModelField model={model} onModel={onModel} />
 }

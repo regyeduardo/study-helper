@@ -113,13 +113,17 @@ func ReadingExam(ctx context.Context, ask Chat, noteContent string, options any)
 	return map[string]any{"raw": strings.TrimSpace(raw)}, nil
 }
 
-// WriteSimpleNote generates a clean study note (explanation/lesson) from extracted source material (FR-008, FR-012).
+// WriteSimpleNote generates a clean study note (explanation/lesson/meeting) from extracted source material (FR-008, FR-012).
 func WriteSimpleNote(ctx context.Context, ask Chat, title, agent, sourceText, instruction string) (string, error) {
-	role := "Explicação"
-	if strings.EqualFold(agent, "lesson") || strings.EqualFold(agent, "aula") {
-		role = "Aula"
+	var system string
+	switch strings.ToLower(strings.TrimSpace(agent)) {
+	case "lesson", "aula":
+		system = "Escreva uma Aula completa, bem estruturada e fiel ao material em Markdown (português brasileiro)."
+	case "meeting", "ata":
+		system = "Escreva uma Ata de reunião completa, fiel ao material e bem estruturada em Markdown (português brasileiro), com resumo executivo, decisões tomadas, encaminhamentos/tarefas (com responsáveis e prazos quando mencionados) e pontos em aberto."
+	default:
+		system = "Escreva uma Explicação completa, bem estruturada e fiel ao material em Markdown (português brasileiro)."
 	}
-	system := fmt.Sprintf("Escreva uma %s completa, bem estruturada e fiel ao material em Markdown (português brasileiro).", role)
 	if strings.TrimSpace(instruction) != "" {
 		system += "\nInstrução adicional: " + strings.TrimSpace(instruction)
 	}

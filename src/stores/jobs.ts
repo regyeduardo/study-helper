@@ -2,9 +2,11 @@ import { create } from 'zustand'
 
 import type { MarkedScreens } from '@/lib/recording/screen-marks'
 import type { VolumePart } from '@/lib/recording/volume'
-import { ROUTED_CALLS, routeOf } from '@/lib/generation/account-routing'
+import { type AccountRoute, OFFLINE_APP_ON_MESSAGE, ROUTED_CALLS, routeOf } from '@/lib/generation/account-routing'
 import { inBackground } from '@/lib/generation/background'
 import { runOnAccount } from '@/stores/account-jobs'
+import { extensionOf } from '@/lib/generation/uploads'
+import { uploadMedia } from '@/lib/storage/uploads'
 import type { AiSettings, AiStep, AiUse, Artifact, AtaModelId, AtaPart, AtaStepModels, CourseAnalysis, FileMeta, FileType, FolderMeta, GenerationChoice, GenerationMeta, MediaAnalysis, MeetingDocument, Place, RecordingData, RecordingMark, SourceMeta, SourceStorage, StageTime, StoredQuestion, TranscriptionChoice } from '@/types/domain'
 import { Cancelled } from '@/controllers/ai.controller'
 import type { LitterboxTime } from '@/lib/storage/source-storage'
@@ -80,9 +82,9 @@ export type JobStatus = 'running' | 'done' | 'error' | 'cancelled'
 /** What stays of the source (FR-023): nothing ("Sem rastro"), its name, link and origin ("Só o registro"), or also the file, in `storage` ("Registro e arquivo"). */
 export type KeepLevel = 'sem-rastro' | 'registro' | 'arquivo'
 
-/** Text, topic and link start at "Só o registro"; a file and media, at "Registro e arquivo"; an Ata, always at "Só o registro". */
-export function defaultKeep(kind: ContentInput['kind'], agent?: Agent): KeepLevel {
-  return agent !== 'meeting' && (kind === 'file' || kind === 'recording') ? 'arquivo' : 'registro'
+/** Text, topic and link start at "Só o registro"; a file and media (including Ata), at "Registro e arquivo". */
+export function defaultKeep(kind: ContentInput['kind'], _agent?: Agent): KeepLevel {
+  return kind === 'file' || kind === 'recording' ? 'arquivo' : 'registro'
 }
 
 export interface Job {
@@ -141,6 +143,8 @@ export interface NewContentRequest {
   analyze?: MediaAnalysis
   /** "Converter para o formato otimizado" (T184): a video sent becomes the optimized recording's format before it is kept or read. */
   optimize?: boolean
+  /** When false with `agent === 'reading'` and media input, saves the media without transcribing or generating anything. */
+  transcribe?: boolean
 }
 
 /** What the generation dialog picked: who writes, who transcribes; `everyStep`: the video model writes the document (Aula and Explicação); `steps`: what was picked in "Modelos por passo" for the Ata of a video. */
@@ -535,7 +539,52 @@ const analysisOf = (media: NoteMedia, analyze?: MediaAnalysis): MediaAnalysis | 
 /** What a note keeps of that choice for "Gerar de novo": only a video has one. */
 const analyzedOf = (media: NoteMedia, analyze?: MediaAnalysis): Pick<GenerationChoice, 'analyze'> => (media === 'video' && analyze ? { analyze } : {})
 
-const mediaOfFile = (file: File): NoteMedia => (file.type.startsWith('video/') ? 'video' : file.type.startsWith('audio/') ? 'audio' : 'text')
+const VIDEO_EXT_MIME: Record<string, string> = {
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  avi: 'video/x-msvideo',
+  mkv: 'video/x-matroska',
+  mov: 'video/quicktime',
+  wmv: 'video/x-ms-wmv',
+  flv: 'video/x-flv',
+  mpeg: 'video/mpeg',
+  mpg: 'video/mpeg',
+  m4v: 'video/mp4',
+  '3gp': 'video/3gpp',
+}
+
+const AUDIO_EXT_MIME: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  opus: 'audio/opus',
+  wma: 'audio/x-ms-wma',
+  aiff: 'audio/aiff',
+}
+
+const mediaOfFile = (file: File): NoteMedia => {
+  if (file.type.startsWith('video/')) return 'video'
+  if (file.type.startsWith('audio/')) return 'audio'
+  const ext = extensionOf(file.name)
+  if (ext in VIDEO_EXT_MIME) return 'video'
+  if (ext in AUDIO_EXT_MIME) return 'audio'
+  return 'text'
+}
+
+const uploadMimeOf = (file: File): string => {
+  const raw = file.type.split(';')[0].trim().toLowerCase()
+  const ext = extensionOf(file.name)
+  if (raw && (/^(video|audio|image)\//.test(raw) || raw === 'application/pdf' || raw === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')) return raw
+  if (ext in VIDEO_EXT_MIME) return VIDEO_EXT_MIME[ext]
+  if (ext in AUDIO_EXT_MIME) return AUDIO_EXT_MIME[ext]
+  if (ext === 'pdf') return 'application/pdf'
+  if (ext === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  return 'text/plain'
+}
 
 /** The media of an entrada for the call, by what the AI analyzes; a choice that cannot be met fails saying why. `inHand`: without a choice, the media is only tried when it is there. */
 const entryMedia = (use: AiUse, pick: string | null | undefined, asked: MediaAnalysis | undefined, inHand: boolean, open: () => Promise<File>): Promise<MediaParts | null> =>
@@ -1114,7 +1163,20 @@ export const useJobsStore = create<JobsState>((set, get) => {
         request = await optimizedRequest(asked, progress, controller.signal)
         const heardBy = request.models?.transcription
         const file = request.input.kind === 'recording' || request.input.kind === 'file' ? request.input.file : null
-        if (file && agent !== 'reading' && /^(audio|video)\//.test(file.type)) {
+        if (file && agent === 'reading' && request.transcribe === false && mediaOfFile(file) !== 'text') {
+          const durationSeconds = (await mediaDuration(file).catch(() => undefined)) ?? 0
+          const origin: SourceMeta = { input: request.input.kind === 'recording' ? 'recording' : 'file', name: file.name, sizeBytes: file.size, mime: uploadMimeOf(file), ...(durationSeconds ? { durationSeconds } : {}), storage: 'none' }
+          const resolvedMedia: ResolvedInput = { content: '', title: recordingName(file.name), description: '', origin, transcription: null }
+          const meta = await createHolder(request, resolvedMedia, 'reading')
+          patchJob(job.id, { title: meta.name, fileId: meta.id })
+          if (keepOf(request) === 'arquivo') {
+            await keepMedia(request, file, meta, durationSeconds)
+            await keepSource(request, resolvedMedia, meta, null)
+          }
+          closeJob(job.id, 'done', 'Mídia guardada.')
+          return meta.id
+        }
+        if (file && agent !== 'reading' && mediaOfFile(file) !== 'text') {
           const makesAta = agent === 'meeting' && (Boolean(request.ataModel) || chosenParts(request.ataParts ?? []).length > 0)
           const asked = analysisOf(mediaOfFile(file), request.analyze)
           const media = asked === 'transcricao' || asked === 'quadros' ? null : await directMedia(makesAta ? 'ata' : AGENT_USE[agent], request.models?.write, async () => file, Boolean(asked))
@@ -1918,6 +1980,190 @@ export const useJobsStore = create<JobsState>((set, get) => {
   }
 })
 
+async function startNewContentOnAccount(asked: NewContentRequest, route: AccountRoute): Promise<string | null> {
+  const agent: Agent = asked.input.kind === 'topic' && asked.agent === 'lesson' ? 'explanation' : asked.agent
+  const title = asked.name.trim() || route.title
+  if (route.offline) {
+    useJobsStore.getState().trackTask(title, null).fail(OFFLINE_APP_ON_MESSAGE)
+    throw new Error(OFFLINE_APP_ON_MESSAGE)
+  }
+
+  const input = asked.input
+  const file = input.kind === 'file' || input.kind === 'recording' ? input.file : null
+  if (file && mediaOfFile(file) !== 'text') {
+    let mediaFile = file
+    if (asked.optimize && mediaOfFile(file) === 'video') {
+      try {
+        mediaFile = await blocking(
+          'Convertendo o vídeo…',
+          blocker => convertVideo(file, fraction => blocker.progress({ phase: 'Convertendo para o formato otimizado', done: Math.round(fraction * 100), total: 100 }), blocker.signal),
+          { phase: 'Convertendo para o formato otimizado', total: 100 },
+        )
+      } catch (error) {
+        useUiStore.getState().toast(`O vídeo não foi convertido: ${error instanceof NotConvertible ? error.message : failureText(error)}. Ele foi como estava.`)
+      }
+    }
+    const level: KeepLevel =
+      asked.keep ?? (asked.storage !== 'none' ? 'arquivo' : defaultKeep(input.kind, agent))
+    const resolvedMime = uploadMimeOf(mediaFile)
+    const durationSeconds = (await mediaDuration(mediaFile).catch(() => 0)) ?? 0
+    const origin: SourceMeta = {
+      input: input.kind === 'recording' ? 'recording' : 'file',
+      name: mediaFile.name,
+      sizeBytes: mediaFile.size,
+      mime: resolvedMime,
+      ...(durationSeconds ? { durationSeconds } : {}),
+      storage: 'none',
+    }
+    const meta = await library().createFile(
+      {
+        name: asked.name.trim() || recordingName(mediaFile.name),
+        kept: 'registro',
+        type: sourceTypeOf(origin),
+        description: asked.description.trim(),
+        folderId: asked.folderId,
+        status: 'ready',
+        pendingExcerpt: null,
+        origin,
+      },
+      '',
+    )
+    const storeOnly = agent === 'reading' && asked.transcribe === false
+    let keptLocally = false
+    if (level === 'arquivo' && asked.storage === 'none') {
+      await keepLocalMedia(mediaFile, meta.id, durationSeconds)
+      keptLocally = true
+      await library().updateFile(meta.id, { kept: 'arquivo' })
+    }
+    let temporaryRef: string | null = null
+    if (level === 'arquivo' && asked.storage === 'drive') {
+      try {
+        await blocking(
+          'Guardando a mídia no App…',
+          async blocker => {
+            const stored = await library().repo!.putSource(meta.id, mediaFile, mediaFile.name, {
+              onProgress: (doneBytes, totalBytes) => blocker.progress({ doneBytes, totalBytes }),
+            })
+            await library().updateFile(meta.id, {
+              origin: { ...origin, storage: 'drive', storedFileId: stored.ref, expiresAt: null },
+              kept: 'arquivo',
+            })
+          },
+          { phase: storeOnly ? 'Enviando a mídia' : 'O que você pediu começa na conta depois do envio; depois, pode fechar a aba', doneBytes: 0, totalBytes: mediaFile.size },
+        )
+      } catch (error) {
+        await library().deleteFileForever(meta.id).catch(() => undefined)
+        throw error
+      }
+    } else if (!storeOnly) {
+      // Server-side transcription/Ata/Aula needs the media in App storage while running; remove it once done when the user did not choose App storage.
+      try {
+        await blocking(
+          'Enviando a mídia para processar…',
+          async blocker => {
+            const stored = await library().repo!.putSource(meta.id, mediaFile, mediaFile.name, {
+              onProgress: (doneBytes, totalBytes) => blocker.progress({ doneBytes, totalBytes }),
+            })
+            temporaryRef = stored.ref
+            await library().updateFile(meta.id, {
+              origin: { ...origin, storage: 'drive', storedFileId: stored.ref, expiresAt: null },
+            })
+          },
+          { phase: 'Enviando a mídia para o servidor processar', doneBytes: 0, totalBytes: mediaFile.size },
+        )
+      } catch (error) {
+        if (!keptLocally) await library().deleteFileForever(meta.id).catch(() => undefined)
+        throw error
+      }
+    }
+
+    if (storeOnly) return meta.id
+
+    const jobs = useJobsStore.getState()
+    const cleanupTemporary = () => {
+      if (!temporaryRef) return
+      const ref = temporaryRef
+      void library()
+        .repo?.removeSource(ref)
+        .then(() =>
+          library().updateFile(meta.id, {
+            origin: { ...origin, storage: 'none', storedFileId: undefined },
+            kept: keptLocally ? 'arquivo' : 'registro',
+          }),
+        )
+        .catch(() => undefined)
+    }
+    const place = { folderId: asked.folderId }
+    if (agent === 'reading') {
+      void jobs
+        .transcribeNote(meta.id, undefined, asked.models?.transcription ?? null, asked.prompt)
+        .catch(error => jobs.trackTask(`Transcrição: ${meta.name}`, meta.id).fail(failureText(error)))
+        .finally(cleanupTemporary)
+      return meta.id
+    }
+    if (agent === 'meeting') {
+      const parts: AtaPart[] = asked.ataModel ? [] : asked.ataParts?.length ? asked.ataParts : ['resumo']
+      const ai: AtaModels = { model: asked.models?.write || null, ...asked.models?.steps }
+      void jobs
+        .generateAta(meta.id, parts, asked.ataModel, ai, place, asked.prompt, undefined, asked.analyze)
+        .catch(error => jobs.trackTask(`Ata: ${meta.name}`, meta.id).fail(failureText(error)))
+        .finally(cleanupTemporary)
+      return meta.id
+    }
+    const noteAgent: NoteAgent = agent === 'explanation' ? 'explanation' : 'lesson'
+    const rawSteps = asked.models?.steps
+    const stepModels: AtaStepModels | undefined = rawSteps
+      ? {
+          ...(rawSteps.video ? { video: rawSteps.video } : {}),
+          ...(rawSteps.context ? { context: rawSteps.context } : {}),
+          ...(rawSteps.write ? { write: rawSteps.write } : {}),
+        }
+      : undefined
+    void jobs
+      .generateFromNote(meta.id, noteAgent, asked.models?.write || null, place, asked.prompt, asked.analyze, stepModels)
+      .catch(error => jobs.trackTask(`${AGENT_LABEL[noteAgent]}: ${meta.name}`, meta.id).fail(failureText(error)))
+      .finally(cleanupTemporary)
+    return meta.id
+  }
+
+  let uploadId = ''
+  let fileName = ''
+  let mime = ''
+  if (file) {
+    fileName = file.name
+    mime = uploadMimeOf(file)
+    const uploaded = await blocking(
+      'Enviando o arquivo…',
+      blocker =>
+        uploadMedia(
+          { purpose: 'temp', item: '', media: newId(), file, name: file.name, mime },
+          { onProgress: p => blocker.progress({ phase: 'Enviando o arquivo', doneBytes: p.sentBytes, totalBytes: p.totalBytes }) },
+        ),
+      { phase: 'Enviando o arquivo', doneBytes: 0, totalBytes: file.size },
+    )
+    uploadId = uploaded.upload
+  }
+
+  const payload = {
+    agent,
+    name: asked.name,
+    description: asked.description,
+    folderId: asked.folderId,
+    prompt: asked.prompt,
+    keep: asked.keep,
+    storage: asked.storage,
+    input: file ? { kind: 'file' } : asked.input,
+    models: asked.models,
+    ...(uploadId ? { uploadId, fileName, mime } : {}),
+  }
+  const result = await runOnAccount('startNewContent', [payload], route.fileId, title, {
+    scope: route.scope,
+    offline: route.offline,
+    ...(uploadId ? { tempUploadId: uploadId } : {}),
+  })
+  return typeof result === 'string' ? result : null
+}
+
 // Spec 008 (FR-024): with the structure on, 100% of routed calls run in Go on the server with ZERO silent fallback to browser execution.
 // Without the structure (appOn === false), they run in the browser as before.
 {
@@ -1928,7 +2174,9 @@ export const useJobsStore = create<JobsState>((set, get) => {
     if (typeof original !== 'function') continue
     routed[call] = (...args: unknown[]) => {
       const route = routeOf(call, args)
-      return route ? runOnAccount(call, args, route.fileId, route.title, { scope: route.scope, offline: route.offline }) : original(...args)
+      if (!route) return original(...args)
+      if (call === 'startNewContent') return startNewContentOnAccount(args[0] as NewContentRequest, route)
+      return runOnAccount(call, args, route.fileId, route.title, { scope: route.scope, offline: route.offline })
     }
   }
   useJobsStore.setState(routed as unknown as Partial<JobsState>)

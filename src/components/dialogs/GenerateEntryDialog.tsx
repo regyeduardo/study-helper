@@ -1,7 +1,7 @@
 import { useState } from 'react'
 
 import type { AtaModelId, AtaPart, FileMeta } from '@/types/domain'
-import { AtaPartsFields, toggledPart } from '@/components/dialogs/AtaPartsDialog'
+import { AtaModelField } from '@/components/dialogs/AtaPartsDialog'
 import { AtaStepsField, useAtaSteps } from '@/components/dialogs/AtaSteps'
 import { FolderField } from '@/components/dialogs/FolderChooser'
 import { lastModel, lastSteps, MoreOptions } from '@/components/dialogs/FromNoteFields'
@@ -112,14 +112,14 @@ export function GenerateEntryDialog({ fileId, prefill }: { fileId: string; prefi
   if (!entry) return null
 
   const blocked = opened && nothingToRead(entry, opened, canHear || (!isMedia && hasFile))
-  // the Ata of a media needs a model or at least one part
-  const ataEmpty = ataOfMedia && !ata.model && !ata.parts.length
   // the store ignores these, so the window says it instead of doing nothing
   const busy = writes ? (!transcribed && isMedia && running) || (ataOfMedia && writing) : running
   const destination = folderId === undefined ? entry.folderId : folderId
 
   const start = () => {
     close()
+    const chosenParts = PART_ORDER.filter(part => ata.parts.includes(part))
+    const sentParts: AtaPart[] = chosenParts.length ? chosenParts : ['resumo']
     // a failure brings this window back as it is now
     const retry = {
       kind: 'generate-entry' as const,
@@ -132,14 +132,14 @@ export function GenerateEntryDialog({ fileId, prefill }: { fileId: string; prefi
         ...(folderId !== undefined ? { folderId } : {}),
         ...(analysis.sent ? { analyze: analysis.sent } : {}),
         ...(screen.analysis.sent ? { analyze: screen.analysis.sent } : {}),
-        ...(goal === 'meeting' ? { ataModel: ata.model, parts: ata.parts } : {}),
+        ...(goal === 'meeting' ? { ataModel: ata.model, parts: sentParts } : {}),
         ...(stepByStep ? { steps: steps.sent } : {}),
         ...(screen.reads ? { steps: screen.steps.sent } : {}),
       },
     }
     if (goal === 'transcribe') return void asking([fileId], retry, () => transcribeNote(fileId, undefined, choice.model || null, instruction, screen.sent))
     const place = { folderId: destination }
-    if (ataOfMedia) return void asking([fileId], retry, () => generateAta(fileId, ata.model ? [] : PART_ORDER.filter(part => ata.parts.includes(part)), ata.model ?? undefined, { model: choice.model || null, ...(stepByStep ? steps.sent : {}) }, place, instruction, undefined, analysis.sent))
+    if (ataOfMedia) return void asking([fileId], retry, () => generateAta(fileId, ata.model ? [] : sentParts, ata.model ?? undefined, { model: choice.model || null, ...(stepByStep ? steps.sent : {}) }, place, instruction, undefined, analysis.sent))
     void asking([fileId], retry, () => generateFromNote(fileId, goal, choice.model || null, place, instruction, analysis.sent, ...(stepByStep ? [steps.sent] : [])))
   }
 
@@ -153,7 +153,7 @@ export function GenerateEntryDialog({ fileId, prefill }: { fileId: string; prefi
           <button className="btn quiet" onClick={close}>
             Cancelar
           </button>
-          <button className="btn primary" disabled={!opened || Boolean(blocked) || !choice.ready || busy || ataEmpty} onClick={start}>
+          <button className="btn primary" disabled={!opened || Boolean(blocked) || !choice.ready || busy} onClick={start}>
             Gerar
           </button>
         </>
@@ -186,7 +186,7 @@ export function GenerateEntryDialog({ fileId, prefill }: { fileId: string; prefi
                 ))}
               </div>
             </div>
-            {ataOfMedia && <AtaPartsFields parts={ata.parts} onToggle={part => setAta(current => ({ ...current, parts: toggledPart(current.parts, part) }))} model={ata.model} onModel={model => setAta(current => ({ ...current, model }))} />}
+            {ataOfMedia && <AtaModelField model={ata.model} onModel={model => setAta(current => ({ ...current, model }))} />}
             <ModelPick choice={choice} />
             {analyzes && <MediaAnalysisField analysis={analysis} />}
             {stepByStep && <AtaStepsField steps={steps} />}

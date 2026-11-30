@@ -253,9 +253,9 @@ describe('"Gravar reunião"', () => {
 })
 
 describe('a Ata sempre tem entrada (FR-055)', () => {
-  it('o nível da Ata começa em "Só o registro", mesmo de mídia', () => {
-    expect(defaultKeep('recording', 'meeting')).toBe('registro')
-    expect(defaultKeep('file', 'meeting')).toBe('registro')
+  it('o nível da Ata começa em "Registro e arquivo" para arquivo e mídia', () => {
+    expect(defaultKeep('recording', 'meeting')).toBe('arquivo')
+    expect(defaultKeep('file', 'meeting')).toBe('arquivo')
     expect(defaultKeep('file', 'lesson')).toBe('arquivo')
   })
 

@@ -380,7 +380,7 @@ describe('generating the Ata from a note', () => {
   // The Ata of a recording is a note of its own, linked to it.
   const ataOf = (id: string) => useLibraryStore.getState().files.find(file => file.parentFileId === id)?.id ?? ''
 
-  it('Gerar › "Ata" opens the checkboxes; Resumo comes checked; nothing checked disables Gerar; the Ata is a note of its own', async () => {
+  it('Gerar › "Ata" opens with Modelo da ata (no Partes da ata checkboxes) and saves the Ata as its own note', async () => {
     const { calls } = installFetch(request => openAiStream(textAnswer(systemPromptOf(request), userContentOf(request))))
     const id = await note()
     useUiStore.getState().openMenu({ kind: 'file', id, x: 1, y: 1 })
@@ -394,17 +394,14 @@ describe('generating the Ata from a note', () => {
     menu.unmount()
     render(<AtaPartsDialog fileId={id} />)
     const dialog = screen.getByRole('dialog', { name: 'Gerar a Ata' })
-    const boxes = within(dialog).getAllByRole('checkbox')
-    expect(boxes.map(box => (box.parentElement?.textContent ?? '') + ((box as HTMLInputElement).checked ? '*' : ''))).toEqual(['Resumo*', 'Levantamento de tarefas', 'Perguntas em aberto', 'Linha do tempo', '1:1'])
-    fireEvent.click(within(dialog).getByLabelText('Resumo'))
-    expect(within(dialog).getByRole('button', { name: 'Gerar' })).toBeDisabled()
-    fireEvent.click(within(dialog).getByLabelText('Resumo'))
-    fireEvent.click(within(dialog).getByLabelText('Levantamento de tarefas'))
+    expect(within(dialog).queryByRole('group', { name: 'Partes da ata' })).not.toBeInTheDocument()
+    expect(within(dialog).queryAllByRole('checkbox')).toHaveLength(0)
+    expect(within(dialog).getByLabelText('Modelo da ata')).toHaveValue('')
     fireEvent.click(within(dialog).getByRole('button', { name: 'Gerar' }))
     await waitFor(() => expect(memory.sidecars.get(ataOf(id))?.documents?.length).toBe(1))
     const saved = memory.sidecars.get(ataOf(id))!.documents![0]
-    expect(saved).toMatchObject({ kind: 'ata', parts: ['resumo', 'tarefas'], images: [], models: { context: 'geral', write: 'geral' } })
-    expect(saved.stages?.length).toBeGreaterThan(2)
+    expect(saved).toMatchObject({ kind: 'ata', parts: ['resumo'], images: [], models: { context: 'geral', write: 'geral' } })
+    expect(saved.stages?.length).toBeGreaterThanOrEqual(2)
     expect(saved.markdown).toContain('[▸ 00:30](#t=30)')
     expect(saved.markdown).not.toMatch(/Você|Falante \d/)
     expect(calls.some(call => systemPromptOf(call) === P.ENTENDER && userContentOf(call).includes('28/10/2026 (quarta), 18:15'))).toBe(true)
@@ -415,11 +412,11 @@ describe('generating the Ata from a note', () => {
         <DocumentBody fileId={ataOf(id)} />
       </MemoryRouter>,
     )
-    await waitFor(() => expect(screen.getByTestId('markdown')).toHaveTextContent('## Levantamento de tarefas'))
+    await waitFor(() => expect(screen.getByTestId('markdown')).toHaveTextContent('## Resumo'))
     expect(screen.queryByRole('tab')).not.toBeInTheDocument()
   })
 
-  it('"Modelo da ata": Padrão shows the parts; a model hides them, makes one document, saves the model and shows it in Geração', async () => {
+  it('"Modelo da ata": Padrão and models never show Partes da ata; a model makes one document, saves the model and shows it in Geração', async () => {
     const { calls } = installFetch(request => openAiStream(textAnswer(systemPromptOf(request), userContentOf(request))))
     const id = await note()
     render(<AtaPartsDialog fileId={id} />)
@@ -428,16 +425,11 @@ describe('generating the Ata from a note', () => {
     const gerar = within(dialog).getByRole('button', { name: 'Gerar' })
     expect([...select.options].map(option => option.textContent)).toEqual(['Padrão', ...Object.values(MODEL_HEADINGS).map(model => model.name)])
     expect(select.selectedOptions[0].textContent).toBe('Padrão')
-    expect(within(dialog).getAllByRole('checkbox')).toHaveLength(5)
-    fireEvent.click(within(dialog).getByLabelText('Resumo'))
-    expect(gerar).toBeDisabled()
+    expect(within(dialog).queryAllByRole('checkbox')).toHaveLength(0)
+    expect(gerar).toBeEnabled()
     fireEvent.change(select, { target: { value: 'fathom' } })
     expect(within(dialog).queryAllByRole('checkbox')).toHaveLength(0)
     expect(gerar).toBeEnabled()
-    fireEvent.change(select, { target: { value: '' } })
-    expect(within(dialog).getAllByRole('checkbox')).toHaveLength(5)
-    expect(gerar).toBeDisabled()
-    fireEvent.change(select, { target: { value: 'fathom' } })
     fireEvent.click(gerar)
     await waitFor(() => expect(memory.sidecars.get(ataOf(id))?.documents?.length).toBe(1))
     const saved = memory.sidecars.get(ataOf(id))!.documents![0]

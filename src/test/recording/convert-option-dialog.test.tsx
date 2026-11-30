@@ -49,8 +49,8 @@ const option = () => screen.getByRole('checkbox', { name: /Converter para o form
 /** The kind of the file is read from its first bytes: the option comes a moment after the file. */
 const shown = () => screen.findByRole('checkbox', { name: /Converter para o formato otimizado/ })
 const noOption = () => expect(screen.queryByRole('checkbox', { name: /Converter para o formato otimizado/ })).not.toBeInTheDocument()
-const keepOnly = () => fireEvent.click(screen.getByRole('radio', { name: /^Só guardar para ler/ }))
-const send = () => fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+const keepOnly = () => fireEvent.click(screen.getByRole('radio', { name: /^Só guardar a mídia/ }))
+const send = () => fireEvent.click(screen.getByRole('button', { name: 'Guardar mídia' }))
 const asked = () => startNewContent.mock.calls[0][0] as { optimize?: boolean }
 
 function withCodecs() {

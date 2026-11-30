@@ -82,29 +82,55 @@ describe('NewContentDialog storage choice', () => {
   })
 })
 
-describe('NewContentDialog Ata parts', () => {
-  it('a meeting video with "Ata de reunião" shows the parts with Resumo checked and sends the chosen ones', async () => {
+describe('NewContentDialog Ata & media options', () => {
+  it('a meeting video with "Ata de reunião" hides Partes da ata, defaults to Registro e arquivo, and sends Padrão', async () => {
     await openWithFile(sizedFile('Reunião 28-10.mp4', 20))
     await waitFor(() => expect(screen.getByRole('radio', { name: /Ata de reunião/ })).toHaveAttribute('aria-checked', 'true'))
-    const boxes = screen.getAllByRole('checkbox')
-    expect(boxes.map(box => `${box.parentElement?.textContent}${(box as HTMLInputElement).checked ? '*' : ''}`)).toEqual(['Resumo*', 'Levantamento de tarefas', 'Perguntas em aberto', 'Linha do tempo', '1:1'])
-    fireEvent.click(screen.getByLabelText('Resumo'))
-    expect(screen.getByRole('button', { name: 'Gerar ata' })).toBeDisabled()
-    fireEvent.click(screen.getByLabelText('Levantamento de tarefas'))
+    expect(screen.queryByRole('group', { name: 'Partes da ata' })).toBeNull()
+    expect(screen.queryByLabelText('Resumo')).toBeNull()
+    expect(screen.getByLabelText('Modelo da ata')).toHaveValue('')
+    const group = within(screen.getByRole('radiogroup', { name: 'O que guardar da fonte' }))
+    expect(checkedName(group)).toBe('Registro e arquivo')
     fireEvent.click(screen.getByRole('button', { name: 'Gerar ata' }))
     await waitFor(() => expect(startNewContent).toHaveBeenCalled())
-    expect(startNewContent.mock.calls[0][0]).toMatchObject({ agent: 'meeting', ataParts: ['tarefas'] })
+    expect(startNewContent.mock.calls[0][0]).toMatchObject({ agent: 'meeting', ataParts: ['resumo'], keep: 'arquivo' })
   })
 
-  it('choosing a "Modelo da ata" hides the parts, needs none of them and sends the model', async () => {
+  it('choosing a "Modelo da ata" sends the chosen model without Partes da ata', async () => {
     await openWithFile(sizedFile('Reunião 28-10.mp4', 20))
     await waitFor(() => expect(screen.getByRole('radio', { name: /Ata de reunião/ })).toHaveAttribute('aria-checked', 'true'))
-    fireEvent.click(screen.getByLabelText('Resumo'))
-    expect(screen.getByRole('button', { name: 'Gerar ata' })).toBeDisabled()
+    expect(screen.queryByRole('group', { name: 'Partes da ata' })).toBeNull()
     fireEvent.change(screen.getByLabelText('Modelo da ata'), { target: { value: 'adr' } })
-    expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
     fireEvent.click(screen.getByRole('button', { name: 'Gerar ata' }))
     await waitFor(() => expect(startNewContent).toHaveBeenCalled())
     expect(startNewContent.mock.calls[0][0]).toMatchObject({ agent: 'meeting', ataParts: [], ataModel: 'adr' })
+  })
+
+  it('permite mandar mídia para "Só transcrever" sem gerar aula nem ata', async () => {
+    await openWithFile(sizedFile('Reunião 28-10.mp4', 20))
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Só transcrever/ })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('radio', { name: /Só transcrever/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Transcrever' }))
+    await waitFor(() => expect(startNewContent).toHaveBeenCalled())
+    expect(startNewContent.mock.calls[0][0]).toMatchObject({ agent: 'reading', keep: 'arquivo' })
+    expect((startNewContent.mock.calls[0][0] as { transcribe?: boolean }).transcribe).toBeUndefined()
+  })
+
+  it('permite mandar mídia para "Só guardar a mídia" sem transcrever nem gerar nada', async () => {
+    await openWithFile(sizedFile('Reunião 28-10.mp4', 20))
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Só guardar a mídia/ })).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('radio', { name: /Só guardar a mídia/ }))
+    expect(screen.queryByLabelText('Transcrição')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar mídia' }))
+    await waitFor(() => expect(startNewContent).toHaveBeenCalled())
+    expect(startNewContent.mock.calls[0][0]).toMatchObject({ agent: 'reading', transcribe: false, keep: 'arquivo' })
+  })
+
+  it('exibe erro visível se startNewContent falhar ao clicar em Gerar ata', async () => {
+    startNewContent.mockRejectedValueOnce(new Error('Falha simulada do servidor'))
+    await openWithFile(sizedFile('Reunião 28-10.mp4', 20))
+    await waitFor(() => expect(screen.getByRole('radio', { name: /Ata de reunião/ })).toHaveAttribute('aria-checked', 'true'))
+    fireEvent.click(screen.getByRole('button', { name: 'Gerar ata' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Falha simulada do servidor')
   })
 })

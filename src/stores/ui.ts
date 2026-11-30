@@ -48,6 +48,8 @@ export interface NewContentForm {
   steps?: AtaStepModels
   /** "Converter para o formato otimizado" as the person left it (absent: what the file comes with). */
   optimize?: boolean
+  /** True when sending media without transcribing or generating anything ("Só guardar a mídia"). */
+  storeMedia?: boolean
 }
 
 export type Overlay =

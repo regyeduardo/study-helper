@@ -1,11 +1,8 @@
 import { type ReactNode, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
-import type { AtaModelId, AtaPart, SourceStorage } from "@/types/domain";
-import {
-  AtaPartsFields,
-  toggledPart,
-} from "@/components/dialogs/AtaPartsDialog";
+import type { AtaModelId, SourceStorage } from "@/types/domain";
+import { AtaModelField } from "@/components/dialogs/AtaPartsDialog";
 import { FolderField } from "@/components/dialogs/FolderChooser";
 import { goToNew, readingAt } from "@/components/dialogs/go-to-new";
 import { AtaStepsField, useAtaSteps } from "@/components/dialogs/AtaSteps";
@@ -23,9 +20,9 @@ import {
 } from "@/components/dialogs/SourceStoragePicker";
 import type { LitterboxTime } from "@/lib/storage/source-storage";
 import { youtubeId } from "@/controllers/sources.controller";
-import { ATA_MODELS, PART_ORDER } from "@/lib/generation/ata";
+import { ATA_MODELS } from "@/lib/generation/ata";
 import type { ContentInput } from "@/lib/generation/inputs";
-import { detectKind } from "@/lib/generation/uploads";
+import { detectKind, extensionOf } from "@/lib/generation/uploads";
 import { noteNamed, placeOf } from "@/lib/names";
 import { canOptimize, optimizeByDefault } from "@/lib/recording/convert-video";
 import { paths } from "@/lib/paths";
@@ -46,7 +43,30 @@ import { formatBytes } from "@/utils/format";
 
 type Tab = "link" | "file" | "text" | "topic";
 
-const AGENTS: { id: Agent; label: string; hint: string }[] = [
+type AgentChoice = Agent | "store";
+
+const VIDEO_EXTENSIONS = new Set([
+  "mp4",
+  "webm",
+  "avi",
+  "mkv",
+  "mov",
+  "wmv",
+  "flv",
+  "mpeg",
+  "mpg",
+  "m4v",
+  "3gp",
+]);
+
+const isVideoFile = (file: File | null): boolean =>
+  Boolean(
+    file &&
+      (file.type.startsWith("video/") ||
+        VIDEO_EXTENSIONS.has(extensionOf(file.name))),
+  );
+
+const TEXT_AGENTS: { id: AgentChoice; label: string; hint: string }[] = [
   {
     id: "lesson",
     label: "Aula",
@@ -61,6 +81,29 @@ const AGENTS: { id: Agent; label: string; hint: string }[] = [
     id: "reading",
     label: "Só guardar para ler",
     hint: "Guarda o texto como veio, sem IA.",
+  },
+];
+
+const MEDIA_AGENTS: { id: AgentChoice; label: string; hint: string }[] = [
+  {
+    id: "lesson",
+    label: "Aula",
+    hint: "Vira uma aula estruturada; se render mais de uma, o app propõe uma pasta com as aulas.",
+  },
+  {
+    id: "meeting",
+    label: "Ata de reunião",
+    hint: "Transcrição de reunião vira ata com decisões e encaminhamentos.",
+  },
+  {
+    id: "reading",
+    label: "Só transcrever",
+    hint: "Transcreve o áudio ou vídeo, sem gerar aula nem ata.",
+  },
+  {
+    id: "store",
+    label: "Só guardar a mídia",
+    hint: "Envia e guarda a mídia, sem transcrever nem gerar nada.",
   },
 ];
 
@@ -257,8 +300,10 @@ export function NewContentDialog({
     prefill ? prefill.folderId : (initialFolder ?? null),
   );
   const [jobId, setJobId] = useState<string | null>(null);
-  const [ataParts, setAtaParts] = useState<AtaPart[]>(
-    prefill?.ataParts ?? ["resumo"],
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [storeMedia, setStoreMedia] = useState<boolean>(
+    prefill?.storeMedia ?? false,
   );
   const [ataModel, setAtaModel] = useState<AtaModelId | null>(
     prefill?.ataModel ?? null,
@@ -287,6 +332,10 @@ export function NewContentDialog({
     () => (file ? storageOptions(file.size, driveAvailable, room, inApp) : []),
     [file, driveAvailable, room, inApp],
   );
+  const media = tab === "file" && Boolean(file) && isMedia;
+  const mediaOnly = media && agent === "reading" && storeMedia;
+  const transcribeOnly = media && agent === "reading" && !storeMedia;
+  const needsTranscription = media && !mediaOnly;
   const writes: Agent =
     tab === "topic" && agent === "lesson" ? "explanation" : agent;
   // under "Registro e arquivo", not keeping the file would be "Só o registro"; for media, 'none' is Mídias, on this computer
@@ -306,10 +355,11 @@ export function NewContentDialog({
         ? null
         : (places.find((option) => option.reason)?.reason ??
           "Não há onde guardar este arquivo.");
-  const wanted = keep ?? defaultKeep(tab, writes);
-  // an Ata always has an entrada (FR-055)
+  const wanted = mediaOnly ? "arquivo" : (keep ?? defaultKeep(tab, writes));
+  // an Ata or media transcription always has an entrada (FR-055)
+  const tracelessAllowed = writes !== "meeting" && !transcribeOnly && !mediaOnly;
   const level: KeepLevel =
-    writes === "meeting" && wanted === "sem-rastro"
+    !tracelessAllowed && wanted === "sem-rastro"
       ? "registro"
       : wanted === "arquivo" && fileReason
         ? "registro"
@@ -318,11 +368,9 @@ export function NewContentDialog({
   // a link (not YouTube), a text or a topic stays in the note: there is nothing to choose of what to keep
   const inNote =
     tab === "text" || tab === "topic" || (tab === "link" && !isYoutube);
-  const choosesParts =
-    agent === "meeting" && tab === "file" && Boolean(file) && isMedia;
-  const media = tab === "file" && Boolean(file) && isMedia;
+  const choosesAtaModel = agent === "meeting" && media;
   // T184: a video sent may first become the optimized recording's format (checked above 200 MB, owner's choice)
-  const sendsVideo = media && Boolean(file?.type.startsWith("video/"));
+  const sendsVideo = media && isVideoFile(file);
   const converts = canOptimize();
   const optimizes =
     sendsVideo && converts && (optimize ?? optimizeByDefault(file!.size));
@@ -358,9 +406,7 @@ export function NewContentDialog({
   // a YouTube link is a video too: the writer may watch it by the link
   const watchesLink = tab === "link" && isYoutube && Boolean(writer);
   // only a video has the choice; the type is what the store goes by too
-  const analyzes =
-    (media && Boolean(writer) && Boolean(file?.type.startsWith("video/"))) ||
-    watchesLink;
+  const analyzes = (sendsVideo && Boolean(writer)) || watchesLink;
   // the Ata of a video goes step by step, each step with its model, or all in one call (FR-072)
   const ataOfVideo = analyzes && agent === "meeting" && !watchesLink;
   const analysis = useMediaAnalysis(writer, analyzes, null, {
@@ -382,14 +428,21 @@ export function NewContentDialog({
     setFile(picked);
     setStorage(null);
     setOptimize(null);
-    if (!picked) return;
+    setSubmitError(null);
+    if (!picked) {
+      setIsMedia(false);
+      setStoreMedia(false);
+      return;
+    }
     const kind = detectKind(
       picked.name,
       new Uint8Array(await picked.slice(0, 16384).arrayBuffer()),
     );
-    setIsMedia(kind === "media");
+    const nextMedia = kind === "media";
+    setIsMedia(nextMedia);
+    if (!nextMedia) setStoreMedia(false);
     if (
-      kind === "media" &&
+      nextMedia &&
       agent === "lesson" &&
       /reuni|meet|call|grava/i.test(picked.name)
     )
@@ -423,7 +476,7 @@ export function NewContentDialog({
     description,
     prompt,
     folderId,
-    ataParts,
+    ataParts: ["resumo"],
     ataModel,
     models: {
       ...(choices.aula.touched ? { aula: choices.aula.pick } : {}),
@@ -437,9 +490,11 @@ export function NewContentDialog({
     ...(analyzes && analysis.sent ? { analyze: analysis.sent } : {}),
     ...(stepByStep ? { steps: steps.sent } : {}),
     ...(optimize !== null ? { optimize } : {}),
+    ...(mediaOnly ? { storeMedia: true } : {}),
   });
 
   const go = async () => {
+    if (submitting) return;
     const content = contentInput();
     if (!content) return;
     const retry: Overlay = {
@@ -447,41 +502,55 @@ export function NewContentDialog({
       ...(initialFolder !== undefined ? { folderId: initialFolder } : {}),
       prefill: formNow(),
     };
-    const fileId = await startNewContent(
-      {
-        agent: writes,
-        input: content,
-        name,
-        description,
-        folderId,
-        prompt,
-        ...(inNote ? {} : { keep: level }),
-        storage: !inNote && level === "arquivo" ? chosen : "none",
-        litterboxTime,
-        ...(choosesParts
-          ? ataModel
-            ? { ataParts: [], ataModel }
-            : { ataParts: PART_ORDER.filter((part) => ataParts.includes(part)) }
-          : {}),
-        models: {
-          write: writer?.model || null,
-          transcription: media ? heardBy.model || null : null,
-          ...(writer?.videoWrites ? { everyStep: true } : {}),
-          ...(stepByStep ? { steps: steps.sent } : {}),
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const fileId = await startNewContent(
+        {
+          agent: writes,
+          input: content,
+          name,
+          description,
+          folderId,
+          prompt,
+          ...(inNote ? {} : { keep: level }),
+          storage: !inNote && level === "arquivo" ? chosen : "none",
+          litterboxTime,
+          ...(choosesAtaModel
+            ? ataModel
+              ? { ataParts: [], ataModel }
+              : { ataParts: ["resumo"] }
+            : {}),
+          models: {
+            write: writer?.model || null,
+            transcription: needsTranscription ? heardBy.model || null : null,
+            ...(writer?.videoWrites ? { everyStep: true } : {}),
+            ...(stepByStep ? { steps: steps.sent } : {}),
+          },
+          ...(analyzes && analysis.sent ? { analyze: analysis.sent } : {}),
+          ...(optimizes ? { optimize: true } : {}),
+          ...(mediaOnly ? { transcribe: false } : {}),
         },
-        ...(analyzes && analysis.sent ? { analyze: analysis.sent } : {}),
-        ...(optimizes ? { optimize: true } : {}),
-      },
-      setJobId,
-      retry,
-    );
-    if (!fileId) return;
-    // with a note or an entrada open, she stays there: the window closes and a notice offers the new note
-    if (readingAt(pathname)) ui.close();
-    goToNew(paths.file(fileId), WRITTEN_LABEL[writes], pathname, (to) => {
-      ui.set({ handoffFileId: fileId });
-      navigate(to);
-    });
+        setJobId,
+        retry,
+      );
+      if (!fileId) return;
+      // with a note or an entrada open, she stays there: the window closes and a notice offers the new note
+      if (readingAt(pathname)) ui.close();
+      const notice = mediaOnly
+        ? "Mídia guardada"
+        : transcribeOnly
+          ? "Transcrevendo a mídia"
+          : WRITTEN_LABEL[writes];
+      goToNew(paths.file(fileId), notice, pathname, (to) => {
+        ui.set({ handoffFileId: fileId });
+        navigate(to);
+      });
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   // back to the window as it was: the failed line leaves the corner
@@ -494,21 +563,58 @@ export function NewContentDialog({
     return <GenerationProgress jobId={jobId} onHide={ui.close} onBack={back} />;
 
   const canGo =
+    !submitting &&
     !nameTaken &&
     Boolean(contentInput()) &&
-    !(choosesParts && !ataModel && !ataParts.length) &&
     (!writer || writer.ready) &&
-    (!media || heardBy.ready);
+    (!needsTranscription || heardBy.ready);
   const tabButton = (
     id: Tab,
     icon: Parameters<typeof Icon>[0]["name"],
     label: string,
   ) => (
-    <button aria-pressed={tab === id} onClick={() => setTab(id)}>
+    <button
+      aria-pressed={tab === id}
+      onClick={() => {
+        setTab(id);
+        setSubmitError(null);
+        if (id !== "file") setStoreMedia(false);
+      }}
+    >
       <Icon name={icon} />
       {label}
     </button>
   );
+
+  const selectedChoice: AgentChoice = mediaOnly ? "store" : agent;
+  const agentOptions = media
+    ? MEDIA_AGENTS
+    : TEXT_AGENTS.filter(
+        (item) => !(item.id === "reading" && tab === "link" && isYoutube),
+      );
+  const pickChoice = (choice: AgentChoice) => {
+    setSubmitError(null);
+    if (choice === "store") {
+      setAgent("reading");
+      setStoreMedia(true);
+    } else {
+      setAgent(choice);
+      setStoreMedia(false);
+    }
+  };
+  const primaryLabel = submitting
+    ? "Enviando…"
+    : mediaOnly
+      ? "Guardar mídia"
+      : transcribeOnly
+        ? "Transcrever"
+        : agent === "reading"
+          ? "Guardar"
+          : agent === "meeting"
+            ? "Gerar ata"
+            : agent === "explanation" || tab === "topic"
+              ? "Gerar explicação"
+              : "Gerar aula";
 
   return (
     <Dialog
@@ -524,13 +630,7 @@ export function NewContentDialog({
             disabled={!canGo}
             onClick={() => void go()}
           >
-            {agent === "reading"
-              ? "Guardar"
-              : agent === "meeting"
-                ? "Gerar ata"
-                : agent === "explanation" || tab === "topic"
-                  ? "Gerar explicação"
-                  : "Gerar aula"}
+            {primaryLabel}
           </button>
         </>
       }
@@ -626,7 +726,9 @@ export function NewContentDialog({
                 onToggle={() => setOptimize(!optimizes)}
               />
             )}
-            {media && <ModelPick choice={heardBy} label="Transcrição" />}
+            {needsTranscription && (
+              <ModelPick choice={heardBy} label="Transcrição" />
+            )}
           </>
         )}
         {tab === "text" && (
@@ -665,16 +767,13 @@ export function NewContentDialog({
           <div className="field">
             <span className="lab">O que gerar</span>
             <div className="opts" role="radiogroup">
-              {AGENTS.filter(
-                (item) =>
-                  !(item.id === "reading" && tab === "link" && isYoutube),
-              ).map((item) => (
+              {agentOptions.map((item) => (
                 <button
                   key={item.id}
                   className="opt"
                   role="radio"
-                  aria-checked={agent === item.id}
-                  onClick={() => setAgent(item.id)}
+                  aria-checked={selectedChoice === item.id}
+                  onClick={() => pickChoice(item.id)}
                 >
                   <span className="radio" />
                   <span>
@@ -689,26 +788,36 @@ export function NewContentDialog({
         {writer && <ModelPick choice={writer} />}
         {analyzes && <MediaAnalysisField analysis={analysis} />}
         {stepByStep && <AtaStepsField steps={steps} />}
-        {choosesParts && (
-          <AtaPartsFields
-            parts={ataParts}
-            onToggle={(part) =>
-              setAtaParts((current) => toggledPart(current, part))
-            }
-            model={ataModel}
-            onModel={setAtaModel}
-          />
+        {choosesAtaModel && (
+          <AtaModelField model={ataModel} onModel={setAtaModel} />
         )}
         {inNote ? (
           <span className="faint" style={{ fontSize: 12.5 }}>
             {KEPT_IN_NOTE[tab]}
           </span>
+        ) : mediaOnly && file ? (
+          <SourceStoragePicker
+            label="Onde guardar o arquivo"
+            sizeBytes={file.size}
+            options={places}
+            chosen={chosen}
+            onChoose={setStorage}
+            litterboxTime={litterboxTime}
+            onLitterboxTime={setLitterboxTime}
+            names={{
+              none: {
+                name: "Só neste computador",
+                description:
+                  "Fica em Mídias, neste navegador. A nota toca o vídeo ou o áudio daqui.",
+              },
+            }}
+          />
         ) : (
           (tab !== "file" || file) && (
             <KeepLevelPicker
               level={level}
               onLevel={setKeep}
-              traceless={writes !== "meeting"}
+              traceless={tracelessAllowed}
               fileReason={fileReason}
             >
               {file && (
@@ -735,6 +844,12 @@ export function NewContentDialog({
               )}
             </KeepLevelPicker>
           )
+        )}
+        {submitError && (
+          <div className="banner" role="alert">
+            <Icon name="warn" />
+            <span>{submitError}</span>
+          </div>
         )}
         <div className="two-col">
           <div className="field">

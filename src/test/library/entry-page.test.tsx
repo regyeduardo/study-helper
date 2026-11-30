@@ -968,13 +968,12 @@ describe('"Gerar desta nota": o que a janela oferece', () => {
       await screen.findByRole('radiogroup', { name: 'O que gerar' })
     }
 
-    it('na Ata oferece o Modelo da ata (Padrão e os 15 modelos) e as partes do Padrão; em Aula, some', async () => {
+    it('na Ata oferece o Modelo da ata (Padrão e os 15 modelos), sem Partes da ata; em Aula, some', async () => {
       await ask()
       expect(within(modelPick()).getAllByRole('option')).toHaveLength(16)
       expect(modelPick().value).toBe('')
       expect(within(modelPick()).getByRole('option', { name: 'Fathom' })).toBeInTheDocument()
-      expect(parts()).toBeInTheDocument()
-      expect((screen.getByRole('checkbox', { name: 'Resumo' }) as HTMLInputElement).checked).toBe(true)
+      expect(parts()).not.toBeInTheDocument()
       pick('Aula')
       expect(screen.queryByLabelText('Modelo da ata')).not.toBeInTheDocument()
       expect(parts()).not.toBeInTheDocument()
@@ -990,19 +989,14 @@ describe('"Gerar desta nota": o que a janela oferece', () => {
       expect(generateAta).toHaveBeenCalledWith('e', [], 'fathom', { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'quadros')
     })
 
-    it('as partes marcadas do Padrão vão na ordem da ata; sem nenhuma, não gera', async () => {
+    it('no modelo Padrão envia Resumo sem exibir Partes da ata', async () => {
       const generateAta = vi.fn(async () => undefined)
       useJobsStore.setState({ generateAta })
       await ask()
-      fireEvent.click(screen.getByRole('checkbox', { name: 'Resumo' }))
-      expect(screen.getByRole('button', { name: 'Gerar' })).toBeDisabled()
-      expect(screen.getByText('Marque ao menos uma parte.')).toBeInTheDocument()
-      const tasks = screen.getByRole('checkbox', { name: 'Levantamento de tarefas' })
-      const questions = screen.getByRole('checkbox', { name: /^Perguntas/ })
-      fireEvent.click(questions)
-      fireEvent.click(tasks)
+      expect(parts()).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Gerar' })).toBeEnabled()
       go()
-      expect(generateAta).toHaveBeenCalledWith('e', ['tarefas', 'perguntas'], undefined, { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'quadros')
+      expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'quadros')
     })
 
     it('começa no modelo da última Ata feita desta entrada', async () => {
@@ -1011,11 +1005,10 @@ describe('"Gerar desta nota": o que a janela oferece', () => {
       expect(parts()).not.toBeInTheDocument()
     })
 
-    it('começa nas partes do Padrão da última Ata feita desta entrada', async () => {
+    it('sem modelo na última Ata feita desta entrada, começa em Padrão sem Partes da ata', async () => {
       await ask([item('ata-partes', { name: 'Ata em partes', type: 'meeting', parentFileId: 'e', made: { at: '2026-11-05T10:00:00.000Z', parts: ['tarefas', 'linha'] } })])
       expect(modelPick().value).toBe('')
-      expect((screen.getByRole('checkbox', { name: 'Resumo' }) as HTMLInputElement).checked).toBe(false)
-      expect((screen.getByRole('checkbox', { name: 'Levantamento de tarefas' }) as HTMLInputElement).checked).toBe(true)
+      expect(parts()).not.toBeInTheDocument()
     })
 
     it('sem Ata desta entrada, começa na última feita em outra', async () => {
