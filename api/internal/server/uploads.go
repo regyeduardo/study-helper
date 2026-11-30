@@ -85,6 +85,16 @@ func setMedia(q querier, userID, itemID string, media *mediaRef, mediaBytes int6
 	return err
 }
 
+const presignPartTTL = 15 * time.Minute
+
+func (srv *Server) uploadPresigner() blobs.Presigner {
+	p, ok := srv.cfg.Blobs.(blobs.Presigner)
+	if !ok {
+		return nil
+	}
+	return p
+}
+
 // startUpload reserves the space and opens the upload; the same media again gives back the open one with its parts (resume).
 func (srv *Server) startUpload(w http.ResponseWriter, r *http.Request, s *Session) {
 	var body struct {
@@ -127,7 +137,7 @@ func (srv *Server) startUpload(w http.ResponseWriter, r *http.Request, s *Sessio
 	if srv.db.QueryRow(`SELECT id FROM uploads WHERE user_id = ? AND item_id = ? AND media_id = ? AND status = 'open'`, s.User.ID, body.Item, body.Media).Scan(&open) == nil {
 		u, _ := findUpload(srv.db, s.User.ID, open)
 		parts, _ := uploadParts(srv.db, open)
-		writeJSON(w, http.StatusOK, map[string]any{"upload": open, "partSize": u.PartSize, "parts": parts})
+		writeJSON(w, http.StatusOK, map[string]any{"upload": open, "partSize": u.PartSize, "parts": parts, "direct": srv.uploadPresigner() != nil})
 		return
 	}
 	countsQuota := purpose == "media" || purpose == "share_copy"
@@ -196,7 +206,90 @@ func (srv *Server) startUpload(w http.ResponseWriter, r *http.Request, s *Sessio
 	if countsQuota {
 		srv.notifySpace(s.User.ID)
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"upload": id, "partSize": srv.cfg.PartSize, "parts": []receivedPart{}, "purpose": purpose})
+	writeJSON(w, http.StatusCreated, map[string]any{"upload": id, "partSize": srv.cfg.PartSize, "parts": []receivedPart{}, "purpose": purpose, "direct": srv.uploadPresigner() != nil})
+}
+
+// presignUploadParts issues short-lived S3/R2 presigned PUT URLs for up to 64 part numbers so the browser uploads directly to R2.
+func (srv *Server) presignUploadParts(w http.ResponseWriter, r *http.Request, s *Session) {
+	presigner := srv.uploadPresigner()
+	if presigner == nil {
+		fail(w, http.StatusNotImplemented, "direct_unsupported", nil)
+		return
+	}
+	u, err := findUpload(srv.db, s.User.ID, r.PathValue("id"))
+	if err != nil || u == nil || u.Status != "open" {
+		fail(w, http.StatusNotFound, "not_found", nil)
+		return
+	}
+	var body struct {
+		Parts []int `json:"parts"`
+	}
+	if !readJSON(r, &body) || len(body.Parts) == 0 || len(body.Parts) > 64 {
+		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	maxPart := int((u.Declared + u.PartSize - 1) / u.PartSize)
+	if maxPart < 1 {
+		maxPart = 1
+	}
+	if maxPart > 10000 {
+		maxPart = 10000
+	}
+	urls := make(map[string]string, len(body.Parts))
+	for _, n := range body.Parts {
+		if n < 1 || n > maxPart {
+			fail(w, http.StatusBadRequest, "invalid_part", nil)
+			return
+		}
+		signed, err := presigner.PresignUploadPart(u.Key, u.ID, n, presignPartTTL)
+		if err != nil {
+			fail(w, http.StatusBadGateway, "storage_failed", nil)
+			return
+		}
+		urls[strconv.Itoa(n)] = signed
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"urls": urls, "expiresIn": int(presignPartTTL.Seconds())})
+}
+
+// confirmUploadPart records a part uploaded directly by the browser to S3/R2 so resume and completion work identically.
+func (srv *Server) confirmUploadPart(w http.ResponseWriter, r *http.Request, s *Session) {
+	u, err := findUpload(srv.db, s.User.ID, r.PathValue("id"))
+	if err != nil || u == nil || u.Status != "open" {
+		fail(w, http.StatusNotFound, "not_found", nil)
+		return
+	}
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil || n < 1 || n > 10000 {
+		fail(w, http.StatusBadRequest, "invalid_part", nil)
+		return
+	}
+	var body struct {
+		ETag  string `json:"etag"`
+		Bytes int64  `json:"bytes"`
+	}
+	if !readJSON(r, &body) || strings.TrimSpace(body.ETag) == "" || body.Bytes <= 0 {
+		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	if body.Bytes > u.PartSize {
+		fail(w, http.StatusRequestEntityTooLarge, "larger_than_part", nil)
+		return
+	}
+	var others int64
+	_ = srv.db.QueryRow(`SELECT COALESCE(SUM(bytes), 0) FROM upload_parts WHERE upload_id = ? AND n <> ?`, u.ID, n).Scan(&others)
+	if others+body.Bytes > u.Declared {
+		fail(w, http.StatusRequestEntityTooLarge, "larger_than_declared", nil)
+		return
+	}
+	etag := strings.TrimSpace(body.ETag)
+	now := ts(srv.now())
+	if _, err := srv.db.Exec(`INSERT INTO upload_parts (upload_id, n, etag, bytes, received_at) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (upload_id, n) DO UPDATE SET etag = excluded.etag, bytes = excluded.bytes, received_at = excluded.received_at`, u.ID, n, etag, body.Bytes, now); err != nil {
+		fail(w, http.StatusInternalServerError, "internal_error", nil)
+		return
+	}
+	_, _ = srv.db.Exec(`UPDATE uploads SET updated_at = ? WHERE id = ?`, now, u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"n": n, "etag": etag})
 }
 
 func (srv *Server) getUpload(w http.ResponseWriter, r *http.Request, s *Session) {
@@ -282,6 +375,10 @@ func (srv *Server) completeUpload(w http.ResponseWriter, r *http.Request, s *Ses
 	if err := srv.cfg.Blobs.CompleteMultipart(r.Context(), u.Key, u.ID, list); err != nil {
 		fail(w, http.StatusBadGateway, "storage_failed", nil)
 		return
+	}
+	// Verify real stored size on object storage so direct presigned uploads cannot under-report quota.
+	if info, headErr := srv.cfg.Blobs.Head(r.Context(), u.Key); headErr == nil && info.Size > 0 {
+		total = info.Size
 	}
 	tx, err := srv.db.Begin()
 	if err != nil {

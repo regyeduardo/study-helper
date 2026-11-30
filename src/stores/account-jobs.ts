@@ -160,6 +160,26 @@ export interface RunOnAccountOptions {
   tempUploadId?: string
 }
 
+const createdListeners = new Set<(job: AccountJob) => void>()
+
+/** Fires as soon as `POST /v1/jobs` accepts the job (before waiting for completion), so dependent jobs can be queued strictly after it. */
+export function waitForJobCreated(call: string, fileId: string | null, run: () => Promise<unknown>): Promise<void> {
+  return new Promise(resolve => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      createdListeners.delete(onJob)
+      resolve()
+    }
+    const onJob = (job: AccountJob) => {
+      if (job.call === call && job.fileId === fileId) finish()
+    }
+    createdListeners.add(onJob)
+    void run().then(finish, finish)
+  })
+}
+
 /** Spec 008 (FR-027): returns completed Local-note jobs whose result has not yet been acknowledged by this browser. */
 export function pendingLocalJobs(jobs = useAccountJobsStore.getState().jobs): AccountJob[] {
   return jobs.filter(job => job.scope === 'local' && job.state === 'done' && job.result !== null && job.result !== undefined && !job.resultAckedAt)
@@ -209,6 +229,7 @@ export async function runOnAccount(call: string, args: unknown[], fileId: string
     throw error
   }
   useAccountJobsStore.getState().apply(job)
+  for (const listener of [...createdListeners]) listener(job)
   const end = await useAccountJobsStore.getState().waitFor(job.id, true)
   if (end.state === 'done' || givesEarly(end)) {
     if (scope === 'local' && end.state === 'done') {

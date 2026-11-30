@@ -117,12 +117,22 @@ export async function uploadShareMediaController(token: TokenProvider, shareId: 
   const base = `/shares/${encodeURIComponent(shareId)}/media/${encodeURIComponent(fileId)}`
   const json = { 'Content-Type': 'application/json' }
   const { uploadId } = await call<{ uploadId: string }>(token, base, { method: 'POST', headers: json, body: JSON.stringify({ mime }) })
-  const parts: MediaPart[] = []
-  for (let offset = 0; offset < media.size; offset += MEDIA_PART_BYTES) {
-    const chunk = media.slice(offset, offset + MEDIA_PART_BYTES)
-    parts.push(await call<MediaPart>(token, `${base}/${parts.length + 1}?uploadId=${encodeURIComponent(uploadId)}`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: chunk }))
-    onSent(offset + chunk.size)
+  const count = Math.max(1, Math.ceil(media.size / MEDIA_PART_BYTES))
+  const parts: MediaPart[] = new Array(count)
+  let sent = 0
+  let cursor = 0
+  const concurrency = Math.min(3, count)
+  const worker = async () => {
+    while (cursor < count) {
+      const idx = cursor++
+      const offset = idx * MEDIA_PART_BYTES
+      const chunk = media.slice(offset, Math.min(offset + MEDIA_PART_BYTES, media.size))
+      parts[idx] = await call<MediaPart>(token, `${base}/${idx + 1}?uploadId=${encodeURIComponent(uploadId)}`, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: chunk })
+      sent += chunk.size
+      onSent(sent)
+    }
   }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()))
   const done = await call<{ size: number }>(token, `${base}/done`, { method: 'POST', headers: json, body: JSON.stringify({ uploadId, parts }) })
   return done.size
 }

@@ -4,7 +4,7 @@ import type { MarkedScreens } from '@/lib/recording/screen-marks'
 import type { VolumePart } from '@/lib/recording/volume'
 import { type AccountRoute, OFFLINE_APP_ON_MESSAGE, ROUTED_CALLS, routeOf } from '@/lib/generation/account-routing'
 import { inBackground } from '@/lib/generation/background'
-import { runOnAccount } from '@/stores/account-jobs'
+import { runOnAccount, waitForJobCreated } from '@/stores/account-jobs'
 import { extensionOf } from '@/lib/generation/uploads'
 import { uploadMedia } from '@/lib/storage/uploads'
 import type { AiSettings, AiStep, AiUse, Artifact, AtaModelId, AtaPart, AtaStepModels, CourseAnalysis, FileMeta, FileType, FolderMeta, GenerationChoice, GenerationMeta, MediaAnalysis, MeetingDocument, Place, RecordingData, RecordingMark, SourceMeta, SourceStorage, StageTime, StoredQuestion, TranscriptionChoice } from '@/types/domain'
@@ -1303,14 +1303,17 @@ export const useJobsStore = create<JobsState>((set, get) => {
       // The recording remains saved locally in OPFS ("Mídias") so the user can resume sending it to the server.
       const sourceOf = (ok: boolean) => (toAccount && ok ? undefined : file)
       const place = { folderId: request.folderId }
-      const runWrite = (write: RecordingWrite, source: File | undefined) =>
-        (write.agent === 'meeting'
-          ? get().generateAta(meta.id, write.ataModel ? [] : (write.parts ?? []), write.ataModel, { model: write.model }, place, write.instruction, source, write.analyze)
-          : get().generateFromNote(meta.id, write.agent, write.model, place, write.instruction, write.analyze)
+      const runWrite = (write: RecordingWrite, source: File | undefined) => {
+        // When transcription was also requested, never skip it in favor of audio-only "video" mode.
+        const analyze = request.transcribe && write.analyze === 'video' ? 'ambos' : write.analyze
+        return (write.agent === 'meeting'
+          ? get().generateAta(meta.id, write.ataModel ? [] : (write.parts ?? []), write.ataModel, { model: write.model }, place, write.instruction, source, analyze)
+          : get().generateFromNote(meta.id, write.agent, write.model, place, write.instruction, analyze)
         ).then(
           () => undefined,
           error => get().trackTask(`${AGENT_LABEL[write.agent]}: ${meta.name}`).fail(failureText(error)),
         )
+      }
       void (async () => {
         await keptAside
         const ok = await uploaded
@@ -1318,8 +1321,9 @@ export const useJobsStore = create<JobsState>((set, get) => {
         const source = sourceOf(ok)
         const inAccount = toAccount && ok
         if (request.transcribe) {
-          const heard = get().transcribeNote(meta.id, source, request.transcriptionModel).catch(error => get().trackTask(`Transcrição: ${meta.name}`).fail(failureText(error)))
-          if (!inAccount) await heard
+          const runTranscribe = () => get().transcribeNote(meta.id, source, request.transcriptionModel).catch(error => get().trackTask(`Transcrição: ${meta.name}`).fail(failureText(error)))
+          if (inAccount) await waitForJobCreated('transcribeNote', meta.id, runTranscribe)
+          else await runTranscribe()
         }
         if (!writes.length) return
         useLibraryStore.setState({ localMedia: await listLocalMedia().catch(() => library().localMedia) })
@@ -2101,28 +2105,45 @@ async function startNewContentOnAccount(asked: NewContentRequest, route: Account
         .finally(cleanupTemporary)
       return meta.id
     }
+    // When generating from media using transcription (default for audio, or video "quadros"/"transcricao"/"ambos"),
+    // queue transcribeNote strictly BEFORE the generation job so the server always completes transcription first
+    // and the generation analyzes that saved transcription.
+    const needsTranscriptFirst = asked.analyze !== 'video'
+    const screenChoice: ScreenChoice | undefined =
+      mediaOfFile(mediaFile) === 'video'
+        ? { read: asked.analyze !== 'transcricao', ...(asked.models?.steps?.video ? { model: asked.models.steps.video } : {}) }
+        : undefined
+    let transcribePromise: Promise<unknown> = Promise.resolve()
+    if (needsTranscriptFirst) {
+      await waitForJobCreated('transcribeNote', meta.id, () => {
+        transcribePromise = jobs
+          .transcribeNote(meta.id, undefined, asked.models?.transcription ?? null, '', screenChoice)
+          .catch(error => jobs.trackTask(`Transcrição: ${meta.name}`, meta.id).fail(failureText(error)))
+        return transcribePromise
+      })
+    }
+    let generatePromise: Promise<unknown>
     if (agent === 'meeting') {
       const parts: AtaPart[] = asked.ataModel ? [] : asked.ataParts?.length ? asked.ataParts : ['resumo']
       const ai: AtaModels = { model: asked.models?.write || null, ...asked.models?.steps }
-      void jobs
+      generatePromise = jobs
         .generateAta(meta.id, parts, asked.ataModel, ai, place, asked.prompt, undefined, asked.analyze)
         .catch(error => jobs.trackTask(`Ata: ${meta.name}`, meta.id).fail(failureText(error)))
-        .finally(cleanupTemporary)
-      return meta.id
+    } else {
+      const noteAgent: NoteAgent = agent === 'explanation' ? 'explanation' : 'lesson'
+      const rawSteps = asked.models?.steps
+      const stepModels: AtaStepModels | undefined = rawSteps
+        ? {
+            ...(rawSteps.video ? { video: rawSteps.video } : {}),
+            ...(rawSteps.context ? { context: rawSteps.context } : {}),
+            ...(rawSteps.write ? { write: rawSteps.write } : {}),
+          }
+        : undefined
+      generatePromise = jobs
+        .generateFromNote(meta.id, noteAgent, asked.models?.write || null, place, asked.prompt, asked.analyze, stepModels)
+        .catch(error => jobs.trackTask(`${AGENT_LABEL[noteAgent]}: ${meta.name}`, meta.id).fail(failureText(error)))
     }
-    const noteAgent: NoteAgent = agent === 'explanation' ? 'explanation' : 'lesson'
-    const rawSteps = asked.models?.steps
-    const stepModels: AtaStepModels | undefined = rawSteps
-      ? {
-          ...(rawSteps.video ? { video: rawSteps.video } : {}),
-          ...(rawSteps.context ? { context: rawSteps.context } : {}),
-          ...(rawSteps.write ? { write: rawSteps.write } : {}),
-        }
-      : undefined
-    void jobs
-      .generateFromNote(meta.id, noteAgent, asked.models?.write || null, place, asked.prompt, asked.analyze, stepModels)
-      .catch(error => jobs.trackTask(`${AGENT_LABEL[noteAgent]}: ${meta.name}`, meta.id).fail(failureText(error)))
-      .finally(cleanupTemporary)
+    void Promise.allSettled([transcribePromise, generatePromise]).finally(cleanupTemporary)
     return meta.id
   }
 

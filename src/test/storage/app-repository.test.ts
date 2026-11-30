@@ -254,7 +254,7 @@ describe('a mesma biblioteca em todos os aparelhos', () => {
     server.calls = []
     await a.putSource(note.meta.id, audio, 'aula.webm')
     const parts = server.calls.filter(call => call.method === 'PUT' && call.path.includes('/v1/uploads/')).map(call => Number(call.path.split('/').pop()))
-    expect(parts).toEqual([2, 3])
+    expect(parts).toEqual([2])
     expect(server.rows.get(note.meta.id)?.media?.status).toBe('stored')
   })
 })

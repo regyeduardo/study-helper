@@ -1,12 +1,16 @@
 import { ApiError } from '@/controllers/api.controller'
-import { completeUpload, putUploadPart, startUpload, type UploadPurpose } from '@/controllers/library-api.controller'
+import { completeUpload, confirmUploadPart, DirectUploadFallbackError, presignUploadParts, putPresignedPart, putUploadPart, startUpload, type UploadPurpose } from '@/controllers/library-api.controller'
 import { AppSpaceFullError } from '@/lib/storage/repository'
 
 /**
- * Sending a file or media to the App (spec 003, FR-019, FR-044): in parts of the size the server says (10 MiB), so a dropped
- * connection costs only the part that was going. The server keeps the parts already received, so sending the same media again
- * continues where it stopped; until "complete" the note's media is `uploading`, never shown as kept.
+ * Sending a file or media to the App (spec 003 FR-019/FR-044 + spec 010 direct R2 presigned parallel uploads):
+ * splits into 10 MiB parts, uploads up to 4 parts in parallel directly to Cloudflare R2 via short-lived SigV4
+ * presigned URLs (with automatic fallback to API proxy when direct upload is unavailable), and records every
+ * finished part so a dropped connection resumes seamlessly where it stopped.
  */
+
+export const DEFAULT_UPLOAD_CONCURRENCY = 4
+const PRESIGN_BATCH_SIZE = 32
 
 export interface UploadProgress {
   state: 'uploading' | 'stored'
@@ -22,8 +26,10 @@ export interface UploadOptions {
   wait?: (ms: number) => Promise<void>
   /** How long one part may take before it is given up and sent again (3 min: the server gives up on the storage at 2). */
   partTimeout?: number
-  /** Cancelar of the window it runs in: the part going stops at once, and nothing more is sent. */
+  /** Cancelar of the window it runs in: the parts going stop at once, and nothing more is sent. */
   signal?: AbortSignal
+  /** Concurrent parts uploaded in parallel (default 4). */
+  concurrency?: number
 }
 
 /**
@@ -55,8 +61,22 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
 /** Worth trying again: no connection, or the server failing for a moment. */
 const transient = (error: unknown) => error instanceof ApiError && (error.code === 'offline' || error.status >= 500)
 
+const combineSignals = (signals: AbortSignal[]): AbortSignal => {
+  if (signals.length === 1) return signals[0]
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any(signals)
+  const controller = new AbortController()
+  for (const s of signals) {
+    if (s.aborted) {
+      controller.abort(s.reason)
+      break
+    }
+    s.addEventListener('abort', () => controller.abort(s.reason), { once: true })
+  }
+  return controller.signal
+}
+
 export async function uploadMedia(job: { purpose?: UploadPurpose; item: string; media: string; file: Blob; name: string; mime?: string }, options: UploadOptions = {}): Promise<{ upload: string; key: string; bytes: number; mime: string }> {
-  const { onProgress, retries = 3, wait = sleep, partTimeout = 180_000, signal } = options
+  const { onProgress, retries = 3, wait = sleep, partTimeout = 180_000, signal, concurrency = DEFAULT_UPLOAD_CONCURRENCY } = options
   const totalBytes = job.file.size
   const mime = job.mime || job.file.type || 'application/octet-stream'
   let start
@@ -72,33 +92,150 @@ export async function uploadMedia(job: { purpose?: UploadPurpose; item: string; 
   const count = Math.max(1, Math.ceil(totalBytes / size))
   const done = new Set(start.parts.map(part => part.n))
   const sizeOf = (n: number) => Math.min(n * size, totalBytes) - (n - 1) * size
-  let sentBytes = [...done].reduce((sum, n) => sum + sizeOf(n), 0)
+  let completedBytes = [...done].reduce((sum, n) => sum + sizeOf(n), 0)
+  const inFlight = new Map<number, number>()
   const tell = (progress: UploadProgress) => {
     onProgress?.(progress)
     watchedUpload.onProgress?.(progress)
   }
-  tell({ state: 'uploading', sentBytes, totalBytes })
+  const emitProgress = () => {
+    let active = 0
+    for (const bytes of inFlight.values()) active += bytes
+    tell({ state: 'uploading', sentBytes: Math.min(totalBytes, completedBytes + active), totalBytes })
+  }
+  tell({ state: 'uploading', sentBytes: completedBytes, totalBytes })
+
+  const pending: number[] = []
   for (let n = 1; n <= count; n++) {
-    if (done.has(n)) continue
-    if (watchedUpload.cancelled?.() || signal?.aborted) throw new UploadCancelled()
+    if (!done.has(n)) pending.push(n)
+  }
+
+  let directMode = Boolean(start.direct)
+  const presignedUrls = new Map<number, string>()
+  let presignPromise: Promise<void> | null = null
+
+  const ensurePresignedUrl = async (partNumber: number, forceRefresh = false): Promise<string | null> => {
+    if (!directMode) return null
+    if (!forceRefresh && presignedUrls.has(partNumber)) return presignedUrls.get(partNumber)!
+    if (forceRefresh) presignedUrls.delete(partNumber)
+    if (!presignPromise) {
+      const batch = forceRefresh
+        ? [partNumber]
+        : pending.filter(n => !done.has(n) && !presignedUrls.has(n)).slice(0, PRESIGN_BATCH_SIZE)
+      if (!batch.includes(partNumber)) batch.unshift(partNumber)
+      presignPromise = presignUploadParts(start.upload, batch.slice(0, PRESIGN_BATCH_SIZE))
+        .then(res => {
+          for (const [k, url] of Object.entries(res.urls)) presignedUrls.set(Number(k), url)
+        })
+        .catch(error => {
+          if (error instanceof ApiError && (error.status === 501 || error.code === 'direct_unsupported')) {
+            directMode = false
+          } else {
+            throw error
+          }
+        })
+        .finally(() => {
+          presignPromise = null
+        })
+    }
+    await presignPromise
+    return directMode ? (presignedUrls.get(partNumber) ?? null) : null
+  }
+
+  const groupAbort = new AbortController()
+  const onExternalAbort = () => groupAbort.abort()
+  signal?.addEventListener('abort', onExternalAbort, { once: true })
+  if (signal?.aborted) groupAbort.abort()
+
+  let cursor = 0
+  let firstError: unknown = null
+
+  const uploadOne = async (n: number): Promise<void> => {
     const blob = job.file.slice((n - 1) * size, Math.min(n * size, totalBytes))
+    let refreshedUrl = false
     for (let attempt = 0; ; attempt++) {
+      if (watchedUpload.cancelled?.() || signal?.aborted) throw new UploadCancelled()
+      if (groupAbort.signal.aborted) return
+      inFlight.set(n, 0)
+      const partSignal = combineSignals([AbortSignal.timeout(partTimeout), groupAbort.signal])
       try {
-        // never waits forever (23/11, an upload looked stuck): past the limit the part counts as no connection and goes again
-        const limit = AbortSignal.timeout(partTimeout)
-        // a browser without AbortSignal.any stops between parts instead
-        await putUploadPart(start.upload, n, blob, signal && typeof AbortSignal.any === 'function' ? AbortSignal.any([limit, signal]) : limit, sent => tell({ state: 'uploading', sentBytes: sentBytes + sent, totalBytes }))
-        break
+        const directUrl = directMode ? await ensurePresignedUrl(n, refreshedUrl) : null
+        if (directUrl && directMode) {
+          try {
+            const { etag } = await putPresignedPart(directUrl, blob, partSignal, sent => {
+              inFlight.set(n, sent)
+              emitProgress()
+            })
+            await confirmUploadPart(start.upload, n, etag, blob.size)
+            break
+          } catch (directError) {
+            if (signal?.aborted || watchedUpload.cancelled?.()) throw new UploadCancelled()
+            if (directError instanceof DirectUploadFallbackError) {
+              // R2 CORS not configured or ETag not exposed: seamlessly fall back to proxy upload for this and remaining parts.
+              directMode = false
+              inFlight.set(n, 0)
+              await putUploadPart(start.upload, n, blob, partSignal, sent => {
+                inFlight.set(n, sent)
+                emitProgress()
+              })
+              break
+            }
+            if (directError instanceof ApiError && directError.status === 403 && !refreshedUrl) {
+              refreshedUrl = true
+              continue
+            }
+            throw directError
+          }
+        } else {
+          await putUploadPart(start.upload, n, blob, partSignal, sent => {
+            inFlight.set(n, sent)
+            emitProgress()
+          })
+          break
+        }
       } catch (error) {
-        if (signal?.aborted) throw new UploadCancelled()
+        inFlight.delete(n)
+        if (error instanceof UploadCancelled || signal?.aborted || watchedUpload.cancelled?.()) throw new UploadCancelled()
+        if (groupAbort.signal.aborted) return
         if (!transient(error)) throw error
-        if (attempt >= retries) throw new UploadInterrupted(start.upload, sentBytes, totalBytes)
+        if (attempt >= retries) throw new UploadInterrupted(start.upload, completedBytes, totalBytes)
         await wait(1000 * 2 ** attempt)
       }
     }
-    sentBytes += blob.size
-    tell({ state: 'uploading', sentBytes, totalBytes })
+    inFlight.delete(n)
+    done.add(n)
+    completedBytes += blob.size
+    emitProgress()
   }
+
+  const workerCount = Math.max(1, Math.min(concurrency, pending.length))
+  const worker = async () => {
+    while (!firstError && !groupAbort.signal.aborted) {
+      if (watchedUpload.cancelled?.() || signal?.aborted) {
+        firstError = new UploadCancelled()
+        groupAbort.abort()
+        return
+      }
+      const idx = cursor++
+      if (idx >= pending.length) return
+      const n = pending[idx]
+      try {
+        await uploadOne(n)
+      } catch (error) {
+        if (!firstError) firstError = error
+        groupAbort.abort()
+        return
+      }
+    }
+  }
+
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  } finally {
+    signal?.removeEventListener('abort', onExternalAbort)
+  }
+  if (firstError) throw firstError
+
   const result = await completeUpload(start.upload)
   tell({ state: 'stored', sentBytes: totalBytes, totalBytes })
   return { upload: start.upload, ...result }

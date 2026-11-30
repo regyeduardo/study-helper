@@ -51,3 +51,9 @@ type Store interface {
 	// List gives every object under a prefix, with its size, in key order.
 	List(ctx context.Context, prefix string) ([]Object, error)
 }
+
+// Presigner is optionally implemented by S3-compatible stores (e.g. Cloudflare R2) that can issue
+// short-lived AWS SigV4 presigned PUT URLs so browsers upload multipart parts directly to object storage.
+type Presigner interface {
+	PresignUploadPart(key, uploadID string, n int, ttl time.Duration) (string, error)
+}

@@ -112,13 +112,23 @@ describe('startNewContent no App (appOn = true) e envio de mídia sem gerar', ()
     useLibraryStore.setState({ appOn: false })
   })
 
-  it('mídia + Ata de reunião (appOn): cria nota de mídia, envia ao App e dispara generateAta no servidor', async () => {
+  it('mídia + Ata de reunião (appOn): cria nota de mídia, envia ao App e enfileira transcribeNote ANTES de generateAta', async () => {
     const id = await useJobsStore.getState().startNewContent(baseRequest({ agent: 'meeting', ataModel: 'fathom', ataParts: [] }))
     expect(id).toBeTruthy()
     const created = useLibraryStore.getState().files.find(file => file.id === id)
     expect(created).toMatchObject({ type: 'video', kept: 'arquivo' })
     expect(memory.putSource).toHaveBeenCalledTimes(1)
-    expect(runOnAccountMock).toHaveBeenCalledWith(
+    expect(runOnAccountMock.mock.calls.map(call => call[0])).toEqual(['transcribeNote', 'generateAta'])
+    expect(runOnAccountMock).toHaveBeenNthCalledWith(
+      1,
+      'transcribeNote',
+      [id, undefined, null, '', { read: true }],
+      id,
+      expect.stringContaining('Transcrição'),
+      expect.objectContaining({ scope: 'account' }),
+    )
+    expect(runOnAccountMock).toHaveBeenNthCalledWith(
+      2,
       'generateAta',
       [id, [], 'fathom', { model: null }, { folderId: null }, '', undefined, 'quadros'],
       id,
@@ -155,17 +165,25 @@ describe('startNewContent no App (appOn = true) e envio de mídia sem gerar', ()
     expect(runOnAccountMock).not.toHaveBeenCalled()
   })
 
-  it('mídia + Aula (appOn): envia mídia ao App e dispara generateFromNote para lesson', async () => {
+  it('mídia + Aula (appOn): envia mídia ao App e enfileira transcribeNote ANTES de generateFromNote', async () => {
     const id = await useJobsStore.getState().startNewContent(baseRequest({ agent: 'lesson', ataParts: undefined }))
     expect(id).toBeTruthy()
     expect(memory.putSource).toHaveBeenCalledTimes(1)
-    expect(runOnAccountMock).toHaveBeenCalledWith(
+    expect(runOnAccountMock.mock.calls.map(call => call[0])).toEqual(['transcribeNote', 'generateFromNote'])
+    expect(runOnAccountMock).toHaveBeenNthCalledWith(
+      2,
       'generateFromNote',
       [id, 'lesson', null, { folderId: null }, '', 'quadros', undefined],
       id,
       expect.stringContaining('Gerando'),
       expect.objectContaining({ scope: 'account' }),
     )
+  })
+
+  it('mídia + Tudo numa chamada (analyze: video): não enfileira transcribeNote separada', async () => {
+    const id = await useJobsStore.getState().startNewContent(baseRequest({ agent: 'meeting', analyze: 'video', ataParts: ['resumo'] }))
+    expect(id).toBeTruthy()
+    expect(runOnAccountMock.mock.calls.map(call => call[0])).toEqual(['generateAta'])
   })
 
   it('arquivo de documento (appOn): faz upload temporário e envia uploadId para startNewContent no servidor', async () => {

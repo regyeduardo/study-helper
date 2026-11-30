@@ -32,10 +32,10 @@ afterEach(() => {
 })
 
 describe('envio da mídia para o App', () => {
-  it('manda em partes de 10 MiB, só a última menor, e conclui com o tamanho real', async () => {
+  it('manda em partes de 10 MiB em paralelo, só a última menor, e conclui com o tamanho real', async () => {
     const progress: UploadProgress[] = []
     const done = await uploadMedia({ item: 'n1', media: 'm1', file: file(21 * MiB), name: 'Reunião.webm' }, { onProgress: p => progress.push(p), wait: noWait })
-    expect(partPuts()).toEqual([1, 2, 3])
+    expect(partPuts().sort((a, b) => a - b)).toEqual([1, 2, 3])
     expect([...server.uploads.values()][0].parts.get(3)?.bytes).toBe(1 * MiB)
     expect(done).toMatchObject({ bytes: 21 * MiB, mime: 'video/webm' })
     expect(progress.at(-1)).toEqual({ state: 'stored', sentBytes: 21 * MiB, totalBytes: 21 * MiB })
@@ -46,11 +46,84 @@ describe('envio da mídia para o App', () => {
 
   it('a conexão cai no meio: para sem dizer que guardou e, na volta, manda só o que faltou', async () => {
     server.dropParts.add(2)
-    await expect(uploadMedia({ item: 'n1', media: 'm1', file: file(21 * MiB), name: 'Reunião.webm' }, { retries: 0, wait: noWait })).rejects.toBeInstanceOf(UploadInterrupted)
+    await expect(uploadMedia({ item: 'n1', media: 'm1', file: file(21 * MiB), name: 'Reunião.webm' }, { retries: 0, wait: noWait, concurrency: 1 })).rejects.toBeInstanceOf(UploadInterrupted)
     expect(server.rows.get('n1')?.media?.status).toBe('uploading')
     server.calls = []
     await uploadMedia({ item: 'n1', media: 'm1', file: file(21 * MiB), name: 'Reunião.webm' }, { wait: noWait })
-    expect(partPuts()).toEqual([2, 3])
+    expect(partPuts().sort((a, b) => a - b)).toEqual([2, 3])
+    expect(server.rows.get('n1')?.media?.status).toBe('stored')
+  })
+
+  it('usa URL pré-assinada direta ao R2 em paralelo quando o servidor anuncia direct: true, sem passar bytes pelo proxy', async () => {
+    const directPuts: number[] = []
+    const confirmed: number[] = []
+    let inFlightNow = 0
+    let maxConcurrent = 0
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/v1/uploads') && init?.method === 'POST') {
+        const res = await server.fetch(url, init)
+        const json = (await res.json()) as Record<string, unknown>
+        return new Response(JSON.stringify({ ...json, direct: true }), { status: res.status, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/presign') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { parts: number[] }
+        const urls = Object.fromEntries(body.parts.map(n => [String(n), `https://r2.example.test/bucket/part/${n}`]))
+        return new Response(JSON.stringify({ urls, expiresIn: 900 }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.startsWith('https://r2.example.test/bucket/part/') && init?.method === 'PUT') {
+        const n = Number(url.split('/').pop())
+        inFlightNow++
+        maxConcurrent = Math.max(maxConcurrent, inFlightNow)
+        await new Promise(resolve => setTimeout(resolve, 10))
+        inFlightNow--
+        directPuts.push(n)
+        return new Response(null, { status: 200, headers: { ETag: `"r2-etag-${n}"` } })
+      }
+      const confirmMatch = /\/v1\/uploads\/([^/]+)\/parts\/(\d+)\/confirm$/.exec(url)
+      if (confirmMatch && init?.method === 'POST') {
+        const [, upId, nStr] = confirmMatch
+        const n = Number(nStr)
+        const body = JSON.parse(String(init.body)) as { etag: string; bytes: number }
+        confirmed.push(n)
+        server.uploads.get(upId)?.parts.set(n, { etag: body.etag, bytes: body.bytes })
+        return new Response(JSON.stringify({ n, etag: body.etag }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return server.fetch(url, init)
+    })
+
+    const done = await uploadMedia({ item: 'n1', media: 'm1', file: file(35 * MiB), name: 'Reunião.mp4' }, { wait: noWait })
+    expect(done).toMatchObject({ bytes: 35 * MiB })
+    expect(directPuts.sort((a, b) => a - b)).toEqual([1, 2, 3, 4])
+    expect(confirmed.sort((a, b) => a - b)).toEqual([1, 2, 3, 4])
+    expect(maxConcurrent).toBeGreaterThanOrEqual(2)
+    expect(partPuts()).toEqual([])
+    expect(server.rows.get('n1')?.media?.status).toBe('stored')
+  })
+
+  it('se o upload direto ao R2 falhar por CORS ou falta de ETag, recua automaticamente para o proxy sem erro', async () => {
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/v1/uploads') && init?.method === 'POST') {
+        const res = await server.fetch(url, init)
+        const json = (await res.json()) as Record<string, unknown>
+        return new Response(JSON.stringify({ ...json, direct: true }), { status: res.status, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/presign') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { parts: number[] }
+        const urls = Object.fromEntries(body.parts.map(n => [String(n), `https://r2.example.test/bucket/part/${n}`]))
+        return new Response(JSON.stringify({ urls, expiresIn: 900 }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.startsWith('https://r2.example.test/bucket/part/') && init?.method === 'PUT') {
+        // Simulate R2 CORS without ExposeHeaders: ["ETag"]
+        return new Response(null, { status: 200 })
+      }
+      return server.fetch(url, init)
+    })
+
+    const done = await uploadMedia({ item: 'n1', media: 'm1', file: file(12 * MiB), name: 'Reunião.mp4' }, { wait: noWait })
+    expect(done).toMatchObject({ bytes: 12 * MiB })
+    expect(partPuts().sort((a, b) => a - b)).toEqual([1, 2])
     expect(server.rows.get('n1')?.media?.status).toBe('stored')
   })
 
@@ -82,7 +155,7 @@ describe('envio da mídia para o App', () => {
     watchedUpload.onProgress = progress => seen.push(progress.sentBytes)
     watchedUpload.cancelled = () => seen.length >= 2
     try {
-      const error = await uploadMedia({ item: 'n1', media: 'm1', file: file(25 * MiB), name: 'reuniao.webm' }, { wait: noWait }).catch(e => e)
+      const error = await uploadMedia({ item: 'n1', media: 'm1', file: file(25 * MiB), name: 'reuniao.webm' }, { wait: noWait, concurrency: 1 }).catch(e => e)
       expect(error).toBeInstanceOf(UploadCancelled)
       expect(seen).toEqual([0, 10 * MiB])
       expect(server.rows.get('n1')?.media?.status).not.toBe('stored')

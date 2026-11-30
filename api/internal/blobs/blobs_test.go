@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -108,5 +109,44 @@ func TestMemoryKeepsMultipartWhole(t *testing.T) {
 	body, _ := io.ReadAll(reader)
 	if string(body) != "mundo" || info.Size != int64(len("olá mundo")) || store.OpenUploads() != 0 {
 		t.Fatalf("got %q size %d open %d", body, info.Size, store.OpenUploads())
+	}
+}
+
+func TestS3PresignUploadPart(t *testing.T) {
+	fixed := time.Date(2026, 11, 30, 21, 0, 0, 0, time.UTC)
+	store := &S3{
+		Endpoint:  "https://acc.r2.cloudflarestorage.com",
+		Bucket:    "estudo",
+		AccessKey: "AKIAEXAMPLE",
+		SecretKey: "SECRETEXAMPLE",
+		Region:    "auto",
+		Now:       func() time.Time { return fixed },
+	}
+	raw, err := store.PresignUploadPart("u/1/i/n1/media/m1.mp4", "up-42", 3, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("PresignUploadPart: %v", err)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	if parsed.Scheme != "https" || parsed.Host != "acc.r2.cloudflarestorage.com" || parsed.Path != "/estudo/u/1/i/n1/media/m1.mp4" {
+		t.Fatalf("unexpected base url: %s", raw)
+	}
+	q := parsed.Query()
+	if q.Get("X-Amz-Algorithm") != "AWS4-HMAC-SHA256" ||
+		q.Get("X-Amz-Credential") != "AKIAEXAMPLE/20261130/auto/s3/aws4_request" ||
+		q.Get("X-Amz-Date") != "20261130T210000Z" ||
+		q.Get("X-Amz-Expires") != "900" ||
+		q.Get("X-Amz-SignedHeaders") != "host" ||
+		q.Get("partNumber") != "3" ||
+		q.Get("uploadId") != "up-42" ||
+		len(q.Get("X-Amz-Signature")) != 64 {
+		t.Fatalf("unexpected query params: %v", q)
+	}
+	// Deterministic: same inputs produce identical signature
+	raw2, err := store.PresignUploadPart("u/1/i/n1/media/m1.mp4", "up-42", 3, 15*time.Minute)
+	if err != nil || raw2 != raw {
+		t.Fatalf("presign not deterministic: %q vs %q", raw, raw2)
 	}
 }

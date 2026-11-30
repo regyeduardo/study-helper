@@ -224,10 +224,10 @@ describe('diálogo de compartilhar', () => {
     await waitFor(() => expect(share).toBeEnabled())
     fireEvent.click(share)
     const bar = await screen.findByRole('progressbar', { name: 'Enviando a mídia' })
-    await waitFor(() => expect(bar).toHaveAttribute('aria-valuenow', '48'))
+    await waitFor(() => expect(bar).toHaveAttribute('aria-valuenow', '52'))
     // spec 007 (FR-060): what is happening and how much, in the WaitStatus
     expect(screen.getByRole('progressbar', { name: 'Enviando a mídia' })).toBeInTheDocument()
-    expect(screen.getByText('48%')).toBeInTheDocument()
+    expect(screen.getByText('52%')).toBeInTheDocument()
     release()
     await screen.findByDisplayValue(new RegExp(`/s/${id}$`))
     const puts = calls.filter(call => call.method === 'PUT')

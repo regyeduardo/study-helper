@@ -1,4 +1,4 @@
-import { ApiError } from '@/controllers/api.controller'
+import { ApiError, getBearerToken } from '@/controllers/api.controller'
 import { env } from '@/lib/env'
 import { countedBlob, type Transfer } from '@/lib/storage/repository'
 
@@ -147,16 +147,73 @@ export interface UploadStart {
   upload: string
   partSize: number
   parts: { n: number; etag: string }[]
+  /** True when the server can issue short-lived S3/R2 presigned PUT URLs for direct browser-to-R2 uploads. */
+  direct?: boolean
 }
 
 export type UploadPurpose = 'media' | 'temp' | 'local_job' | 'share_copy'
 
+/** Raised when direct-to-R2 upload cannot complete (e.g. R2 CORS not configured yet), signaling seamless proxy fallback. */
+export class DirectUploadFallbackError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'DirectUploadFallbackError'
+  }
+}
+
 export const startUpload = async (request: { purpose?: UploadPurpose; item: string; media: string; name: string; mime: string; bytes: number }) => (await (await send('POST', '/v1/uploads', { json: request })).json()) as UploadStart
 export const getUpload = async (id: string) => (await (await send('GET', `/v1/uploads/${encodeURIComponent(id)}`)).json()) as { parts: { n: number; etag: string }[]; partSize: number; bytes: number; status: string }
+export const presignUploadParts = async (id: string, parts: number[]) =>
+  (await (await send('POST', `/v1/uploads/${encodeURIComponent(id)}/presign`, { json: { parts } })).json()) as { urls: Record<string, string>; expiresIn: number }
+export const confirmUploadPart = async (id: string, n: number, etag: string, bytes: number) =>
+  (await (await send('POST', `/v1/uploads/${encodeURIComponent(id)}/parts/${n}/confirm`, { json: { etag, bytes } })).json()) as { n: number; etag: string }
+
+/** Uploads a single part directly to S3/R2 via a presigned PUT URL (zero VPS proxy hop). */
+export async function putPresignedPart(url: string, blob: Blob, signal?: AbortSignal, onSent?: (bytes: number) => void): Promise<{ etag: string }> {
+  if (!onSent || typeof XMLHttpRequest === 'undefined' || import.meta.env.MODE === 'test') {
+    let response: Response
+    try {
+      response = await fetch(url, { method: 'PUT', body: blob, signal })
+    } catch (error) {
+      if (signal?.aborted) throw new ApiError(0, 'offline')
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) throw new ApiError(0, 'offline')
+      throw new DirectUploadFallbackError(error instanceof Error ? error.message : 'direct_failed')
+    }
+    if (response.status >= 200 && response.status < 300) {
+      const etag = response.headers.get('ETag')?.trim() ?? ''
+      if (!etag) throw new DirectUploadFallbackError('missing_etag')
+      onSent?.(blob.size)
+      return { etag }
+    }
+    throw new ApiError(response.status, 'storage_failed')
+  }
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest()
+    request.open('PUT', url)
+    request.upload.onprogress = event => onSent(event.loaded)
+    request.onload = () => {
+      if (request.status >= 200 && request.status < 300) {
+        const etag = request.getResponseHeader('ETag')?.trim() ?? ''
+        if (!etag) return reject(new DirectUploadFallbackError('missing_etag'))
+        return resolve({ etag })
+      }
+      reject(new ApiError(request.status, 'storage_failed'))
+    }
+    request.onerror = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return reject(new ApiError(0, 'offline'))
+      reject(new DirectUploadFallbackError('cors_or_network'))
+    }
+    request.ontimeout = () => reject(new ApiError(0, 'offline'))
+    const onAbort = () => request.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    request.onabort = () => reject(new ApiError(0, 'offline'))
+    request.send(blob)
+  })
+}
+
 /**
- * One part; `signal` gives it a time limit (a part that does not answer fails as no connection, and is sent again). `onSent` hears
- * the bytes as they leave (23/11: a 10 MB part takes a minute on a slow line, and the bar must move meanwhile); fetch cannot tell
- * that, so in the browser the part goes by XMLHttpRequest.
+ * One part through the API proxy (fallback when presigned direct upload is unavailable); `signal` gives it a time limit and `onSent`
+ * hears the bytes as they leave via XMLHttpRequest.
  */
 export async function putUploadPart(id: string, n: number, blob: Blob, signal?: AbortSignal, onSent?: (bytes: number) => void): Promise<{ n: number; etag: string }> {
   const path = `/v1/uploads/${encodeURIComponent(id)}/parts/${n}`
@@ -167,6 +224,8 @@ export async function putUploadPart(id: string, n: number, blob: Blob, signal?: 
     request.withCredentials = true
     request.setRequestHeader('X-Estudo', '1')
     request.setRequestHeader('Content-Type', 'application/octet-stream')
+    const bearer = getBearerToken()
+    if (bearer) request.setRequestHeader('Authorization', `Bearer ${bearer}`)
     request.upload.onprogress = event => onSent(event.loaded)
     request.onload = () => {
       let answer: Record<string, unknown> = {}
@@ -181,7 +240,8 @@ export async function putUploadPart(id: string, n: number, blob: Blob, signal?: 
     }
     request.onerror = () => reject(new ApiError(0, 'offline'))
     request.ontimeout = () => reject(new ApiError(0, 'offline'))
-    signal?.addEventListener('abort', () => request.abort())
+    const onAbort = () => request.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
     request.onabort = () => reject(new ApiError(0, 'offline'))
     request.send(blob)
   })

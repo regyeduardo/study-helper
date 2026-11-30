@@ -250,7 +250,7 @@ func (srv *Server) dispatchJobs() {
 	}
 	rows.Close()
 	for _, item := range queue {
-		var total, media, mine, mineMedia, sameNote int
+		var total, media, mine, mineMedia, sameNote, waitingTranscript int
 		_ = srv.db.QueryRow(`SELECT
 			COUNT(*),
 			COALESCE(SUM(COALESCE(j.lane, 'text') = 'media'), 0),
@@ -259,11 +259,15 @@ func (srv *Server) dispatchJobs() {
 			COALESCE(SUM(j.user_id = ? AND j.file_id = ? AND ? != '' AND (j.call IN ('transcribeNote','redoTranscript','generatePending','regenerate','generateSecondTab') OR ? = 1)), 0)
 			FROM jobs j WHERE j.state = 'running'`,
 			item.user, item.user, item.user, item.file, item.file, boolToInt(isMutatingNoteCall(item.call))).Scan(&total, &media, &mine, &mineMedia, &sameNote)
+		if item.file != "" && item.call != "transcribeNote" && item.call != "redoTranscript" {
+			_ = srv.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE user_id = ? AND file_id = ? AND call IN ('transcribeNote','redoTranscript') AND state IN ('queued','running')`,
+				item.user, item.file).Scan(&waitingTranscript)
+		}
 		if total >= srv.generators() {
 			return
 		}
 		isMedia := item.lane == "media"
-		if mine >= jobsPerAccount || sameNote > 0 || (isMedia && (media >= srv.mediaGenerators() || mineMedia >= jobsPerAccountMedia)) {
+		if mine >= jobsPerAccount || sameNote > 0 || waitingTranscript > 0 || (isMedia && (media >= srv.mediaGenerators() || mineMedia >= jobsPerAccountMedia)) {
 			continue
 		}
 		srv.startJob(item.id, item.user)

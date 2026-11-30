@@ -257,6 +257,51 @@ func (s *S3) UploadPart(ctx context.Context, key, uploadID string, n int, body [
 	return response.Header.Get("ETag"), nil
 }
 
+// PresignUploadPart returns an AWS Signature V4 presigned PUT URL for uploading multipart part n directly to S3/R2.
+func (s *S3) PresignUploadPart(key, uploadID string, n int, ttl time.Duration) (string, error) {
+	if s.Endpoint == "" || s.Bucket == "" || s.AccessKey == "" || s.SecretKey == "" {
+		return "", fmt.Errorf("storage: missing credentials for presign")
+	}
+	base, err := url.Parse(strings.TrimRight(s.Endpoint, "/"))
+	if err != nil || base.Host == "" {
+		return "", fmt.Errorf("storage: invalid endpoint")
+	}
+	region := s.Region
+	if region == "" {
+		region = "auto"
+	}
+	expires := int(ttl.Seconds())
+	if expires < 60 {
+		expires = 60
+	}
+	if expires > 3600 {
+		expires = 3600
+	}
+	now := s.now().UTC()
+	stamp := now.Format("20060102T150405Z")
+	day := stamp[:8]
+	scope := day + "/" + region + "/s3/aws4_request"
+	canonicalPath := strings.TrimRight(base.Path, "/") + "/" + escape(s.Bucket, false) + "/" + escape(key, true)
+	query := url.Values{
+		"X-Amz-Algorithm":     {"AWS4-HMAC-SHA256"},
+		"X-Amz-Credential":    {s.AccessKey + "/" + scope},
+		"X-Amz-Date":          {stamp},
+		"X-Amz-Expires":       {strconv.Itoa(expires)},
+		"X-Amz-SignedHeaders": {"host"},
+		"partNumber":          {strconv.Itoa(n)},
+		"uploadId":            {uploadID},
+	}
+	canonicalQ := canonicalQuery(query)
+	canonical := strings.Join([]string{http.MethodPut, canonicalPath, canonicalQ, "host:" + base.Host + "\n", "host", "UNSIGNED-PAYLOAD"}, "\n")
+	toSign := strings.Join([]string{"AWS4-HMAC-SHA256", stamp, scope, sha256Hex([]byte(canonical))}, "\n")
+	signingKey := hmacSHA256([]byte("AWS4"+s.SecretKey), day)
+	signingKey = hmacSHA256(signingKey, region)
+	signingKey = hmacSHA256(signingKey, "s3")
+	signingKey = hmacSHA256(signingKey, "aws4_request")
+	signature := hex.EncodeToString(hmacSHA256(signingKey, toSign))
+	return base.Scheme + "://" + base.Host + canonicalPath + "?" + canonicalQ + "&X-Amz-Signature=" + signature, nil
+}
+
 func (s *S3) CompleteMultipart(ctx context.Context, key, uploadID string, parts []Part) error {
 	sort.Slice(parts, func(i, j int) bool { return parts[i].N < parts[j].N })
 	var body bytes.Buffer
