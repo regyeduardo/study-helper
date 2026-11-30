@@ -53,12 +53,18 @@ func (srv *Server) redirectURL() string {
 	return strings.TrimRight(srv.cfg.PublicURL, "/") + "/v1/auth/google/callback"
 }
 
-// googleStart sends the person to Google, with state and PKCE kept in a short signed cookie (contracts, FR-008).
+// googleStart sends the person to Google, persisting state+PKCE server-side in oauth_states (immune to iOS Safari ITP cookie drop)
+// and also setting the short signed cookie as secondary compatibility (Spec 010 FR-013).
 func (srv *Server) googleStart(w http.ResponseWriter, r *http.Request, _ *Session) {
+	clientMode := r.URL.Query().Get("mode")
+	if clientMode != "standalone" {
+		clientMode = "browser"
+	}
 	state := loginState{State: randomToken(24), Verifier: randomToken(48), ReturnTo: safeReturn(r.URL.Query().Get("return_to")), Expires: srv.cfg.Now().Add(loginWindow).Unix()}
+	_ = srv.saveOAuthState(state.State, state.Verifier, state.ReturnTo, clientMode)
 	raw, _ := json.Marshal(state)
 	value := base64.RawURLEncoding.EncodeToString(raw) + "." + srv.sign(raw)
-	http.SetCookie(w, &http.Cookie{Name: loginCookie, Value: value, Path: "/v1/auth/google", MaxAge: int(loginWindow.Seconds()), HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{Name: loginCookie, Value: value, Path: "/v1/auth/google", MaxAge: int(loginWindow.Seconds()), HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: srv.sessionSameSite()})
 	challenge := sha256.Sum256([]byte(state.Verifier))
 	query := url.Values{
 		"client_id": {srv.cfg.Google.ClientID}, "redirect_uri": {srv.redirectURL()}, "response_type": {"code"}, "scope": {googleScope},
@@ -85,11 +91,11 @@ func (srv *Server) readLoginState(r *http.Request) (*loginState, bool) {
 	return &state, true
 }
 
-// googleCallback checks state, exchanges the code, checks the id_token, finds or makes the account by Google's `sub`, keeps the
-// encrypted refresh token, starts the session and goes back to the app. Failures go back with ?login=refused|expired|failed.
+// googleCallback checks state via server-side oauth_states (falling back to cookie), exchanges the code,
+// checks the id_token, starts the session, mints a single-use #auth_code and redirects back to the app (Spec 010 FR-013).
 func (srv *Server) googleCallback(w http.ResponseWriter, r *http.Request, _ *Session) {
-	back := func(path, outcome string) {
-		http.SetCookie(w, &http.Cookie{Name: loginCookie, Value: "", Path: "/v1/auth/google", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
+	back := func(path, outcome, fragment string) {
+		http.SetCookie(w, &http.Cookie{Name: loginCookie, Value: "", Path: "/v1/auth/google", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: srv.sessionSameSite()})
 		target := strings.TrimRight(srv.cfg.AppOrigin, "/") + path
 		if outcome != "" {
 			separator := "?"
@@ -98,34 +104,53 @@ func (srv *Server) googleCallback(w http.ResponseWriter, r *http.Request, _ *Ses
 			}
 			target += separator + "login=" + outcome
 		}
+		if fragment != "" {
+			target += "#" + fragment
+		}
 		http.Redirect(w, r, target, http.StatusFound)
 	}
-	state, ok := srv.readLoginState(r)
 	query := r.URL.Query()
-	if !ok || query.Get("state") == "" || !hmac.Equal([]byte(query.Get("state")), []byte(state.State)) {
-		back("/", "expired")
+	queryState := query.Get("state")
+	verifier, returnTo, clientMode, ok := srv.consumeOAuthState(queryState)
+	if !ok {
+		// Secondary fallback to signed login cookie (never allows mismatched state)
+		if cookieState, cok := srv.readLoginState(r); cok && queryState != "" && hmac.Equal([]byte(queryState), []byte(cookieState.State)) {
+			verifier, returnTo, clientMode, ok = cookieState.Verifier, cookieState.ReturnTo, "browser", true
+		}
+	}
+	if !ok || queryState == "" {
+		back("/", "expired", "")
 		return
 	}
 	if query.Get("error") != "" {
-		back(state.ReturnTo, "refused")
+		back(returnTo, "refused", "")
 		return
 	}
-	tokens, err := srv.exchangeCode(r, query.Get("code"), state.Verifier)
+	tokens, err := srv.exchangeCode(r, query.Get("code"), verifier)
 	if err != nil {
-		back(state.ReturnTo, "failed")
+		back(returnTo, "failed", "")
 		return
 	}
 	claims, err := srv.verifyIDToken(r, tokens.IDToken)
 	if err != nil {
-		back(state.ReturnTo, "failed")
+		back(returnTo, "failed", "")
 		return
 	}
 	userID, err := srv.googleAccount(claims, tokens)
-	if err != nil || srv.startSession(w, r, userID) != nil {
-		back(state.ReturnTo, "failed")
+	if err != nil {
+		back(returnTo, "failed", "")
 		return
 	}
-	back(state.ReturnTo, "")
+	deviceID, sessionToken, err := srv.startSessionReturningToken(w, r, userID)
+	if err != nil {
+		back(returnTo, "failed", "")
+		return
+	}
+	fragment := ""
+	if exchangeCode, exErr := srv.createAuthExchangeCode(userID, deviceID, sessionToken, clientMode); exErr == nil && exchangeCode != "" {
+		fragment = "auth_code=" + exchangeCode
+	}
+	back(returnTo, "", fragment)
 }
 
 type googleTokens struct {

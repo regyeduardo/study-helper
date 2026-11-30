@@ -105,7 +105,11 @@ describe('o app abre sem internet', () => {
     expect(html).toContain('<link rel="manifest" href="/manifest.webmanifest" />')
     const manifest = JSON.parse(readFileSync(resolve(__dirname, '../../../public/manifest.webmanifest'), 'utf8'))
     expect(manifest).toMatchObject({ name: 'Estudo', start_url: '.', scope: '.', display: 'standalone' })
-    for (const icon of manifest.icons) expect(readFileSync(resolve(__dirname, '../../../public', icon.src), 'utf8')).toContain('<svg')
+    for (const icon of manifest.icons) {
+      const buf = readFileSync(resolve(__dirname, '../../../public', icon.src))
+      if (icon.type === 'image/png') expect(buf.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+      else expect(buf.toString('utf8')).toContain('<svg')
+    }
   })
 
   it('uma resposta de erro da rede não toma o lugar da cópia boa', async () => {

@@ -32,6 +32,8 @@ interface TranscriptTabProps {
   onCloseWarning?(): void
   /** Opens the manual transcript editor modal (FR-087); omitted on read-only live shares. */
   onEditTranscript?(): void
+  /** Spec 010 (US1): active progressive transcription streaming state; hides edit/export toolbar and shows live status pill. */
+  live?: { phase?: string; doneParts?: number; totalParts?: number }
 }
 
 /** The transcription as a .txt or a .srt, named after the note: the buttons here and the "⋯" of the entrada. */
@@ -172,7 +174,7 @@ function RedoBox({ onRedo, onClose }: { onRedo(instruction: string, model: strin
   )
 }
 
-export function TranscriptTab({ recording, name = 'reunião', time = null, onPlay, onRename, onMarks, editing: keptEditing, onEditing, onRedo, found = null, tools = true, onCloseWarning, onEditTranscript }: TranscriptTabProps) {
+export function TranscriptTab({ recording, name = 'reunião', time = null, onPlay, onRename, onMarks, editing: keptEditing, onEditing, onRedo, found = null, tools = true, onCloseWarning, onEditTranscript, live }: TranscriptTabProps) {
   const [ownEditing, setOwnEditing] = useState<string | null>(null)
   const editing = onEditing ? (keptEditing ?? null) : ownEditing
   const setEditing = onEditing ?? setOwnEditing
@@ -212,7 +214,16 @@ export function TranscriptTab({ recording, name = 'reunião', time = null, onPla
   }
   return (
     <>
-      {tools && (
+      {live && (
+        <div className="tr-live-pill" role="status" aria-live="polite">
+          <span className="tr-live-dot" aria-hidden="true" />
+          <span>
+            Transcrevendo ao vivo
+            {live.totalParts && live.totalParts > 0 ? ` · parte ${Math.min(live.doneParts ?? 0, live.totalParts)} de ${live.totalParts}` : ''}
+          </span>
+        </div>
+      )}
+      {tools && !live && (
         <div className="tr-tools">
           <button className="btn" onClick={() => saveTranscript(recording, name, 'txt')}>
             <Icon name="download" />

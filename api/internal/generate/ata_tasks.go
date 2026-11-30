@@ -1362,7 +1362,19 @@ func BuildTasks(ctx context.Context, m Material, c Context, ai AtaAI, look LookF
 		return "", "", nil, err
 	}
 	tasks, open := []Json{}, []Json{}
+	closedItems := ExtractClosedItems(c.Timeline)
+	isClosedTask := func(task Json) bool {
+		if len(closedItems) == 0 {
+			return false
+		}
+		summary := strings.TrimSpace(oneLine(task["titulo"]) + " " + oneLine(task["o_que"]) + " " + oneLine(task["minuto"]))
+		kept, _ := FilterClosedFromPending([]string{summary}, closedItems)
+		return len(kept) == 0
+	}
 	for _, task := range verified {
+		if isClosedTask(task) {
+			continue
+		}
 		if committedTask(task) {
 			tasks = append(tasks, task)
 		} else {
@@ -1374,7 +1386,19 @@ func BuildTasks(ctx context.Context, m Material, c Context, ai AtaAI, look LookF
 	if err != nil {
 		return "", "", nil, err
 	}
-	markdown, title, prints := assembleTasks(c, tasks, bodies, geral, unowned(pending, bodies, s), open, plan.reverted)
+	semDono := unowned(pending, bodies, s)
+	if len(closedItems) > 0 && len(semDono) > 0 {
+		filtered := make([]Json, 0, len(semDono))
+		for _, p := range semDono {
+			line := strings.TrimSpace(oneLine(coalesce(p["o_que"], p["titulo"], p["pendencia"])) + " " + oneLine(p["minuto"]))
+			if kept, _ := FilterClosedFromPending([]string{line}, closedItems); len(kept) > 0 {
+				filtered = append(filtered, p)
+			}
+		}
+		semDono = filtered
+	}
+	markdown, title, prints := assembleTasks(c, tasks, bodies, geral, semDono, open, plan.reverted)
+	markdown = VerifyAtaCitations(markdown, m.Recording)
 	return markdown, title, prints, nil
 }
 

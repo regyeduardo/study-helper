@@ -31,7 +31,7 @@ func TestASuccessfulSignInMakesTheAccountKeepsTheRefreshTokenEncryptedAndGoesBac
 	client, google := h.start("/biblioteca/abc")
 	h.googleGives("codigo-1", google, claimsFor("google-sub-ana", "Ana@Exemplo.com"), "refresh-secreto", nil)
 	response := h.finish(client, "code=codigo-1&state="+url.QueryEscape(google.Get("state")))
-	if response.StatusCode != http.StatusFound || response.Header.Get("Location") != appOrigin+"/biblioteca/abc" {
+	if response.StatusCode != http.StatusFound || !strings.HasPrefix(response.Header.Get("Location"), appOrigin+"/biblioteca/abc#auth_code=") {
 		t.Fatalf("callback: %d to %q", response.StatusCode, response.Header.Get("Location"))
 	}
 	_, me := h.do(client, call{path: "/v1/me"})
@@ -138,8 +138,13 @@ func TestRefusedOnGoogleExpiredStateAndGoogleDown(t *testing.T) {
 	if response := h.finish(client, "code=x&state=outro-estado"); response.Header.Get("Location") != appOrigin+"/?login=expired" {
 		t.Errorf("another state: %q", response.Header.Get("Location"))
 	}
+	// Spec 010 (FR-013): server-side oauth_states works even without the login cookie (iOS Safari ITP) and is single-use:
+	// first attempt consumes the state and fails at Google code exchange; second replay with same state returns ?login=expired.
+	if response := h.finish(h.browser(), "code=x&state="+url.QueryEscape(google.Get("state"))); response.Header.Get("Location") != appOrigin+"/biblioteca?login=failed" {
+		t.Errorf("server-side state without cookie: %q", response.Header.Get("Location"))
+	}
 	if response := h.finish(h.browser(), "code=x&state="+url.QueryEscape(google.Get("state"))); response.Header.Get("Location") != appOrigin+"/?login=expired" {
-		t.Errorf("no sign-in cookie: %q", response.Header.Get("Location"))
+		t.Errorf("replayed state: %q", response.Header.Get("Location"))
 	}
 	client, google = h.start("/biblioteca")
 	h.googleGives("codigo-1", google, claimsFor("google-sub-ana", "ana@exemplo.com"), "", nil)

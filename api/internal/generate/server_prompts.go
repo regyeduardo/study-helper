@@ -219,14 +219,21 @@ func ServerDiagramSchema(kind string) string {
 	return prompts.Entry("DIAGRAM_SCHEMAS", key)
 }
 
+const factualStudyDiscipline = `
+
+FIDELIDADE FACTUAL OBRIGATÓRIA (Spec 010):
+- Preserve literalmente números, alíquotas, datas, siglas, nomes técnicos, nomes de telas, fórmulas e trechos de código presentes na fonte (nunca altere nem arredonde valores citados).
+- Sempre que criar um exemplo didático que NÃO estava na fonte original, rotule-o explicitamente começando com "Exemplo ilustrativo:" para jamais misturar dados da fonte com invenções didáticas.
+- Mantenha todas as cercas de código (` + "```" + `) e blocos matemáticos ($$) rigorosamente balanceados.`
+
 // ServerPromptForKind returns the server-only direct-Markdown prompt for the given note kind.
 func ServerPromptForKind(kind string) string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "explanation":
-		return ServerExplanationPrompt
+		return ServerExplanationPrompt + factualStudyDiscipline
 	case "meeting":
 		return ServerMeetingPrompt
 	default:
-		return ServerLessonPrompt
+		return ServerLessonPrompt + factualStudyDiscipline
 	}
 }

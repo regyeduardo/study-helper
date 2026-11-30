@@ -70,8 +70,25 @@ type TextOptions struct {
 // harmonizeAtaPrompt resolves minor internal contradictions in server-composed Ata prompts
 // (consistent 500-word limit, consistent [▸ mm:ss] marker for part-based Atas, and clarifying
 // "Você" vs "(você)") without altering the embedded ata_prompts.json used for client parity.
-func harmonizeAtaPrompt(prompt string, usePlayMarker bool) string {
-	out := strings.ReplaceAll(prompt, "até umas 450 palavras", "até 500 palavras")
+func ataFactualRules(durationSec float64) string {
+	budget := AtaWordBudget(durationSec)
+	return fmt.Sprintf(`
+
+REGRAS FACTUAIS OBRIGATÓRIAS (Spec 010 — máxima precisão, zero omissão e zero vazamento de descartados):
+1. Orçamento dinâmico de tamanho: use até ~%d palavras (para reuniões longas/densas, NUNCA corte compromisso válido, bug, decisão, item descartado ou alerta crítico para caber em um limite arbitrário).
+2. Bloqueio rígido de encerrados/descartados: item descartado, revertido, recusado, sem aceite ou já validado/corrigido NUNCA entra em "Próximos passos", "Tarefas" nem "Em aberto" — registre-o exclusivamente em "Descartado / Resolvido na reunião".
+3. Taxonomia explícita: classifique cada item operacional com um tipo claro (Bug, Pedido aceito, Pedido recusado, Pedido sem decisão, Dúvida, Validação, Decisão, Restrição/Alerta ou Pendência anterior).
+4. "Onde" estruturado: sempre que dito ou visto na tela, indique Portal/Sistema · Ambiente (homologação/produção) · Empresa/Cliente · Tela/Campo.
+5. Bugs acionáveis: registre Obtido, Esperado (se dito), Condição/Passos, números literais e vínculo com item relacionado quando houver.
+6. Anti-alucinação matemática: contas confirmadas na fala entram como fato; qualquer hipótese aritmética inferida e NÃO confirmada na reunião só pode aparecer separada e prefixada exatamente por "[Hipótese de cálculo — não confirmada na reunião]".
+7. Donos por evidência: use evidência de quem falou/respondeu ao nome; se o rótulo da chamada for compartilhado ou houver dúvida real, escreva "dono a confirmar".
+8. Atribuição fiel: afirmações de participantes sobre como o sistema funciona entram atribuídas ("Segundo <Nome> [mm:ss]..."), nunca reescritas como fato novo.
+9. Nada sem destino: inclua seções concisas (omitindo apenas quando vazias) para "Restrições e alertas" (ex.: avisar antes de mudanças visuais, elogios que protegem telas), "Pedidos sem decisão / Soltos" e "Pendências de reuniões anteriores".`, budget)
+}
+
+func harmonizeAtaPromptForDuration(prompt string, usePlayMarker bool, durationSec float64) string {
+	budget := AtaWordBudget(durationSec)
+	out := strings.ReplaceAll(prompt, "até umas 450 palavras", fmt.Sprintf("até %d palavras", budget))
 	out = strings.ReplaceAll(
 		out,
 		`Nunca escreva "Você" nem "Falante N".`,
@@ -93,15 +110,27 @@ func harmonizeAtaPrompt(prompt string, usePlayMarker bool) string {
 			`depois de 60 minutos, [64:28] (e após 99 minutos, [105:12]).`,
 		)
 	}
-	return out
+	return out + ataFactualRules(durationSec)
+}
+
+func harmonizeAtaPrompt(prompt string, usePlayMarker bool) string {
+	return harmonizeAtaPromptForDuration(prompt, usePlayMarker, 0)
 }
 
 func ataPartSystem(part string) string {
-	return harmonizeAtaPrompt(AtaPrompt("BASE")+"\n\n"+AtaPrompt(partNames[part]), true)
+	return ataPartSystemFor(part, 0)
+}
+
+func ataPartSystemFor(part string, durationSec float64) string {
+	return harmonizeAtaPromptForDuration(AtaPrompt("BASE")+"\n\n"+AtaPrompt(partNames[part]), true, durationSec)
 }
 
 func ataModelSystem(prompt string) string {
-	return harmonizeAtaPrompt(prompt, false)
+	return ataModelSystemFor(prompt, 0)
+}
+
+func ataModelSystemFor(prompt string, durationSec float64) string {
+	return harmonizeAtaPromptForDuration(prompt, false, durationSec)
 }
 
 func ataReviewPrompt() string {
@@ -115,6 +144,11 @@ type AtaAI interface {
 	See(ctx context.Context, images []string, prompt string, max int) (string, error)
 	Models() map[string]string
 	Cost() *float64
+}
+
+// StreamingAtaAI is an optional extension of AtaAI supporting incremental token streaming (Spec 010 US1).
+type StreamingAtaAI interface {
+	StreamText(ctx context.Context, pass, system, user string, o TextOptions, onDelta func(string)) (string, error)
 }
 
 // Json is a loose JSON object as the AI answers it.
@@ -448,6 +482,7 @@ func (m Material) TelaJanelas(moments []float64) string {
 // Context is the context and glossary of the meeting, as each pass reads it.
 type Context struct {
 	Brief         Json
+	Timeline      Json
 	Contexto      string
 	ContextoCurto string
 	Glossario     string
@@ -559,13 +594,114 @@ var ataFinalStateSchema = &transcribe.JSONSchemaSpec{
 			},
 			"nao_ficou_claro":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			"conflitos_com_a_tela": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"encerrados_e_descartados": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"o_que":  map[string]any{"type": "string"},
+						"motivo": map[string]any{"type": "string"},
+						"minuto": map[string]any{"type": "string"},
+					},
+				},
+			},
+			"restricoes_e_alertas": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 		},
 	},
+}
+
+const (
+	longMeetingDurationSec = 25 * 60.0
+	longMeetingRunes       = 25000
+	windowExtractSec       = 18 * 60.0
+	windowOverlapSec       = 2 * 60.0
+	windowExtractConc      = 4
+)
+
+const windowExtractSystem = `Você extrai fatos acionáveis de UMA janela cronológica de uma reunião em português brasileiro.
+Devolva SOMENTE JSON no formato {"itens":[{"minuto":"mm:ss","tipo":"bug|pedido_aceito|pedido_recusado|pedido_sem_decisao|duvida|validacao|decisao|restricao_alerta|pendencia_anterior","resumo":"...","onde":"portal · ambiente · empresa · tela","dono":"nome ou dono a confirmar","prazo":"...","numeros":"...","status":"proposto|aceito|recusado|descartado|validado_ok|sem_decisao|bug_aberto|alerta"}]}.
+Não omita compromissos ("vou", "a gente vai", "tem que"), bugs, números, alertas ("avisar antes") nem reversões/descartes. Seja fiel à fala.`
+
+func extractLongMeetingWindows(ctx context.Context, m Material, ai AtaAI) string {
+	dur := 0.0
+	if n := len(m.Recording.Blocks); n > 0 {
+		dur = m.Recording.Blocks[n-1].End
+	}
+	if dur <= longMeetingDurationSec && len([]rune(m.Falas)) <= longMeetingRunes {
+		return ""
+	}
+	windows := SliceMeetingWindows(m.Recording.Blocks, windowExtractSec, windowOverlapSec)
+	if len(windows) <= 1 {
+		return ""
+	}
+	spkMap := map[string]string{}
+	for _, s := range m.Recording.Speakers {
+		spkMap[s.ID] = s.Name
+	}
+	temp := 0.15
+	results, _ := pool(windows, windowExtractConc, func(w MeetingWindow, _ int) (string, error) {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "JANELA %d (%s a %s):\n", w.Index+1, mmss(w.StartSec), mmss(w.EndSec))
+		for _, b := range w.Blocks {
+			who := spkMap[b.Speaker]
+			if who == "" {
+				who = b.Speaker
+			}
+			fmt.Fprintf(&sb, "[%s] %s: %s\n", mmss(b.Start), who, strings.TrimSpace(b.Text))
+		}
+		ans, err := ai.Text(ctx, "context", windowExtractSystem, sb.String(), TextOptions{
+			Max:         3000,
+			JSON:        true,
+			Temperature: &temp,
+		})
+		if err != nil {
+			return "", nil
+		}
+		obj := JSONIn(ans)
+		if obj == nil {
+			return "", nil
+		}
+		items := listOfJSON(obj["itens"])
+		if len(items) == 0 {
+			return "", nil
+		}
+		var out strings.Builder
+		fmt.Fprintf(&out, "Janela %s–%s:\n", mmss(w.StartSec), mmss(w.EndSec))
+		for _, it := range items {
+			fmt.Fprintf(&out, "- [%s] (%s · %s) %s", oneLine(it["minuto"]), oneLine(it["tipo"]), oneLine(it["status"]), oneLine(it["resumo"]))
+			if onde := oneLine(it["onde"]); onde != "" {
+				out.WriteString(" | Onde: " + onde)
+			}
+			if dono := oneLine(it["dono"]); dono != "" {
+				out.WriteString(" | Dono: " + dono)
+			}
+			if nums := oneLine(it["numeros"]); nums != "" {
+				out.WriteString(" | Números: " + nums)
+			}
+			out.WriteString("\n")
+		}
+		return out.String(), nil
+	})
+	var parts []string
+	for _, r := range results {
+		if strings.TrimSpace(r) != "" {
+			parts = append(parts, strings.TrimSpace(r))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "EXTRATOS CRONOLÓGICOS POR JANELA (cobrem 100% da reunião sem perda no meio):\n" + strings.Join(parts, "\n")
 }
 
 // UnderstandMeeting is the context and glossary pass, with the internal timeline beside it (understandMeeting).
 func UnderstandMeeting(ctx context.Context, m Material, ai AtaAI) (Context, error) {
 	shared := m.SharedContext()
+	spkMap := map[string]string{}
+	for _, s := range m.Recording.Speakers {
+		spkMap[s.ID] = s.Name
+	}
+	triggerIndex := FormatTriggerIndex(ScanMeetingTriggers(m.Recording.Blocks, spkMap))
 	var brief Json
 	var briefErr error
 	var timeline Json
@@ -584,10 +720,19 @@ func UnderstandMeeting(ctx context.Context, m Material, ai AtaAI) (Context, erro
 	}()
 	go func() {
 		defer wg.Done()
+		windowExtracts := extractLongMeetingWindows(ctx, m, ai)
+		extraHints := ""
+		if windowExtracts != "" {
+			extraHints += "\n\n" + windowExtracts
+		}
+		if triggerIndex != "" {
+			extraHints += "\n\n" + triggerIndex
+		}
 		temp := 0.15
+		basePrompt := "Produza o JSON do ESTADO FINAL (linha do tempo interna) desta reunião conforme as instruções. Preencha também encerrados_e_descartados (tudo que foi descartado, revertido, recusado ou já validado como ok — nunca vira tarefa pendente) e restricoes_e_alertas (avisos, elogios que protegem telas e restrições)." + extraHints
 		promptsByAttempt := []string{
-			"Produza o JSON do ESTADO FINAL (linha do tempo interna) desta reunião conforme as instruções.",
-			"A resposta anterior não trouxe um JSON estruturado válido do ESTADO FINAL. Devolva SOMENTE um objeto JSON válido com as chaves esperadas (assuntos, prazos, compromissos, pedidos_sem_aceite, nao_ficou_claro, conflitos_com_a_tela), usando listas vazias [] quando não houver itens.",
+			basePrompt,
+			"A resposta anterior não trouxe um JSON estruturado válido do ESTADO FINAL. Devolva SOMENTE um objeto JSON válido com as chaves esperadas (assuntos, prazos, compromissos, pedidos_sem_aceite, nao_ficou_claro, conflitos_com_a_tela, encerrados_e_descartados, restricoes_e_alertas), usando listas vazias [] quando não houver itens.",
 		}
 		var lastErr error
 		for attempt, prompt := range promptsByAttempt {
@@ -745,6 +890,23 @@ func finalState(timeline Json) string {
 	if items := loose("conflitos_com_a_tela"); len(items) > 0 {
 		parts = append(parts, "Conflitos com a tela: "+strings.Join(items, " | "))
 	}
+	if closed := ExtractClosedItems(timeline); len(closed) > 0 {
+		closedLines := make([]string, 0, len(closed))
+		for _, cl := range closed {
+			entry := cl.Summary
+			if cl.Reason != "" {
+				entry += " (" + cl.Reason + ")"
+			}
+			if cl.Minute != "" {
+				entry += " [" + cl.Minute + "]"
+			}
+			closedLines = append(closedLines, entry)
+		}
+		parts = append(parts, "Encerrados / Descartados / Recusados (NUNCA viram tarefa pendente): "+strings.Join(closedLines, " | "))
+	}
+	if items := loose("restricoes_e_alertas"); len(items) > 0 {
+		parts = append(parts, "Restrições e alertas críticos: "+strings.Join(items, " | "))
+	}
 	return strings.Join(parts, "\n")
 }
 
@@ -845,7 +1007,7 @@ func contextOf(brief Json, m Material, timeline Json) Context {
 		}
 	}
 	general := strings.Join([]string{"CONTEXTO:", "Assunto: " + assunto, contexto, "Pessoas: " + strings.Join(generalPeople, "; "), "GLOSSÁRIO (com o que a transcrição escreveu errado):\n" + strings.Join(glossText, "\n")}, "\n")
-	return Context{Brief: brief, Contexto: withState(full), ContextoCurto: withState(curto), Glossario: strings.Join(glossText, "\n"), ContextoGeral: withState(general)}
+	return Context{Brief: brief, Timeline: timeline, Contexto: withState(full), ContextoCurto: withState(curto), Glossario: strings.Join(glossText, "\n"), ContextoGeral: withState(general)}
 }
 
 // AccentNames puts back the accents of known names ("Natalia Lenza" read on a card becomes "Natália Lenza").

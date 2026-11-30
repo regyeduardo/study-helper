@@ -34,6 +34,7 @@ type accessClaims struct {
 	Status string  `json:"st"`
 	App    bool    `json:"app,omitempty"`
 	Delete *string `json:"del,omitempty"`
+	Gen    uint64  `json:"g,omitempty"`
 	Iat    int64   `json:"iat"`
 	Exp    int64   `json:"exp"`
 }
@@ -43,6 +44,7 @@ type accessTokens struct {
 	key     []byte
 	mu      sync.Mutex
 	changed map[string]time.Time
+	gen     map[string]uint64
 }
 
 func newAccessTokens(tokenKey []byte) *accessTokens {
@@ -54,7 +56,7 @@ func newAccessTokens(tokenKey []byte) *accessTokens {
 	} else {
 		_, _ = rand.Read(key)
 	}
-	return &accessTokens{key: key, changed: map[string]time.Time{}}
+	return &accessTokens{key: key, changed: map[string]time.Time{}, gen: map[string]uint64{}}
 }
 
 func (a *accessTokens) sign(payload string) string {
@@ -64,7 +66,10 @@ func (a *accessTokens) sign(payload string) string {
 }
 
 func (a *accessTokens) make(s *Session, now time.Time) string {
-	claims := accessClaims{Sub: s.User.ID, Device: s.DeviceID, Name: s.Device, Email: s.User.Email, Proven: s.User.EmailVerified, Status: s.User.Status, App: s.User.AppEnabled, Delete: s.User.DeleteAt, Iat: now.Unix(), Exp: now.Add(accessTTL).Unix()}
+	a.mu.Lock()
+	g := a.gen[s.User.ID]
+	a.mu.Unlock()
+	claims := accessClaims{Sub: s.User.ID, Device: s.DeviceID, Name: s.Device, Email: s.User.Email, Proven: s.User.EmailVerified, Status: s.User.Status, App: s.User.AppEnabled, Delete: s.User.DeleteAt, Gen: g, Iat: now.Unix(), Exp: now.Add(accessTTL).Unix()}
 	raw, _ := json.Marshal(claims)
 	payload := base64.RawURLEncoding.EncodeToString(raw)
 	return jwtHeader + "." + payload + "." + a.sign(payload)
@@ -86,9 +91,9 @@ func (a *accessTokens) read(token string, now time.Time) *Session {
 		return nil
 	}
 	a.mu.Lock()
-	changed, ok := a.changed[claims.Sub]
+	curGen := a.gen[claims.Sub]
 	a.mu.Unlock()
-	if ok && claims.Iat <= changed.Unix() {
+	if claims.Gen < curGen {
 		return nil
 	}
 	return &Session{User: User{ID: claims.Sub, Email: claims.Email, EmailVerified: claims.Proven, Status: claims.Status, AppEnabled: claims.App, DeleteAt: claims.Delete}, DeviceID: claims.Device, Device: claims.Name}
@@ -104,15 +109,59 @@ func (a *accessTokens) accountChanged(userID string, now time.Time) {
 		}
 	}
 	a.changed[userID] = now
+	a.gen[userID]++
 }
 
 // accountChanged marks the account as changed for its access tokens (T210).
 func (srv *Server) accountChanged(userID string) { srv.tokens.accountChanged(userID, srv.cfg.Now()) }
 
-// authenticate is the session of the request: by the access token, without the database; otherwise renewed by the session cookie, with
-// a new access token in the answer. Nil: nobody is signed in.
+// authenticate resolves the session of the request (Spec 010 US4):
+// 1. Authorization: Bearer <jwt or deviceToken> (fast-path JWT, else deviceToken renewing JWT in X-Estudo-Access-Token)
+// 2. Scoped query ticket (?ticket=) for /v1/live (30s) and /v1/media/{item}/{media} (15m)
+// 3. Fallback: estudo_access / estudo_session cookies (preserving 100% backward compatibility).
 func (srv *Server) authenticate(w http.ResponseWriter, r *http.Request) (*Session, error) {
 	now := srv.cfg.Now()
+	sameSite := srv.sessionSameSite()
+
+	// 1. Dual auth: Authorization: Bearer <token>
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		tok := strings.TrimSpace(auth[7:])
+		if tok != "" {
+			if session := srv.tokens.read(tok, now); session != nil {
+				return session, nil
+			}
+			session, err := srv.sessionOfToken(tok)
+			if err != nil {
+				return nil, err
+			}
+			if session != nil {
+				fresh := srv.tokens.make(session, now)
+				w.Header().Set("X-Estudo-Access-Token", fresh)
+				http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: fresh, Path: "/", MaxAge: int(accessTTL / time.Second), HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: sameSite})
+				return session, nil
+			}
+			return nil, nil
+		}
+	}
+
+	// 2. Short-lived HMAC ticket for WebSocket (/v1/live) and Media Range streams (/v1/media/{item}/{media})
+	if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+		switch {
+		case r.URL.Path == "/v1/live":
+			if session := srv.verifyLiveTicket(ticket); session != nil {
+				return session, nil
+			}
+		case strings.HasPrefix(r.URL.Path, "/v1/media/"):
+			rest := strings.TrimPrefix(r.URL.Path, "/v1/media/")
+			if itemID, _, ok := strings.Cut(rest, "/"); ok && itemID != "" {
+				if session := srv.verifyMediaTicket(ticket, itemID); session != nil {
+					return session, nil
+				}
+			}
+		}
+	}
+
+	// 3. Existing cookie fast-path & session renewal
 	if cookie, err := r.Cookie(accessCookie); err == nil {
 		if session := srv.tokens.read(cookie.Value, now); session != nil {
 			return session, nil
@@ -122,11 +171,11 @@ func (srv *Server) authenticate(w http.ResponseWriter, r *http.Request) (*Sessio
 	if err != nil || session == nil {
 		if err == nil {
 			if _, had := r.Cookie(accessCookie); had == nil {
-				http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
+				http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: sameSite})
 			}
 		}
 		return session, err
 	}
-	http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: srv.tokens.make(session, now), Path: "/", MaxAge: int(accessTTL / time.Second), HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: srv.tokens.make(session, now), Path: "/", MaxAge: int(accessTTL / time.Second), HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: sameSite})
 	return session, nil
 }

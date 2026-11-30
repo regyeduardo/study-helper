@@ -55,17 +55,15 @@ func scanUser(row interface{ Scan(...any) error }, extra ...any) (User, error) {
 	return user, nil
 }
 
-// sessionOf finds the account of the session cookie: only a device that did not sign out and is within its 180 days. A device seen
-// again on another day keeps its 180 days from that day.
-func (srv *Server) sessionOf(r *http.Request) (*Session, error) {
-	cookie, err := r.Cookie(sessionCookie)
-	if err != nil || cookie.Value == "" {
+// sessionOfToken resolves an active session from a raw session token (cookie or Bearer deviceToken).
+func (srv *Server) sessionOfToken(token string) (*Session, error) {
+	if strings.TrimSpace(token) == "" {
 		return nil, nil
 	}
 	now := srv.cfg.Now().UTC()
 	var session Session
 	var seen string
-	user, err := scanUser(srv.read.QueryRow(`SELECT `+userColumns+`, d.id, COALESCE(d.name, ''), d.seen_at FROM devices d JOIN user u ON u.id = d.user_id WHERE d.session_hash = ? AND d.signed_out_at IS NULL AND d.expires_at > ?`, sha256Hex(cookie.Value), stamp(now)), &session.DeviceID, &session.Device, &seen)
+	user, err := scanUser(srv.read.QueryRow(`SELECT `+userColumns+`, d.id, COALESCE(d.name, ''), d.seen_at FROM devices d JOIN user u ON u.id = d.user_id WHERE d.session_hash = ? AND d.signed_out_at IS NULL AND d.expires_at > ?`, sha256Hex(token), stamp(now)), &session.DeviceID, &session.Device, &seen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -79,15 +77,32 @@ func (srv *Server) sessionOf(r *http.Request) (*Session, error) {
 	return &session, nil
 }
 
-// startSession makes a device for the account and gives the browser its cookie; only the hash of the cookie is kept.
-func (srv *Server) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
+// sessionOf finds the account of the session cookie: only a device that did not sign out and is within its 180 days. A device seen
+// again on another day keeps its 180 days from that day.
+func (srv *Server) sessionOf(r *http.Request) (*Session, error) {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil || cookie.Value == "" {
+		return nil, nil
+	}
+	return srv.sessionOfToken(cookie.Value)
+}
+
+// startSessionReturningToken creates a device session, sets the cookie, and returns deviceID + raw token for #auth_code exchange.
+func (srv *Server) startSessionReturningToken(w http.ResponseWriter, r *http.Request, userID string) (string, string, error) {
+	deviceID := newID()
 	token := randomToken(32)
 	now := srv.cfg.Now().UTC()
-	if _, err := srv.db.Exec(`INSERT INTO devices (id, user_id, session_hash, name, created_at, seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, newID(), userID, sha256Hex(token), deviceName(r.UserAgent()), stamp(now), stamp(now), stamp(now.Add(sessionDays*24*time.Hour))); err != nil {
-		return err
+	if _, err := srv.db.Exec(`INSERT INTO devices (id, user_id, session_hash, name, created_at, seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, deviceID, userID, sha256Hex(token), deviceName(r.UserAgent()), stamp(now), stamp(now), stamp(now.Add(sessionDays*24*time.Hour))); err != nil {
+		return "", "", err
 	}
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", MaxAge: sessionDays * 24 * 3600, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
-	return nil
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: token, Path: "/", MaxAge: sessionDays * 24 * 3600, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: srv.sessionSameSite()})
+	return deviceID, token, nil
+}
+
+// startSession makes a device for the account and gives the browser its cookie; only the hash of the cookie is kept.
+func (srv *Server) startSession(w http.ResponseWriter, r *http.Request, userID string) error {
+	_, _, err := srv.startSessionReturningToken(w, r, userID)
+	return err
 }
 
 func (srv *Server) logout(w http.ResponseWriter, _ *http.Request, s *Session) {
@@ -96,8 +111,9 @@ func (srv *Server) logout(w http.ResponseWriter, _ *http.Request, s *Session) {
 		return
 	}
 	srv.accountChanged(s.User.ID)
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
-	http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: http.SameSiteLaxMode})
+	sameSite := srv.sessionSameSite()
+	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: sameSite})
+	http.SetCookie(w, &http.Cookie{Name: accessCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: srv.cfg.SecureCookies, SameSite: sameSite})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

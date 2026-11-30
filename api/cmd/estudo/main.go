@@ -17,6 +17,7 @@ import (
 	"github.com/regyeduardo/study-helper/api/internal/blobs"
 	"github.com/regyeduardo/study-helper/api/internal/seedcli"
 	"github.com/regyeduardo/study-helper/api/internal/server"
+	"github.com/regyeduardo/study-helper/api/internal/sources"
 	"github.com/regyeduardo/study-helper/api/internal/store"
 )
 
@@ -64,6 +65,7 @@ func main() {
 		Blobs:         storage,
 		ReadDB:        readDB,
 		AI:            aiConfig(),
+		Sources:       sourcesConfig(),
 		// spec 007/008: jobs run natively in Go (zero Chromium, zero Node)
 		Generators:      generators("ESTUDO_GERADORES"),
 		MediaGenerators: generators("ESTUDO_GERADORES_MIDIA"),
@@ -170,4 +172,16 @@ func generators(name string) int {
 		return value
 	}
 	return 0
+}
+
+// sourcesConfig wires optional multi-provider YouTube caption env vars (Spec 010).
+func sourcesConfig() sources.Config {
+	legacy := strings.ToLower(env("ESTUDO_YT_LEGACY_FALLBACK", "true")) != "false"
+	return sources.Config{
+		SupadataAPIKey:   strings.TrimSpace(os.Getenv("SUPADATA_API_KEY")),
+		TranscriptAPIKey: strings.TrimSpace(os.Getenv("TRANSCRIPTAPI_KEY")),
+		ProxyURL:         strings.TrimSpace(os.Getenv("ESTUDO_YT_PROXY_URL")),
+		YtDlpPath:        strings.TrimSpace(os.Getenv("ESTUDO_YTDLP_PATH")),
+		LegacyFallback:   &legacy,
+	}
 }

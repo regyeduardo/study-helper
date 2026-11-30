@@ -829,6 +829,21 @@ textarea.input{resize:vertical;min-height:62px}
 .welcome{max-width:520px;margin:auto;display:grid;gap:14px;padding:32px 20px;text-align:center;justify-items:center}
 .welcome h1{margin:0;font-size:24px;font-weight:600}
 .reader-live{border:1px dashed var(--border);border-radius:10px;padding:10px 12px;font-size:13px;color:var(--fg-muted);display:flex;gap:8px;align-items:center;margin-bottom:16px}
+.yt-ext-card{padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-subtle);display:grid;gap:8px}
+.yt-ext-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.yt-ext-badge{display:inline-flex;align-items:center;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:500;border:1px solid var(--border);color:var(--fg-muted);background:var(--bg)}
+.yt-ext-badge.ok{border-color:var(--ok);color:var(--ok)}
+.yt-ext-desc{margin:0;font-size:13px;line-height:1.45}
+.yt-ext-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.yt-ext-steps{font-size:12.5px;color:var(--fg-muted)}
+.yt-ext-steps summary{cursor:pointer;font-weight:500;color:var(--fg);padding:4px 0}
+.yt-ext-steps ol{margin:6px 0 0;padding-left:18px;display:grid;gap:4px;line-height:1.45}
+.yt-fallback-modal{max-width:480px}
+.yt-fallback-url{font-size:12.5px;overflow-wrap:anywhere;margin:8px 0 4px}
+.yt-fallback-note{font-size:13.5px;margin:0 0 12px}
+.yt-fallback-actions{display:grid;gap:8px}
+.yt-fallback-actions .btn{justify-content:center;min-height:40px}
+.yt-fallback-paste-btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
 .limit-block{display:grid;gap:8px}
 .kvedit{display:grid;gap:8px}
 .q .expl{font-size:13px;color:var(--fg-muted);border-left:3px solid var(--border);padding-left:10px}

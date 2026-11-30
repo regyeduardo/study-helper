@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { Settings } from '@/types/domain'
 import { AccountSpace } from '@/components/dialogs/AccountSpace'
@@ -36,6 +36,37 @@ const MB = 1024 * 1024
 function LinksTab() {
   const settings = useLibraryStore(state => state.index.settings)
   const updateSettings = useLibraryStore(state => state.updateSettings)
+  const [ext, setExt] = useState<{ installed: boolean; version?: string; checking: boolean }>({ installed: false, checking: true })
+  const [mobile, setMobile] = useState(false)
+  const mountedRef = useRef(true)
+
+  const checkExt = () => {
+    if (!mountedRef.current || typeof window === 'undefined') return
+    setExt(prev => ({ ...prev, checking: true }))
+    void import('@/lib/youtube/extension-bridge')
+      .then(async ({ detectYoutubeExtension, isMobileDevice }) => {
+        if (!mountedRef.current || typeof window === 'undefined') return
+        setMobile(isMobileDevice())
+        const res = await detectYoutubeExtension(700)
+        if (!mountedRef.current || typeof window === 'undefined') return
+        setExt({ installed: res.installed, version: res.version, checking: false })
+      })
+      .catch(() => {
+        if (!mountedRef.current || typeof window === 'undefined') return
+        setExt({ installed: false, checking: false })
+      })
+  }
+
+  useEffect(() => {
+    mountedRef.current = true
+    checkExt()
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const downloadHref = `${import.meta.env.BASE_URL ?? '/'}downloads/estudo-youtube-extensao.zip`
+
   return (
     <>
       <div className="field">
@@ -44,9 +75,9 @@ function LinksTab() {
           <button className="opt" role="radio" aria-checked={settings.youtube.reader === 'youtube-transcript'} onClick={() => void updateSettings({ youtube: { ...settings.youtube, reader: 'youtube-transcript' } })}>
             <span className="radio" />
             <span>
-              <b>youtube-transcript.ai</b>
+              <b>Legendas automáticas (recomendado)</b>
               <span>
-                Sem chave. Pega a legenda do vídeo. <span className="lim">Uso justo, sem garantia: pode ficar lento ou fora do ar.</span>
+                Usa cache do app, extensão do navegador (se instalada) e múltiplas rotas de legenda no servidor sem depender de um único site.
               </span>
             </span>
           </button>
@@ -67,6 +98,46 @@ function LinksTab() {
           <input className="input" id="gemini-key" type="password" autoComplete="off" value={settings.youtube.geminiApiKey} onChange={event => void updateSettings({ youtube: { ...settings.youtube, geminiApiKey: event.target.value } })} />
         </div>
       )}
+
+      <div className="field yt-ext-card">
+        <div className="yt-ext-head">
+          <span className="lab">Extensão do navegador para YouTube</span>
+          {!mobile && (
+            <span className={`yt-ext-badge ${ext.installed ? 'ok' : ''}`} role="status">
+              {ext.checking ? 'Verificando…' : ext.installed ? `Conectada (v${ext.version ?? '1.0.0'})` : 'Não instalada neste navegador'}
+            </span>
+          )}
+        </div>
+        {mobile ? (
+          <p className="muted yt-ext-desc">
+            Opcional apenas no computador — no celular o servidor busca as legendas automaticamente (e usa seu computador conectado se estiver aberto).
+          </p>
+        ) : (
+          <>
+            <p className="muted yt-ext-desc">
+              Busca legendas silenciosamente pelo seu navegador (sem abrir abas e sem permissões invasivas), inclusive para pedidos feitos pelo celular quando o computador estiver aberto.
+            </p>
+            <div className="yt-ext-actions">
+              <a className="btn primary" href={downloadHref} download="estudo-youtube-extensao.zip">
+                <Icon name="download" />
+                Baixar extensão (.zip)
+              </a>
+              <button type="button" className="btn" onClick={checkExt} disabled={ext.checking}>
+                Verificar novamente
+              </button>
+            </div>
+            <details className="yt-ext-steps">
+              <summary>Como instalar em 3 passos (fora da loja do navegador)</summary>
+              <ol>
+                <li>Baixe e descompacte o arquivo <code>estudo-youtube-extensao.zip</code> em uma pasta fixa.</li>
+                <li>No Chrome, Edge ou Brave, abra <code>chrome://extensions</code>, ative o <b>Modo do desenvolvedor</b> e clique em <b>Carregar sem compactação</b> selecionando a pasta descompactada.</li>
+                <li>No Firefox, abra <code>about:debugging#/runtime/this-firefox</code> e clique em <b>Carregar extensão temporária</b> apontando para <code>manifest.json</code>. Depois recarregue esta página.</li>
+              </ol>
+            </details>
+          </>
+        )}
+      </div>
+
       <div className="banner info">
         <Icon name="info" />
         <span>Link de site é lido pelo Jina Reader (grátis, 20 pedidos por minuto).</span>

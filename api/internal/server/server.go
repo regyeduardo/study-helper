@@ -122,6 +122,8 @@ type Server struct {
 	metrics        *MetricsRecorder
 	aiChoiceRaw    string
 	aiChoiceCached *aiChoice
+	// Spec 010 US3: in-flight YouTube caption delegation waiters
+	ytDelegates *ytDelegateHub
 }
 
 func New(db *sql.DB, cfg Config) *Server {
@@ -138,7 +140,7 @@ func New(db *sql.DB, cfg Config) *Server {
 	if cfg.Blobs != nil {
 		cfg.Blobs = timedBlobs{inner: cfg.Blobs}
 	}
-	srv := &Server{db: db, read: db, cfg: cfg, keys: &jwksCache{}, live: newHub(), jobs: newJobsState(), thumbsGate: newThumbsGate(), screenIndexes: newScreenIndexState(), tokens: newAccessTokens(cfg.TokenKey)}
+	srv := &Server{db: db, read: db, cfg: cfg, keys: &jwksCache{}, live: newHub(), jobs: newJobsState(), thumbsGate: newThumbsGate(), screenIndexes: newScreenIndexState(), tokens: newAccessTokens(cfg.TokenKey), ytDelegates: newYTDelegateHub()}
 	srv.aiHTTP = &http.Client{
 		Transport: &http.Transport{
 			MaxIdleConns:        128,
@@ -195,6 +197,9 @@ func (srv *Server) Handler() http.Handler {
 	route("POST /v1/auth/logout", signedIn, true, srv.logout)
 	route("GET /v1/auth/google/start", public, false, srv.googleStart)
 	route("GET /v1/auth/google/callback", public, false, srv.googleCallback)
+	route("POST /v1/auth/exchange", public, false, srv.handleAuthExchange)
+	route("POST /v1/live/ticket", signedIn, false, srv.handleLiveTicket)
+	route("POST /v1/media/{id}/ticket", appOn, false, srv.handleMediaTicket)
 	route("POST /v1/auth/google/token", public, false, srv.googleToken)
 	route("POST /v1/code/use", signedIn, false, srv.useCode)
 	route("POST /v1/structure", signedIn, false, srv.setStructure)
@@ -216,6 +221,7 @@ func (srv *Server) Handler() http.Handler {
 	route("POST /v1/notes/{id}/tutor", appOn, false, srv.tutorChat)
 	route("POST /v1/notes/{id}/map-chat", appOn, false, srv.mapChat)
 	route("GET /v1/notes/{id}/stream", appOn, false, srv.getNoteStream)
+	route("POST /v1/sources/youtube/delegate/{reqId}", signedIn, false, srv.handleYoutubeDelegateReply)
 	// spec 004: the languages mode, only with the structure on
 	route("GET /v1/languages", appOn, false, srv.listLanguages)
 	route("POST /v1/languages", appOn, false, srv.addLanguage)
@@ -298,10 +304,10 @@ func (srv *Server) cors(next http.Handler) http.Handler {
 			h.Set("Access-Control-Allow-Credentials", "true")
 			h.Add("Vary", "Origin")
 			// the app saves a note's parts with If-Match / If-None-Match and reads the new version from ETag
-			h.Set("Access-Control-Expose-Headers", "ETag")
+			h.Set("Access-Control-Expose-Headers", "ETag, X-Estudo-Access-Token")
 			if r.Method == http.MethodOptions {
 				h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
-				h.Set("Access-Control-Allow-Headers", "Content-Type, X-Estudo, If-Match, If-None-Match")
+				h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Estudo, If-Match, If-None-Match")
 				// the app's AI (spec 006) sends the provider's own headers; the keys among them are dropped before the provider
 				if strings.HasPrefix(r.URL.Path, "/v1/ai/") {
 					if asked := r.Header.Get("Access-Control-Request-Headers"); asked != "" {

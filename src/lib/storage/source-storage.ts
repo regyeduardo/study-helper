@@ -174,13 +174,28 @@ interface Streams {
 export async function storedStream(origin: SourceMeta, repo: Repository, fileId?: string): Promise<string | null> {
   const ref = origin.storage === 'drive' && !origin.removedAt ? origin.storedFileId : undefined
   if (!ref) return null
-  // Spec 008 (FR-019): with app structure on, Drive media streams via Go (/v1/media/{item}/{media}), never via media-stream-sw calling Google.
+  // Spec 008 (FR-019) & Spec 010 (FR-017): with app structure on, stream via Go (/v1/media/{item}/{media}),
+  // appending a short-lived scoped ticket when using Bearer auth (iOS Safari ITP) so AVPlayer streams Range cleanly.
   if (useLibraryStore.getState().appOn && !ref.startsWith('app:') && fileId) {
     const { mediaUrl } = await import('@/controllers/library-api.controller')
-    return mediaUrl(fileId, ref.replace(/^drive:/, ''))
+    let url = mediaUrl(fileId, ref.replace(/^drive:/, ''))
+    const { getBearerToken, requestMediaTicket } = await import('@/controllers/api.controller')
+    if (getBearerToken()) {
+      const t = await requestMediaTicket(fileId).catch(() => null)
+      if (t?.ticket) url += `${url.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(t.ticket)}`
+    }
+    return url
   }
   const side = repo instanceof CombinedRepository ? (ref.startsWith('app:') ? repo.app : repo.drive) : repo
-  return side && 'streamSource' in side ? (side as Repository & Streams).streamSource(ref) : null
+  let url = side && 'streamSource' in side ? await (side as Repository & Streams).streamSource(ref) : null
+  if (url && fileId && url.includes('/v1/media/')) {
+    const { getBearerToken, requestMediaTicket } = await import('@/controllers/api.controller')
+    if (getBearerToken()) {
+      const t = await requestMediaTicket(fileId).catch(() => null)
+      if (t?.ticket) url += `${url.includes('?') ? '&' : '?'}ticket=${encodeURIComponent(t.ticket)}`
+    }
+  }
+  return url
 }
 
 export async function downloadStoredSource(origin: SourceMeta, repo: Repository): Promise<Blob | string> {

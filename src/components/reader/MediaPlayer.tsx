@@ -6,6 +6,7 @@ import { blocking } from '@/lib/blocking'
 import { readLocalMedia } from '@/lib/recording/media-library'
 import { sharedMediaState } from '@/lib/share'
 import { downloadStoredSource, sourceExpired, storedStream } from '@/lib/storage/source-storage'
+import { isIosBrowser } from '@/controllers/google-redirect.controller'
 import { clockTime } from '@/lib/transcription/export'
 import { useLibraryStore } from '@/stores/library'
 import { useUiStore } from '@/stores/ui'
@@ -33,15 +34,31 @@ const MEDIA_FAILURES: Record<number, string> = {
 }
 const MB = 1024 * 1024
 
-/** Plays from a second; a player that failed to load (Chrome, while the app opens) is loaded again first. */
+/** Plays from a second; waits for loadedmetadata on iOS Safari / loading streams when readyState < 1 (HAVE_METADATA) or after an error (FR-017). */
 export function playAt(element: HTMLMediaElement, seconds: number): void {
   const go = () => {
-    element.currentTime = seconds
+    try {
+      element.currentTime = seconds
+    } catch {
+      element.addEventListener('loadedmetadata', () => {
+        element.currentTime = seconds
+        void Promise.resolve(element.play()).catch(() => undefined)
+      }, { once: true })
+      return
+    }
     void Promise.resolve(element.play()).catch(() => undefined)
   }
-  if (!element.error) return go()
-  element.addEventListener('loadedmetadata', go, { once: true })
-  element.load()
+  if (element.error) {
+    element.addEventListener('loadedmetadata', go, { once: true })
+    element.load()
+    return
+  }
+  const waitingMetadata = typeof element.readyState === 'number' && element.readyState < 1 && (isIosBrowser() || element.networkState === 2)
+  if (waitingMetadata) {
+    element.addEventListener('loadedmetadata', go, { once: true })
+    return
+  }
+  go()
 }
 
 const nothing = async () => undefined
@@ -63,7 +80,7 @@ export function useMeetingMedia(meta: FileMeta | null): MeetingMedia {
   // the address to stream the kept media from (null: none, it is downloaded whole), asked while rendering: a screen that asks for the
   // media in its first effect (the transcription's tabs) runs before this hook's effects, and must wait for it too
   const sharing = Boolean(sharedItem)
-  const stream = useMemo(() => (!sharing && !local && storedRef && origin && repo ? storedStream(origin, repo).catch(() => null) : null), [fileId, storedName, storedRef, repo, sharing])
+  const stream = useMemo(() => (!sharing && !local && storedRef && origin && repo ? storedStream(origin, repo, fileId ?? undefined).catch(() => null) : null), [fileId, storedName, storedRef, repo, sharing])
 
   const show = useCallback((source: Blob | string) => {
     if (made.current) URL.revokeObjectURL(made.current)

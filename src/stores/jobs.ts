@@ -196,11 +196,36 @@ export interface CourseProposal {
   resolved: ResolvedInput
 }
 
+export interface LiveStreamMeta {
+  kind?: string
+  phase?: string
+  doneParts?: number
+  totalParts?: number
+}
+
+export interface LiveTranscriptSnapshot {
+  phase: string
+  doneParts: number
+  totalParts: number
+  speakers: Record<string, { id: string; name: string }>
+  blocks: { speaker: string; start: number; end: number; text: string }[]
+}
+
+export interface StreamEndedInfo {
+  status: 'failed' | 'cancelled'
+  reason?: string
+  partial?: string
+}
+
 interface JobsState {
   jobs: Job[]
   live: Record<string, string>
-  /** Spec 009 (FR-012): monotonic sequence per fileId for idempotent progressive streaming. */
+  liveMeta: Record<string, LiveStreamMeta>
+  /** Spec 009 (FR-012) & Spec 010 (US1): monotonic sequence per fileId for idempotent progressive streaming. */
   liveSeq: Record<string, { jobId: string; seq: number }>
+  liveTranscript: Record<string, LiveTranscriptSnapshot>
+  liveTranscriptSeq: Record<string, { jobId: string; seq: number }>
+  streamEnded: Record<string, StreamEndedInfo>
   proposals: CourseProposal[]
   /** `retry`: the window as it was filled in, kept on the job for "Tentar de novo". */
   startNewContent(request: NewContentRequest, onJob?: (jobId: string) => void, retry?: Overlay): Promise<string | null>
@@ -239,9 +264,12 @@ interface JobsState {
   generateArtifact(request: ArtifactRequest): Promise<Artifact>
   cancel(jobId: string): void
   dismiss(jobId: string): void
-  /** Spec 009 (FR-012): idempotent progressive markdown stream updates from /v1/live or /v1/notes/{id}/stream. */
-  setLiveStream(fileId: string, jobId: string, seq: number, markdown: string): void
-  endLiveStream(fileId: string, jobId?: string): void
+  /** Spec 009 (FR-012) & Spec 010 (US1): idempotent progressive markdown & transcript stream updates. */
+  setLiveStream(fileId: string, jobId: string, seq: number, markdown: string, meta?: LiveStreamMeta): void
+  endLiveStream(fileId: string, jobId?: string, status?: 'done' | 'failed' | 'cancelled', reason?: string): void
+  setLiveTranscript(fileId: string, jobId: string, seq: number, snap: LiveTranscriptSnapshot): void
+  endLiveTranscript(fileId: string, jobId?: string, status?: 'done' | 'failed' | 'cancelled', reason?: string): void
+  clearStreamEnded(fileId: string): void
   /** fileId: the note the task is about (a failure shows on it). */
   trackTask(title: string, fileId?: string | null): TrackedTask
 }
@@ -1062,7 +1090,11 @@ export const useJobsStore = create<JobsState>((set, get) => {
   return {
     jobs: [],
     live: {},
+    liveMeta: {},
     liveSeq: {},
+    liveTranscript: {},
+    liveTranscriptSeq: {},
+    streamEnded: {},
     proposals: [],
 
     startNewContent: async (asked, onJob, retry) => {
@@ -1812,26 +1844,76 @@ export const useJobsStore = create<JobsState>((set, get) => {
 
     dismiss: jobId => set(state => ({ jobs: state.jobs.filter(job => job.id !== jobId) })),
 
-    setLiveStream: (fileId, jobId, seq, markdown) =>
+    setLiveStream: (fileId, jobId, seq, markdown, meta) =>
       set(state => {
         const prev = state.liveSeq[fileId]
         if (prev && prev.jobId === jobId && seq <= prev.seq) return state
+        const streamEnded = { ...state.streamEnded }
+        delete streamEnded[fileId]
         return {
           live: { ...state.live, [fileId]: markdown },
+          liveMeta: meta ? { ...state.liveMeta, [fileId]: meta } : state.liveMeta,
           liveSeq: { ...state.liveSeq, [fileId]: { jobId, seq } },
+          streamEnded,
         }
       }),
 
-    endLiveStream: (fileId, jobId) =>
+    endLiveStream: (fileId, jobId, status, reason) =>
       set(state => {
         const prev = state.liveSeq[fileId]
         if (jobId && prev && prev.jobId && prev.jobId !== jobId) return state
-        if (!(fileId in state.live) && !(fileId in state.liveSeq)) return state
+        const hadPartial = state.live[fileId]
         const live = { ...state.live }
+        const liveMeta = { ...state.liveMeta }
         const liveSeq = { ...state.liveSeq }
+        const streamEnded = { ...state.streamEnded }
         delete live[fileId]
+        delete liveMeta[fileId]
         delete liveSeq[fileId]
-        return { live, liveSeq }
+        if (status === 'failed' || status === 'cancelled') {
+          streamEnded[fileId] = { status, reason, partial: hadPartial }
+        } else {
+          delete streamEnded[fileId]
+        }
+        return { live, liveMeta, liveSeq, streamEnded }
+      }),
+
+    setLiveTranscript: (fileId, jobId, seq, snap) =>
+      set(state => {
+        const prev = state.liveTranscriptSeq[fileId]
+        if (prev && prev.jobId === jobId && seq <= prev.seq) return state
+        const streamEnded = { ...state.streamEnded }
+        delete streamEnded[fileId]
+        return {
+          liveTranscript: { ...state.liveTranscript, [fileId]: snap },
+          liveTranscriptSeq: { ...state.liveTranscriptSeq, [fileId]: { jobId, seq } },
+          streamEnded,
+        }
+      }),
+
+    endLiveTranscript: (fileId, jobId, status, reason) =>
+      set(state => {
+        const prev = state.liveTranscriptSeq[fileId]
+        if (jobId && prev && prev.jobId && prev.jobId !== jobId) return state
+        const liveTranscript = { ...state.liveTranscript }
+        const liveTranscriptSeq = { ...state.liveTranscriptSeq }
+        const streamEnded = { ...state.streamEnded }
+        delete liveTranscript[fileId]
+        delete liveTranscriptSeq[fileId]
+        if (status === 'failed' || status === 'cancelled') {
+          streamEnded[fileId] = { status, reason }
+        } else {
+          delete streamEnded[fileId]
+        }
+        return { liveTranscript, liveTranscriptSeq, streamEnded }
+      }),
+
+    clearStreamEnded: fileId =>
+      set(state => {
+        if (!(fileId in state.streamEnded)) return state
+        const streamEnded = { ...state.streamEnded }
+        delete streamEnded[fileId]
+        return { streamEnded }
       }),
   }
 })

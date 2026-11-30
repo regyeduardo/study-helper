@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// hierarchy_backups: spec 005 (migration 0003); migration_backups: spec 008 (migration 0008); generation_metrics: spec 009 (migration 0009)
-var tables = []string{"ai_usage", "app_settings", "auth_google", "devices", "generation_metrics", "hierarchy_backups", "jobs", "lang_answers", "lang_card_items", "lang_card_schedule", "lang_cards", "lang_equivalences", "lang_item_needs", "lang_items", "lang_languages", "lang_progress", "lang_text_cards", "lang_text_items", "lang_texts", "library_index", "library_items", "migration_backups", "orphans", "promo_code_uses", "promo_codes", "schema_migrations", "shared_links", "shared_links_used", "upload_parts", "uploads", "user"}
+// hierarchy_backups: spec 005 (migration 0003); migration_backups: spec 008 (migration 0008); generation_metrics: spec 009 (migration 0009); auth_exchange_codes/oauth_states/youtube_transcript_cache: spec 010 (migration 0010)
+var tables = []string{"ai_usage", "app_settings", "auth_exchange_codes", "auth_google", "devices", "generation_metrics", "hierarchy_backups", "jobs", "lang_answers", "lang_card_items", "lang_card_schedule", "lang_cards", "lang_equivalences", "lang_item_needs", "lang_items", "lang_languages", "lang_progress", "lang_text_cards", "lang_text_items", "lang_texts", "library_index", "library_items", "migration_backups", "oauth_states", "orphans", "promo_code_uses", "promo_codes", "schema_migrations", "shared_links", "shared_links_used", "upload_parts", "uploads", "user", "youtube_transcript_cache"}
 
 func list(t *testing.T, path string) []string {
 	t.Helper()

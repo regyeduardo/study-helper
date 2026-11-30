@@ -84,12 +84,30 @@ export async function resolveInput(input: ContentInput, settings: Settings, prom
 
   if (input.kind === 'link') {
     const url = input.url.trim()
-    if (youtubeId(url)) {
+    const ytId = youtubeId(url)
+    if (ytId) {
       progress('Lendo a legenda do vídeo')
-      const fetched =
-        settings.youtube.reader === 'gemini'
-          ? await fetchYoutubeWithGeminiController(url, settings.youtube.geminiApiKey, signal)
-          : await fetchYoutubeTranscriptController(url, settings.transcription.language, signal)
+      let fetched: { title: string; content: string } | null = null
+      if (settings.youtube.reader !== 'gemini') {
+        try {
+          const { detectYoutubeExtension, fetchCaptionViaExtension } = await import('@/lib/youtube/extension-bridge')
+          const ext = await detectYoutubeExtension(400)
+          if (ext.installed) {
+            const extRes = await fetchCaptionViaExtension(ytId, settings.transcription.language, 11000)
+            if (extRes.ok && extRes.content.trim()) {
+              fetched = { title: extRes.title || 'Vídeo do YouTube', content: extRes.content }
+            }
+          }
+        } catch {
+          // Fall through seamlessly to default controller
+        }
+      }
+      if (!fetched) {
+        fetched =
+          settings.youtube.reader === 'gemini'
+            ? await fetchYoutubeWithGeminiController(url, settings.youtube.geminiApiKey, signal)
+            : await fetchYoutubeTranscriptController(url, settings.transcription.language, signal)
+      }
       return {
         content: `# ${fetched.title}\n\n${fetched.content}`,
         title: fetched.title,

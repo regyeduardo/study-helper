@@ -45,11 +45,48 @@ func ExamDiagnosis(ctx context.Context, ask Chat, noteContent string, answers an
 	return strings.TrimSpace(raw), nil
 }
 
+// GapQuestionDetail carries a wrong exam question with chosen answer, answer key, and rationale (Spec 010 FR-029).
+type GapQuestionDetail struct {
+	Question    string `json:"question"`
+	Chosen      string `json:"chosen"`
+	Correct     string `json:"correct"`
+	Explanation string `json:"explanation"`
+}
+
 // ExplainGaps writes a clear markdown explanation focusing on the identified knowledge gaps (FR-012).
 func ExplainGaps(ctx context.Context, ask Chat, noteContent string, gaps []string) (string, error) {
-	system := "Escreva uma explicação clara e estruturada em Markdown (português brasileiro) cobrindo especificamente as lacunas indicadas."
-	user := fmt.Sprintf("Lacunas:\n- %s\n\nConteúdo base:\n%s", strings.Join(gaps, "\n- "), head(noteContent, 24000))
-	raw, err := ask(ctx, user, system, 0)
+	return ExplainGapsDetailed(ctx, ask, noteContent, gaps, nil)
+}
+
+// ExplainGapsDetailed writes a grounded markdown explanation linking wrong questions, chosen answers,
+// answer keys, and the exact matching passages from the source material (Spec 010 FR-029).
+func ExplainGapsDetailed(ctx context.Context, ask Chat, noteContent string, gaps []string, details []GapQuestionDetail) (string, error) {
+	system := "Escreva uma explicação clara, profunda e estruturada em Markdown (português brasileiro) cobrindo especificamente as lacunas indicadas e os erros cometidos na prova. Preserve literalmente os números, termos técnicos e regras do material base; se criar um exemplo didático novo, sinalize explicitamente com \"Exemplo ilustrativo:\"."
+	var b strings.Builder
+	if len(gaps) > 0 {
+		b.WriteString("Lacunas identificadas:\n- ")
+		b.WriteString(strings.Join(gaps, "\n- "))
+		b.WriteString("\n\n")
+	}
+	if len(details) > 0 {
+		b.WriteString("Questões erradas na prova (analise o porquê do erro e conecte ao material base):\n")
+		for i, d := range details {
+			fmt.Fprintf(&b, "%d. Pergunta: %s\n", i+1, strings.TrimSpace(d.Question))
+			if strings.TrimSpace(d.Chosen) != "" {
+				fmt.Fprintf(&b, "   - Resposta escolhida: %s\n", strings.TrimSpace(d.Chosen))
+			}
+			if strings.TrimSpace(d.Correct) != "" {
+				fmt.Fprintf(&b, "   - Gabarito correto: %s\n", strings.TrimSpace(d.Correct))
+			}
+			if strings.TrimSpace(d.Explanation) != "" {
+				fmt.Fprintf(&b, "   - Justificativa: %s\n", strings.TrimSpace(d.Explanation))
+			}
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("Conteúdo base (fonte original):\n")
+	b.WriteString(SelectRelevantContext(noteContent, strings.Join(gaps, " "), 36000))
+	raw, err := ask(ctx, b.String(), system, 0)
 	if err != nil {
 		return "", err
 	}

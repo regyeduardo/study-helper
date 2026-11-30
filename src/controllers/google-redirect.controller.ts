@@ -135,6 +135,8 @@ function answerParams(): URLSearchParams | null {
   const query = new URLSearchParams(window.location.search)
   if (query.has('state')) return query
   const fragment = new URLSearchParams(window.location.hash.replace(/^#/, ''))
+  // Spec 010 (FR-013): server-side login returns #auth_code=... without state — never treat it as Drive redirect
+  if (fragment.has('auth_code') && !fragment.has('state')) return null
   return fragment.has('state') ? fragment : null
 }
 

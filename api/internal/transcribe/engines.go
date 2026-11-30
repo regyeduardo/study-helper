@@ -445,11 +445,19 @@ func (c Config) hearOpenAI(ctx context.Context, e Engine, parts []clip) ([]Word,
 		offset := float64(k * enginePartSeconds)
 		words = append(words, timedWords(body, offset)...)
 		if !diarize {
+			if c.OnPartial != nil && len(words) > 0 {
+				blocks := BlocksFromWords(words, nil, nil)
+				c.emitPartial("transcribing", blocks, speakerMap(SpeakersOf(blocks, c.Recorder)), k+1, len(parts))
+			}
 			continue
 		}
 		heard := turnsOf(rowsOf(body["segments"]), 0)
 		for _, turn := range heard {
 			turns = append(turns, Turn{Start: turn.Start + offset, End: turn.End + offset, Speaker: turn.Speaker})
+		}
+		if c.OnPartial != nil && len(words) > 0 {
+			blocks := BlocksFromWords(words, turns, nil)
+			c.emitPartial("transcribing", blocks, speakerMap(SpeakersOf(blocks, c.Recorder)), k+1, len(parts))
 		}
 		if k == len(parts)-1 {
 			continue
@@ -527,6 +535,10 @@ func (c Config) hearSpeeches(ctx context.Context, e Engine, parts []clip) ([]Wor
 		}
 		if len(speeches) > 0 {
 			before = speeches[max(0, len(speeches)-contextSpeeches):]
+		}
+		if c.OnPartial != nil && len(words) > 0 {
+			blocks := BlocksFromWords(words, turns, nil)
+			c.emitPartial("transcribing", blocks, speakerMap(SpeakersOf(blocks, c.Recorder)), k+1, len(parts))
 		}
 	}
 	return words, turns, nil
@@ -654,6 +666,19 @@ func (c Config) hearService(ctx context.Context, e Engine, cut Cutting) ([]Word,
 			mu.Lock()
 			done++
 			c.Progress(label, done, len(cut.Parts))
+			if c.OnPartial != nil {
+				accW, accT := []Word{}, []Turn{}
+				for _, item := range out {
+					if item.err == nil && len(item.words) > 0 {
+						accW = append(accW, item.words...)
+						accT = append(accT, item.turns...)
+					}
+				}
+				if len(accW) > 0 {
+					blocks := BlocksFromWords(accW, accT, nil)
+					c.emitPartial("transcribing", blocks, speakerMap(SpeakersOf(blocks, c.Recorder)), done, len(cut.Parts))
+				}
+			}
 			mu.Unlock()
 		}(k, part)
 	}

@@ -1,4 +1,4 @@
-const YOUTUBE_URL = /^(https?:\/\/)?(www\.|m\.)?(youtube\.com\/(watch\?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})([&?]\S*)?$/
+const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{11}$/
 const WEB_URL = /^https?:\/\/[^\s/$.?#].[^\s]*$/
 const JINA_READER = 'https://r.jina.ai/'
 const YOUTUBE_TRANSCRIPT = 'https://youtube-transcript.ai/transcript/'
@@ -25,8 +25,32 @@ export interface FetchedSource {
   content: string
 }
 
-export function youtubeId(url: string): string | null {
-  return YOUTUBE_URL.exec(url.trim())?.[5] ?? null
+export function youtubeId(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed.includes('://') ? trimmed : `https://${trimmed}`)
+  } catch {
+    return null
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^(www\.|m\.|music\.)/, '')
+  let candidate = ''
+  if (host === 'youtu.be') {
+    candidate = parsed.pathname.replace(/^\/+/, '').split('/')[0] ?? ''
+  } else if (host === 'youtube.com' || host === 'youtube-nocookie.com') {
+    const segs = parsed.pathname.replace(/^\/+/, '').split('/')
+    if (segs[0] === 'watch' || !segs[0]) {
+      candidate = parsed.searchParams.get('v') ?? ''
+    } else if (['shorts', 'live', 'embed', 'v'].includes(segs[0]) && segs[1]) {
+      candidate = segs[1]
+    } else {
+      candidate = parsed.searchParams.get('v') ?? ''
+    }
+  } else {
+    return null
+  }
+  return YOUTUBE_ID_RE.test(candidate) ? candidate : null
 }
 
 export function isWebUrl(url: string): boolean {

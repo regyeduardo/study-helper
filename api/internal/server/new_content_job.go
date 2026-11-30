@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/regyeduardo/study-helper/api/internal/generate"
 	"github.com/regyeduardo/study-helper/api/internal/sources"
@@ -171,6 +172,66 @@ func (srv *Server) createNoteInApp(ctx context.Context, userID, folderID, title,
 	return fileID, nil
 }
 
+// streamNoteIntoApp pre-creates a note in "generating" status, streams token deltas live via note_stream,
+// then persists the final markdown and marks it "ready" (Spec 010 US1).
+func (srv *Server) streamNoteIntoApp(
+	ctx context.Context,
+	start JobStart,
+	userID, folderID, title, noteType, streamKind, beatMsg string,
+	extra map[string]any,
+	write func(callCtx context.Context) (string, error),
+) (string, string, error) {
+	if extra == nil {
+		extra = map[string]any{}
+	}
+	extra["status"] = "generating"
+	fileID, err := srv.createNoteInApp(ctx, userID, folderID, title, noteType, "", extra)
+	if err != nil {
+		return "", "", err
+	}
+	emitSnap, _ := srv.newNoteStreamer(userID, fileID, start.ID, streamKind, beatMsg)
+	var accMu sync.Mutex
+	var acc strings.Builder
+	callCtx := generate.WithCallProfile(ctx, generate.CallProfile{
+		Stage: "stream_" + streamKind,
+		OnDelta: func(delta string) {
+			accMu.Lock()
+			acc.WriteString(delta)
+			cur := acc.String()
+			accMu.Unlock()
+			emitSnap("writing", cur, 0, 0)
+		},
+	})
+	content, err := write(callCtx)
+	if err != nil {
+		endStatus := "failed"
+		endReason := err.Error()
+		if ctx.Err() != nil {
+			endStatus = "cancelled"
+			endReason = "Cancelado por você."
+		}
+		srv.live.endStreamWithReason(userID, fileID, start.ID, endStatus, endReason)
+		_ = srv.changeNote(userID, fileID, func(row *libraryRow, meta map[string]any) (string, bool) {
+			meta["status"] = "pending"
+			return row.Name, true
+		})
+		return fileID, "", err
+	}
+	if _, err := srv.writePart(ctx, userID, fileID, "text", []byte(content)); err != nil {
+		srv.live.endStreamWithReason(userID, fileID, start.ID, "failed", err.Error())
+		return fileID, "", err
+	}
+	_ = srv.changeNote(userID, fileID, func(row *libraryRow, meta map[string]any) (string, bool) {
+		meta["status"] = "ready"
+		meta["words"] = wordCount(content)
+		meta["readingMinutes"] = readingMinutes(content)
+		meta["updated"] = srv.stamp()
+		return row.Name, true
+	})
+	srv.live.endStreamWithReason(userID, fileID, start.ID, "done", "")
+	return fileID, content, nil
+}
+
 func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userID string, rawArg json.RawMessage) error {
 	req, ok := parseNewContentRequest(rawArg)
 	if !ok {
@@ -254,6 +315,9 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 	}
 	var noteContent string
 	noteType := "explanation"
+	if req.Agent == "lesson" || req.Agent == "aula" {
+		noteType = "lesson"
+	}
 	if req.Agent == "reading" {
 		// "Só guardar para ler": saves the source text directly without calling AI.
 		noteType = "reading"
@@ -265,12 +329,22 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 		if ask == nil {
 			return srv.jobFailed(start, userID, "A IA do app não está configurada para Escrita. Avise o administrador.")
 		}
+		if !srv.isLocalJob(start.ID) {
+			fileID, _, streamErr := srv.streamNoteIntoApp(ctx, start, userID, req.FolderID, title, noteType, noteType, "Escrevendo a nota", map[string]any{
+				"origin": map[string]any{"input": req.Input, "url": req.URL, "name": req.FileName, "storage": req.Storage},
+			}, func(callCtx context.Context) (string, error) {
+				return generate.WriteSimpleNote(callCtx, ask, title, req.Agent, sourceText, req.Instruction)
+			})
+			if streamErr != nil {
+				return srv.jobFailed(start, userID, "A IA não conseguiu escrever a nota: "+streamErr.Error())
+			}
+			result, _ := json.Marshal(map[string]any{"fileId": fileID, "title": title, "noteType": noteType, "place": "app"})
+			srv.completeJob(start.ID, userID, result)
+			return nil
+		}
 		noteContent, err = generate.WriteSimpleNote(ctx, ask, title, req.Agent, sourceText, req.Instruction)
 		if err != nil {
 			return srv.jobFailed(start, userID, "A IA não conseguiu escrever a nota: "+err.Error())
-		}
-		if req.Agent == "lesson" || req.Agent == "aula" {
-			noteType = "lesson"
 		}
 	}
 
@@ -300,11 +374,12 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 // runAuxiliaryJob runs provisionalTitle, examDiagnosis, explainGaps, readingExam, acceptCourse and rejectCourse in Go (FR-012).
 func (srv *Server) runAuxiliaryJob(ctx context.Context, start JobStart, userID, call string, rawArg json.RawMessage) error {
 	var payload struct {
-		FileID       string   `json:"fileId"`
-		ArtifactKind string   `json:"artifactKind"`
-		Answers      any      `json:"answers"`
-		Gaps         []string `json:"gaps"`
-		Options      any      `json:"options"`
+		FileID         string                       `json:"fileId"`
+		ArtifactKind   string                       `json:"artifactKind"`
+		Answers        any                          `json:"answers"`
+		Gaps           []string                     `json:"gaps"`
+		WrongQuestions []generate.GapQuestionDetail `json:"wrongQuestions"`
+		Options        any                          `json:"options"`
 		Plan         struct {
 			Title   string `json:"title"`
 			Modules []struct {
@@ -357,37 +432,45 @@ func (srv *Server) runAuxiliaryJob(ctx context.Context, start JobStart, userID, 
 		diag, e := generate.ExamDiagnosis(ctx, ask, noteBody, payload.Answers)
 		out, err = map[string]any{"diagnosis": diag}, e
 	case "explainGaps":
-		content, e := generate.ExplainGaps(ctx, ask, noteBody, payload.Gaps)
-		if e == nil {
-			if srv.isLocalJob(start.ID) {
-				out = map[string]any{"content": content}
-			} else {
-				fid, ce := srv.createNoteInApp(ctx, userID, "", "Lacunas · "+noteTitle, "explanation", content, nil)
-				out, err = map[string]any{"fileId": fid, "content": content}, ce
-			}
+		if srv.isLocalJob(start.ID) {
+			content, e := generate.ExplainGapsDetailed(ctx, ask, noteBody, payload.Gaps, payload.WrongQuestions)
+			out, err = map[string]any{"content": content}, e
 		} else {
-			err = e
+			fid, content, e := srv.streamNoteIntoApp(ctx, start, userID, "", "Lacunas · "+noteTitle, "explanation", "explanation", "Escrevendo a explicação", map[string]any{"parentFileId": optional(strPtrIfNonEmpty(payload.FileID))}, func(callCtx context.Context) (string, error) {
+				return generate.ExplainGapsDetailed(callCtx, ask, noteBody, payload.Gaps, payload.WrongQuestions)
+			})
+			out, err = map[string]any{"fileId": fid, "content": content}, e
 		}
 	case "readingExam":
 		exam, e := generate.ReadingExam(ctx, ask, noteBody, payload.Options)
 		out, err = map[string]any{"exam": exam}, e
 	case "acceptCourse":
 		lessonIDs := []string{}
+		priorSummaries := []string{}
 		for _, mod := range payload.Plan.Modules {
 			for _, lesson := range mod.Lessons {
-				content, e := generate.WriteSimpleNote(ctx, ask, lesson.Title, "lesson", noteBody, "Módulo: "+mod.Title)
-				if e != nil {
-					err = e
-					break
+				instr := "Módulo: " + mod.Title
+				if len(priorSummaries) > 0 {
+					instr += "\nAulas já geradas neste curso (evite repetir os mesmos tópicos; apenas conecte se necessário):\n- " + strings.Join(priorSummaries, "\n- ")
 				}
-				if !srv.isLocalJob(start.ID) {
-					fid, ce := srv.createNoteInApp(ctx, userID, "", lesson.Title, "lesson", content, nil)
-					if ce != nil {
-						err = ce
+				if srv.isLocalJob(start.ID) {
+					content, e := generate.WriteSimpleNote(ctx, ask, lesson.Title, "lesson", noteBody, instr)
+					if e != nil {
+						err = e
 						break
 					}
-					lessonIDs = append(lessonIDs, fid)
+					priorSummaries = append(priorSummaries, lesson.Title+": "+firstSentenceOf(content))
+					continue
 				}
+				fid, content, ce := srv.streamNoteIntoApp(ctx, start, userID, "", lesson.Title, "lesson", "lesson", "Escrevendo a aula: "+lesson.Title, map[string]any{"parentFileId": optional(strPtrIfNonEmpty(payload.FileID))}, func(callCtx context.Context) (string, error) {
+					return generate.WriteSimpleNote(callCtx, ask, lesson.Title, "lesson", noteBody, instr)
+				})
+				if ce != nil {
+					err = ce
+					break
+				}
+				priorSummaries = append(priorSummaries, lesson.Title+": "+firstSentenceOf(content))
+				lessonIDs = append(lessonIDs, fid)
 			}
 			if err != nil {
 				break
@@ -395,16 +478,14 @@ func (srv *Server) runAuxiliaryJob(ctx context.Context, start JobStart, userID, 
 		}
 		out = map[string]any{"title": payload.Plan.Title, "lessonIds": lessonIDs}
 	case "rejectCourse":
-		content, e := generate.WriteSimpleNote(ctx, ask, noteTitle, "explanation", noteBody, "")
-		if e == nil {
-			if srv.isLocalJob(start.ID) {
-				out = map[string]any{"content": content}
-			} else {
-				fid, ce := srv.createNoteInApp(ctx, userID, "", noteTitle, "explanation", content, nil)
-				out, err = map[string]any{"fileId": fid, "content": content}, ce
-			}
+		if srv.isLocalJob(start.ID) {
+			content, e := generate.WriteSimpleNote(ctx, ask, noteTitle, "explanation", noteBody, "")
+			out, err = map[string]any{"content": content}, e
 		} else {
-			err = e
+			fid, content, e := srv.streamNoteIntoApp(ctx, start, userID, "", noteTitle, "explanation", "explanation", "Escrevendo a explicação", map[string]any{"parentFileId": optional(strPtrIfNonEmpty(payload.FileID))}, func(callCtx context.Context) (string, error) {
+				return generate.WriteSimpleNote(callCtx, ask, noteTitle, "explanation", noteBody, "")
+			})
+			out, err = map[string]any{"fileId": fid, "content": content}, e
 		}
 	default:
 		err = errors.New("chamada auxiliar desconhecida")
@@ -417,3 +498,25 @@ func (srv *Server) runAuxiliaryJob(ctx context.Context, start JobStart, userID, 
 }
 
 func floatPtr(v float64) *float64 { return &v }
+
+func strPtrIfNonEmpty(s string) *string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func firstSentenceOf(markdown string) string {
+	for _, line := range strings.Split(markdown, "\n") {
+		t := strings.TrimSpace(strings.TrimLeft(line, "#-* "))
+		if len([]rune(t)) < 12 {
+			continue
+		}
+		if r := []rune(t); len(r) > 160 {
+			return strings.TrimSpace(string(r[:160])) + "…"
+		}
+		return t
+	}
+	return ""
+}

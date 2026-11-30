@@ -3,6 +3,9 @@ import { create } from 'zustand'
 import {
   ApiError,
   apiMessage,
+  clearStoredAuthTokens,
+  consumeAuthCodeFromHash,
+  exchangeAuthCode,
   getMe,
   googleSignInUrl,
   loginWithGoogleToken,
@@ -100,8 +103,13 @@ export const useServerAccount = create<ServerAccountState>((set, get) => ({
 
   refresh: async () => {
     try {
+      const code = consumeAuthCodeFromHash()
+      if (code) {
+        await exchangeAuthCode(code).catch(() => undefined)
+      }
       const me = await getMe()
       remember(me)
+      if (!me) clearStoredAuthTokens()
       set({ me, status: me ? 'signed-in' : 'signed-out', remembered: null })
     } catch (error) {
       if (error instanceof ApiError && error.code === 'offline') set({ status: 'offline', remembered: rememberedSession() })

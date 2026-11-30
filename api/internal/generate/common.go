@@ -39,6 +39,25 @@ func NewID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
 }
 
+type streamSnapshotKey struct{}
+
+// StreamSnapshotFn receives progressive markdown snapshots during generation (Spec 010 US1).
+type StreamSnapshotFn func(phase, markdown string, doneParts, totalParts int)
+
+// WithStreamSnapshot attaches a progressive snapshot callback to ctx for generators like Minutes.
+func WithStreamSnapshot(ctx context.Context, fn StreamSnapshotFn) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamSnapshotKey{}, fn)
+}
+
+func emitStreamSnapshot(ctx context.Context, phase, markdown string, doneParts, totalParts int) {
+	if fn, ok := ctx.Value(streamSnapshotKey{}).(StreamSnapshotFn); ok && fn != nil && strings.TrimSpace(markdown) != "" {
+		fn(phase, markdown, doneParts, totalParts)
+	}
+}
+
 func cancelled(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil
 }

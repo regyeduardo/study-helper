@@ -1192,6 +1192,7 @@ func speakersFromTiles(ctx context.Context, rec transcribe.Recording, frames Fra
 			}
 		}
 	}
+	canonicalizeTileVotes(counts, &tileCount)
 	tiles := []string{}
 	for _, c := range tileCount.ranked() {
 		tiles = append(tiles, c.name)
@@ -1210,7 +1211,14 @@ func speakersFromTiles(ctx context.Context, rec transcribe.Recording, frames Fra
 		names[speaker.ID] = speaker.Name
 	}
 	taken := []string{}
-	isTaken := func(name string) bool { return containsString(taken, name) }
+	isTaken := func(name string) bool {
+		for _, existing := range taken {
+			if SamePersonName(existing, name) {
+				return true
+			}
+		}
+		return false
+	}
 	assigned := map[string]bool{}
 	assign := func(id, name string) {
 		if !isTaken(name) {

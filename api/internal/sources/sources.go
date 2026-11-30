@@ -37,9 +37,9 @@ const (
 )
 
 var (
-	youtubeURL = regexp.MustCompile(`^(https?://)?(www\.|m\.)?(youtube\.com/(watch\?v=|embed/|v/|shorts/|live/)|youtu\.be/)([a-zA-Z0-9_-]{11})([&?]\S*)?$`)
-	webURL     = regexp.MustCompile(`^https?://[^\s/$.?#].\S*$`)
-	jinaTitle  = regexp.MustCompile(`(?m)^Title:[ \t]*(.+)$`)
+	youtubeIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{11}$`)
+	webURL      = regexp.MustCompile(`^https?://[^\s/$.?#].\S*$`)
+	jinaTitle   = regexp.MustCompile(`(?m)^Title:[ \t]*(.+)$`)
 )
 
 // Config is where the sources are read; an empty field is the service the app uses. The tests give fake ones.
@@ -52,6 +52,18 @@ type Config struct {
 	Lookup func(ctx context.Context, host string) ([]net.IPAddr, error)
 	// Private lets Download reach an address of an internal network (only the tests, whose fake services are local).
 	Private bool
+	// Spec 010: resilient multi-provider YouTube caption configuration (all optional).
+	SupadataAPIKey   string
+	SupadataBaseURL  string
+	TranscriptAPIKey string
+	TranscriptAPIBase string
+	ProxyURL         string
+	YtDlpPath        string
+	// LegacyFallback enables youtube-transcript.ai as last resort when nil (default true for backward compat) or *true.
+	LegacyFallback *bool
+	// InnertubeURL and WatchBaseURL override YouTube endpoints in tests.
+	InnertubeURL string
+	WatchBaseURL string
 }
 
 // Error is a source that could not be read, in the words the app says it (SourceError).
@@ -78,13 +90,55 @@ type Resolved struct {
 	Content, Title, Input string
 }
 
-// YoutubeID is the id of a YouTube video link, or "".
+// YoutubeID extracts the canonical 11-character YouTube video ID from any supported URL format
+// (watch, m.youtube, youtu.be, shorts, live, embed, /v/, with any query parameter order).
 func YoutubeID(link string) string {
-	found := youtubeURL.FindStringSubmatch(strings.TrimSpace(link))
-	if found == nil {
+	raw := strings.TrimSpace(link)
+	if raw == "" {
 		return ""
 	}
-	return found[5]
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	host = strings.TrimPrefix(host, "www.")
+	host = strings.TrimPrefix(host, "m.")
+	host = strings.TrimPrefix(host, "music.")
+	var candidate string
+	switch host {
+	case "youtu.be":
+		segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+		if len(segs) > 0 {
+			candidate = segs[0]
+		}
+	case "youtube.com", "youtube-nocookie.com":
+		p := strings.Trim(u.Path, "/")
+		switch {
+		case p == "watch" || p == "":
+			candidate = u.Query().Get("v")
+		default:
+			segs := strings.Split(p, "/")
+			if len(segs) >= 2 {
+				switch segs[0] {
+				case "shorts", "live", "embed", "v":
+					candidate = segs[1]
+				}
+			}
+			if candidate == "" {
+				candidate = u.Query().Get("v")
+			}
+		}
+	default:
+		return ""
+	}
+	if youtubeIDRe.MatchString(candidate) {
+		return candidate
+	}
+	return ""
 }
 
 // IsWebURL says the link is of a site (http or https).

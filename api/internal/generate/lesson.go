@@ -825,6 +825,93 @@ func contentRun(ctx context.Context, chat Chat, input, system, stage string, onS
 	return StripExternalLinks(cleanBlankLines(currentMD)), nil
 }
 
+// ValidateLessonMarkdown performs zero-AI post-generation structural validation on generated Aula/Explicação Markdown (Spec 010 FR-029).
+// Returns an empty slice when valid; otherwise returns concrete defects (unbalanced code fences, unbalanced $$ math blocks, unresolved diagram markers).
+func ValidateLessonMarkdown(markdown, source string) []string {
+	var issues []string
+	// 1. Balanced fenced code blocks (```)
+	fenceCount := 0
+	for _, line := range strings.Split(markdown, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			fenceCount++
+		}
+	}
+	if fenceCount%2 != 0 {
+		issues = append(issues, "cerca de código (```) não fechada")
+	}
+	// 2. Balanced display math blocks ($$) outside fenced code
+	mathCount := 0
+	inCode := false
+	for _, line := range strings.Split(markdown, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inCode = !inCode
+			continue
+		}
+		if !inCode {
+			mathCount += strings.Count(line, "$$")
+		}
+	}
+	if mathCount%2 != 0 {
+		issues = append(issues, "bloco matemático ($$) desbalanceado")
+	}
+	// 3. Unresolved diagram markers outside fenced code blocks
+	inCode = false
+	for _, line := range strings.Split(markdown, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCode = !inCode
+			continue
+		}
+		if !inCode && diagramMarkerRe.MatchString(line) {
+			issues = append(issues, "marcador de diagrama <!-- diagram:N --> residual não resolvido")
+			break
+		}
+	}
+	_ = source
+	return issues
+}
+
+// repairLessonMarkdown fixes deterministic structural defects cleanly (cost = 0 for trivial closures).
+func repairLessonMarkdown(markdown string) string {
+	lines := strings.Split(markdown, "\n")
+	inCode := false
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCode = !inCode
+			continue
+		}
+		if !inCode {
+			lines[i] = diagramMarkerRe.ReplaceAllString(line, "")
+		}
+	}
+	out := strings.Join(lines, "\n")
+	fenceCount := 0
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			fenceCount++
+		}
+	}
+	if fenceCount%2 != 0 {
+		out = strings.TrimRight(out, "\n") + "\n```\n"
+	}
+	mathCount := 0
+	inCode = false
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inCode = !inCode
+			continue
+		}
+		if !inCode {
+			mathCount += strings.Count(line, "$$")
+		}
+	}
+	if mathCount%2 != 0 {
+		out = strings.TrimRight(out, "\n") + "\n$$\n"
+	}
+	return cleanBlankLines(out)
+}
+
 // ContentDirect writes a lesson, explanation, or text-mode meeting in direct streaming Markdown,
 // running balanced map-reduce outlining for >36k rune sources and resolving diagrams in parallel
 // without TableFallback.
@@ -841,7 +928,14 @@ func ContentDirect(ctx context.Context, chat Chat, content, kind, instruction st
 		}
 		input = WithInstruction(outline, instruction)
 	}
-	return contentRun(ctx, chat, input, system, stage, onSnapshot)
+	md, err := contentRun(ctx, chat, input, system, stage, onSnapshot)
+	if err != nil {
+		return "", err
+	}
+	if issues := ValidateLessonMarkdown(md, trimmed); len(issues) > 0 {
+		md = repairLessonMarkdown(md)
+	}
+	return md, nil
 }
 
 // Content writes a lesson, explanation, or meeting note. Backward-compatible with existing callers:

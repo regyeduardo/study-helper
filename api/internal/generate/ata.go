@@ -103,7 +103,11 @@ func shapePart(raw, part string) (string, string, []PrintRequest) {
 }
 
 func writePart(ctx context.Context, part string, m Material, c Context, ai AtaAI) (string, string, []PrintRequest, error) {
-	system := ataPartSystem(part)
+	dur := 0.0
+	if n := len(m.Recording.Blocks); n > 0 {
+		dur = m.Recording.Blocks[n-1].End
+	}
+	system := ataPartSystemFor(part, dur)
 	user := c.ContextoGeral
 	if strings.TrimSpace(user) == "" {
 		user = "Escreva esta parte da ata conforme as instruções."
@@ -180,6 +184,8 @@ type AtaRequest struct {
 	ExactTerms []string
 	// Screen: the screen read by its kept stills ("Transcrição + quadros do vídeo", ata_screen.go); nil, from the transcription alone.
 	Screen *AtaScreen
+	// OnStream, when set, receives progressive markdown snapshots while writing the Ata (Spec 010 US1).
+	OnStream func(phase, markdown string, doneParts, totalParts int)
 }
 
 // AtaResult is the Ata written.
@@ -232,13 +238,22 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 		ai = seen.ai
 	}
 	voices := documentNames(seen.recording)
+	// Spec 010 US2 (FR-023): deterministic vocative/response speaker verification (cost = 0)
+	voices, speakerNotes := ResolveSpeakersByVocatives(voices, personNames(seen.reading.exact))
 	speech := []string{}
 	for _, b := range voices.Blocks {
 		speech = append(speech, b.Text)
 	}
+	durationSec := 0.0
+	if n := len(voices.Blocks); n > 0 {
+		durationSec = voices.Blocks[n-1].End
+	}
 	heard := MeetingMaterial(voices, request.StartedAt, seen.reading.groups, termsForGlossary(seen.reading.exact, strings.Join(speech, "\n")))
 	material := heard
-	material.Dados = WithInstruction(heard.Dados, request.Instruction)
+	if len(speakerNotes) > 0 {
+		material.Dados += "\n\nAVISOS DE IDENTIFICAÇÃO DE FALANTES (conferência por vocativos):\n- " + strings.Join(speakerNotes, "\n- ")
+	}
+	material.Dados = WithInstruction(material.Dados, request.Instruction)
 	progress("Entendendo a reunião: contexto e glossário")
 	var c Context
 	if err := run("Contexto e glossário", func() (err error) { c, err = UnderstandMeeting(ctx, material, ai); return }); err != nil {
@@ -262,16 +277,40 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 		}
 		var raw string
 		if err := run("Modelo: "+name, func() (err error) {
-			raw, err = ai.Text(ctx, "write", ataModelSystem(prompt), user, TextOptions{
+			sys := ataModelSystemFor(prompt, durationSec)
+			opts := TextOptions{
 				Max:          8000,
 				SharedPrefix: material.SharedContext(),
 				CacheSystem:  true,
-			})
+			}
+			if streamer, ok := ai.(StreamingAtaAI); ok && request.OnStream != nil {
+				var acc strings.Builder
+				raw, err = streamer.StreamText(ctx, "write", sys, user, opts, func(delta string) {
+					acc.WriteString(delta)
+					request.OnStream("writing", modelDocument(acc.String()), 0, 1)
+				})
+				return
+			}
+			raw, err = ai.Text(ctx, "write", sys, user, opts)
 			return
 		}); err != nil {
 			return AtaResult{}, err
 		}
 		doc := modelDocument(raw)
+		// Spec 010 US2: deterministic hard exclusion of closed/discarded items from pending sections,
+		// citation alignment verification, and zero-omission coverage check (max 1 surgical supplement).
+		closedItems := ExtractClosedItems(c.Timeline)
+		doc = FilterClosedBulletsInMarkdown(doc, closedItems)
+		doc = VerifyAtaCitations(doc, voices)
+		if missing := AuditCoverage(c.Timeline, doc); len(missing) > 0 {
+			supPrompt := "A ata abaixo omitiu os seguintes itens críticos confirmados no ESTADO FINAL:\n- " + strings.Join(missing, "\n- ") + "\n\nDevolva SOMENTE os bullets adicionais prontos em Markdown para anexar na seção apropriada, preservando [mm:ss] e sem repetir o que já está na ata."
+			if extra, supErr := ai.Text(ctx, "write", "Você complementa uma ata de reunião apenas com os itens críticos omitidos, em português brasileiro, sem reescrever o restante.", supPrompt, TextOptions{Max: 1500}); supErr == nil {
+				extraClean := strings.TrimSpace(modelDocument(extra))
+				if extraClean != "" {
+					doc = strings.TrimSpace(doc) + "\n\n## Itens adicionais confirmados\n\n" + VerifyAtaCitations(extraClean, voices) + "\n"
+				}
+			}
+		}
 		if marked != "" {
 			doc += "\n" + marked
 		}
@@ -318,6 +357,36 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 			}
 			mu.Lock()
 			written[part] = result
+			if request.OnStream != nil {
+				doneCount := len(written)
+				previewTitle := written["tarefas"].title
+				if previewTitle == "" {
+					previewTitle = written["resumo"].title
+				}
+				if previewTitle == "" {
+					previewTitle = orEmpty(c.Brief["assunto"])
+				}
+				if previewTitle == "" {
+					previewTitle = "Reunião"
+				}
+				pHeader := material.Participants
+				if pHeader == "" {
+					pHeader = "não identificados"
+				}
+				previewLines := []string{"> Participantes: " + pHeader + ".", "", "# " + previewTitle, ""}
+				for _, p := range parts {
+					if r, ready := written[p]; ready {
+						body := strings.TrimSpace(r.markdown)
+						if body == "" {
+							body = "Não apareceu na reunião."
+						}
+						previewLines = append(previewLines, "## "+PartLabel[p], "", body, "")
+					} else {
+						previewLines = append(previewLines, "## "+PartLabel[p], "", "_Escrevendo "+PartLabel[p]+"…_", "")
+					}
+				}
+				request.OnStream("writing", strings.TrimSpace(strings.Join(previewLines, "\n"))+"\n", doneCount, len(parts))
+			}
 			mu.Unlock()
 		}(index, part)
 	}
@@ -368,6 +437,8 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 		}
 	}
 	markdown := threeLines.ReplaceAllString(placePrints(strings.Join(out, "\n"), requests, images), "\n\n")
+	markdown = FilterClosedBulletsInMarkdown(markdown, ExtractClosedItems(c.Timeline))
+	markdown = VerifyAtaCitations(markdown, voices)
 	markdown = AccentNames(LinkMoments(markdown), names)
 	return AtaResult{Markdown: strings.TrimSpace(markdown) + "\n", Title: title, Stages: stages, Images: usedImages(markdown, requests, images), Recording: seen.recording, Renamed: seen.renamed}, nil
 }

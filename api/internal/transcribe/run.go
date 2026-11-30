@@ -56,6 +56,8 @@ type Config struct {
 	// Heard, when set, gets the transcription as soon as the text of every part is known, before the voices are split (nobody known
 	// yet): the screen is read meanwhile (T208, R33).
 	Heard func(rec Recording)
+	// OnPartial, when set, receives chronologically sorted partial transcript blocks as audio parts complete (Spec 010 US1).
+	OnPartial func(phase string, blocks []Block, speakers map[string]Speaker, doneParts, totalParts int)
 }
 
 // Stage is how long a step of the transcription took (the "Etapas" of the note).
@@ -201,13 +203,19 @@ func Run(ctx context.Context, cfg Config, media string, volumes *Volumes, workdi
 		return Result{}, err
 	}
 	since("Enviar e transcrever", started)
-	if cfg.Heard != nil {
+	if cfg.Heard != nil || cfg.OnPartial != nil {
 		early := []Word{}
 		for k, part := range cut.Parts {
 			early = append(early, AlignWords(heard[k].times, heard[k].text, part.Start, part.Start+float64(cfg.PartSeconds))...)
 		}
 		blocks := BlocksFromWords(early, nil, volumes)
-		cfg.Heard(Recording{Blocks: blocks, Speakers: SpeakersOf(blocks, cfg.Recorder)})
+		earlySpeakers := SpeakersOf(blocks, cfg.Recorder)
+		if cfg.OnPartial != nil {
+			cfg.emitPartial("aligning", blocks, speakerMap(earlySpeakers), len(cut.Parts), len(cut.Parts))
+		}
+		if cfg.Heard != nil {
+			cfg.Heard(Recording{Blocks: blocks, Speakers: earlySpeakers})
+		}
 	}
 	cfg.Progress("Separando quem fala", 0, 0)
 	started = time.Now()
@@ -294,6 +302,10 @@ func (c Config) hearParts(ctx context.Context, cut Cutting, spent *spending) ([]
 			took = append(took, time.Since(started))
 			done++
 			c.Progress("Transcrevendo", done, total)
+			if c.OnPartial != nil {
+				blocks, speakers := buildPartialFromHeard(results, cut.Parts)
+				c.emitPartial("transcribing", blocks, speakers, done, total)
+			}
 			mu.Unlock()
 		}(k)
 	}
@@ -303,6 +315,52 @@ func (c Config) hearParts(ctx context.Context, cut Cutting, spent *spending) ([]
 		return nil, err
 	}
 	return results, nil
+}
+
+func (c Config) emitPartial(phase string, blocks []Block, speakers map[string]Speaker, doneParts, totalParts int) {
+	if c.OnPartial == nil || len(blocks) == 0 {
+		return
+	}
+	c.OnPartial(phase, blocks, speakers, doneParts, totalParts)
+}
+
+func speakerMap(list []Speaker) map[string]Speaker {
+	out := make(map[string]Speaker, len(list))
+	for _, s := range list {
+		out[s.ID] = s
+	}
+	return out
+}
+
+func buildPartialFromHeard(results []heardPart, parts []Part) ([]Block, map[string]Speaker) {
+	blocks := []Block{}
+	for k, res := range results {
+		if k >= len(parts) {
+			break
+		}
+		text := strings.TrimSpace(res.text)
+		if text == "" && len(res.times) > 0 {
+			words := make([]string, 0, len(res.times))
+			for _, w := range res.times {
+				if t := strings.TrimSpace(w.Text); t != "" {
+					words = append(words, t)
+				}
+			}
+			text = strings.TrimSpace(strings.Join(words, " "))
+		}
+		if text == "" {
+			continue
+		}
+		start, end := parts[k].Start, parts[k].End
+		if len(res.times) > 0 {
+			start = res.times[0].Start
+			end = res.times[len(res.times)-1].End
+		}
+		blocks = append(blocks, Block{Speaker: "s0", Start: start, End: end, Text: text})
+	}
+	sort.SliceStable(blocks, func(i, j int) bool { return blocks[i].Start < blocks[j].Start })
+	speakers := map[string]Speaker{"s0": {ID: "s0", Name: "Transcrição em andamento"}}
+	return blocks, speakers
 }
 
 // racePart hears one part; when it is late (lateAfter), it is asked once more and the first answer wins.

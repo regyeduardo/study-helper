@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/regyeduardo/study-helper/api/internal/prompts"
@@ -202,6 +203,9 @@ func Minutes(ctx context.Context, chat Chat, transcript string, rec *transcribe.
 		source = markedTranscript(rec)
 	}
 	rawPieces := Chunks(source)
+	var streamMu sync.Mutex
+	partialPieces := make([]map[string]any, len(rawPieces))
+	donePieces := 0
 	pieces, err := runPool(ctx, rawPieces, 4, func(pCtx context.Context, idx int, piece string) (map[string]any, error) {
 		callCtx := WithCallProfile(pCtx, CallProfile{
 			Stage:       "minutes_extract",
@@ -220,6 +224,26 @@ func Minutes(ctx context.Context, chat Chat, transcript string, rec *transcribe.
 		if written == nil {
 			return nil, errors.New("A IA não devolveu a ata no formato esperado, nem na segunda tentativa. Nada foi escrito; tente de novo.")
 		}
+		streamMu.Lock()
+		partialPieces[idx] = written
+		donePieces++
+		preview := map[string]any{"assunto": "", "temas": []any{}, "passos": []any{}}
+		for _, p := range partialPieces {
+			if p == nil {
+				continue
+			}
+			if preview["assunto"] == "" {
+				preview["assunto"] = textOf(p["assunto"])
+			}
+			for _, theme := range itemsOf(p["temas"]) {
+				preview["temas"] = append(preview["temas"].([]any), theme)
+			}
+			for _, step := range itemsOf(p["passos"]) {
+				preview["passos"] = append(preview["passos"].([]any), step)
+			}
+		}
+		emitStreamSnapshot(ctx, "writing", RenderMinutes(preview, rec), donePieces, len(rawPieces))
+		streamMu.Unlock()
 		reportProgress(pCtx, fmt.Sprintf("Extraindo pontos da ata (%d de %d)", idx+1, len(rawPieces)), idx+1, len(rawPieces))
 		return written, nil
 	})

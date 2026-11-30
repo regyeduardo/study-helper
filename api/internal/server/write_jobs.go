@@ -351,6 +351,50 @@ type writing struct {
 	read func(ctx context.Context, start JobStart) (string, error)
 }
 
+// newNoteStreamer creates a throttled note_stream publisher with 3s jobHeartbeat for the 4 main types (Spec 010 US1).
+func (srv *Server) newNoteStreamer(userID, fileID, jobID, kind, beatMessage string) (emit func(phase, md string, doneParts, totalParts int), isActive func() bool) {
+	var (
+		mu         sync.Mutex
+		active     bool
+		lastSentAt time.Time
+		lastSentLn int
+		lastPhase  string
+		lastDone   int
+		lastBeatAt = time.Now()
+	)
+	emit = func(phase, md string, doneParts, totalParts int) {
+		now := time.Now()
+		mu.Lock()
+		active = true
+		phaseChanged := phase != lastPhase || doneParts != lastDone
+		charDelta := len(md) - lastSentLn
+		shouldSend := lastSentAt.IsZero() || phaseChanged || now.Sub(lastSentAt) >= 150*time.Millisecond || charDelta >= 120
+		shouldBeat := now.Sub(lastBeatAt) >= 3*time.Second
+		if shouldSend {
+			lastSentAt = now
+			lastSentLn = len(md)
+			lastPhase = phase
+			lastDone = doneParts
+		}
+		if shouldBeat {
+			lastBeatAt = now
+		}
+		mu.Unlock()
+		if shouldSend {
+			srv.live.publishStreamDetailed(userID, fileID, jobID, kind, phase, md, doneParts, totalParts)
+		}
+		if shouldBeat && beatMessage != "" {
+			srv.jobHeartbeat(jobID, userID, beatMessage)
+		}
+	}
+	isActive = func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return active
+	}
+	return emit, isActive
+}
+
 // writeNote writes the note and keeps it; a failure leaves it "Pendente" with its material, saying why (runOnFile).
 func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID string, w writing) error {
 	_, _ = srv.db.Exec(`UPDATE jobs SET device_id = ? WHERE id = ?`, serverDevice, start.ID)
@@ -388,7 +432,13 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 	streamActive := false
 	fail := func(reason string) error {
 		if streamActive {
-			srv.live.endStream(userID, fileID, start.ID, "failed")
+			endStatus := "failed"
+			endReason := reason
+			if ctx.Err() != nil {
+				endStatus = "cancelled"
+				endReason = "Cancelado por você."
+			}
+			srv.live.endStreamWithReason(userID, fileID, start.ID, endStatus, endReason)
 		}
 		after := context.WithoutCancel(ctx)
 		pending := w.content
@@ -442,8 +492,12 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 		}
 		markdown = written
 	} else if w.agent == "meeting" && w.system == "" {
-		srv.jobSays(start.ID, userID, "Escrevendo a ata (duas passadas)", nil)
-		written, subject, err := generate.Minutes(ctx, session.chat, content, recording, w.instruction)
+		says := "Escrevendo a ata (duas passadas)"
+		srv.jobSays(start.ID, userID, says, nil)
+		streamActive = true
+		emitSnap, _ := srv.newNoteStreamer(userID, fileID, start.ID, "ata", says)
+		streamCtx := generate.WithStreamSnapshot(ctx, emitSnap)
+		written, subject, err := generate.Minutes(streamCtx, session.chat, content, recording, w.instruction)
 		if err != nil {
 			return fail(upper(err))
 		}
@@ -455,35 +509,9 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 		}
 		srv.jobSays(start.ID, userID, says, nil)
 		streamActive = true
-		var (
-			snapMu     sync.Mutex
-			lastSentAt time.Time
-			lastSentLn int
-			lastPhase  string
-			lastBeatAt = time.Now()
-		)
+		emitSnap, _ := srv.newNoteStreamer(userID, fileID, start.ID, w.agent, says)
 		onSnapshot := func(phase, md string) {
-			now := time.Now()
-			snapMu.Lock()
-			phaseChanged := phase != lastPhase
-			charDelta := len(md) - lastSentLn
-			shouldSend := phaseChanged || now.Sub(lastSentAt) >= 150*time.Millisecond || charDelta >= 120
-			shouldBeat := now.Sub(lastBeatAt) >= 3*time.Second
-			if shouldSend {
-				lastSentAt = now
-				lastSentLn = len(md)
-				lastPhase = phase
-			}
-			if shouldBeat {
-				lastBeatAt = now
-			}
-			snapMu.Unlock()
-			if shouldSend {
-				srv.live.publishStream(userID, fileID, start.ID, phase, md)
-			}
-			if shouldBeat && phase == "writing" {
-				srv.jobHeartbeat(start.ID, userID, says)
-			}
+			emitSnap(phase, md, 0, 0)
 		}
 		written, err := generate.ContentDirect(ctx, session.chat, content, w.agent, w.instruction, onSnapshot)
 		if err != nil {
@@ -494,13 +522,36 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 		says := "Escrevendo a explicação"
 		if w.agent == "lesson" {
 			says = "Escrevendo a aula"
+		} else if w.agent == "meeting" {
+			says = "Escrevendo a ata"
 		}
 		srv.jobSays(start.ID, userID, says, nil)
 		system := w.system
 		if system == "" {
 			system = prompts.Text(agentPrompt[w.agent])
 		}
-		written, err := generate.Content(ctx, session.chat, generate.WithInstruction(content, w.instruction), system)
+		callCtx := ctx
+		if w.agent == "lesson" || w.agent == "explanation" || w.agent == "meeting" {
+			streamActive = true
+			kind := w.agent
+			if kind == "meeting" {
+				kind = "ata"
+			}
+			emitSnap, _ := srv.newNoteStreamer(userID, fileID, start.ID, kind, says)
+			var accMu sync.Mutex
+			var acc strings.Builder
+			callCtx = generate.WithCallProfile(ctx, generate.CallProfile{
+				Stage: "write_" + w.agent,
+				OnDelta: func(delta string) {
+					accMu.Lock()
+					acc.WriteString(delta)
+					cur := acc.String()
+					accMu.Unlock()
+					emitSnap("writing", cur, 0, 0)
+				},
+			})
+		}
+		written, err := generate.Content(callCtx, session.chat, generate.WithInstruction(content, w.instruction), system)
 		if err != nil {
 			return fail(upper(err))
 		}

@@ -448,7 +448,22 @@ func (srv *Server) runGoTranscription(ctx context.Context, start JobStart, plan 
 // or an Ata or an Aula that transcribes first); a failure fails that job with the reason, and the error says it.
 func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goTranscription) (*transcribe.Recording, error) {
 	_, _ = srv.db.Exec(`UPDATE jobs SET device_id = ? WHERE id = ?`, serverDevice, start.ID)
+	var streamMu sync.Mutex
+	streamActive := false
+	streamEnded := false
+	finishStream := func(status, reason string) {
+		streamMu.Lock()
+		active := streamActive && !streamEnded
+		if active {
+			streamEnded = true
+		}
+		streamMu.Unlock()
+		if active {
+			srv.live.endTranscriptStream(plan.userID, plan.fileID, start.ID, status, reason)
+		}
+	}
 	failAs := func(message string) (*transcribe.Recording, error) {
+		finishStream("failed", message)
 		srv.jobEnds(start.ID, start.UserID, `state = 'failed', error = ?, error_code = 'internal'`, message)
 		return nil, errors.New(message)
 	}
@@ -505,6 +520,28 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 			return
 		}
 		say(stage, nil)
+	}
+	var beatMu sync.Mutex
+	lastBeatAt := time.Now()
+	cfg.OnPartial = func(phase string, blocks []transcribe.Block, speakers map[string]transcribe.Speaker, doneParts, totalParts int) {
+		streamMu.Lock()
+		streamActive = true
+		streamMu.Unlock()
+		srv.live.publishTranscriptStream(plan.userID, plan.fileID, start.ID, phase, blocks, speakers, doneParts, totalParts)
+		now := time.Now()
+		beatMu.Lock()
+		shouldBeat := now.Sub(lastBeatAt) >= 3*time.Second
+		if shouldBeat {
+			lastBeatAt = now
+		}
+		beatMu.Unlock()
+		if shouldBeat {
+			msg := "Transcrevendo"
+			if totalParts > 1 {
+				msg = fmt.Sprintf("Transcrevendo · parte %d de %d", min(doneParts, totalParts), totalParts)
+			}
+			srv.jobHeartbeat(start.ID, plan.userID, msg)
+		}
 	}
 	transcribeMetricCtx := withMetricScope(ctx, MetricScope{
 		JobID:   start.ID,
@@ -583,6 +620,7 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 			<-screenDone
 		}
 		if ctx.Err() != nil {
+			finishStream("cancelled", "Cancelado por você.")
 			return nil, ctx.Err()
 		}
 		return fail(err.Error())
@@ -632,6 +670,7 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 		}
 		if err != nil {
 			if ctx.Err() != nil {
+				finishStream("cancelled", "Cancelado por você.")
 				return nil, ctx.Err()
 			}
 			return failAs(err.Error() + " A transcrição de antes ficou como estava. " + withoutScreen)
@@ -667,6 +706,7 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 		return fail("o texto não foi guardado na nota: " + err.Error())
 	}
 	srv.noteTranscribed(plan, title, stages, startedAt, language)
+	finishStream("done", "")
 	spentMu.Lock()
 	srv.logf("jobs: %s transcrição no Go: %.1f s, US$ %.4f", start.ID, srv.now().Sub(startedAt).Seconds(), spent)
 	spentMu.Unlock()

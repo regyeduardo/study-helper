@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "Estudo — Legendas do YouTube",
+  "short_name": "Estudo YT",
+  "version": "1.0.0",
+  "description": "Auxiliar silencioso do Estudo para obter legendas de vídeos do YouTube em segundo plano usando sua rede.",
+  "permissions": [],
+  "host_permissions": [
+    "https://www.youtube.com/*"
+  ],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://study.ryns.me/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["bridge.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "youtube-helper@study.ryns.me",
+      "strict_min_version": "109.0"
+    }
+  }
+}

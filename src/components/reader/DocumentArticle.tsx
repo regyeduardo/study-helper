@@ -372,26 +372,61 @@ function ExplanationMenu({ ids, rect, onDone }: { ids: string[]; rect: DOMRect; 
 export function DocumentBody({ fileId, compact = false }: { fileId: string; compact?: boolean }) {
   const { meta, opened, error } = useDocument(fileId)
   const live = useJobsStore(state => state.live[fileId])
+  const liveMeta = useJobsStore(state => state.liveMeta[fileId])
+  const streamEnded = useJobsStore(state => state.streamEnded[fileId])
+  const clearStreamEnded = useJobsStore(state => state.clearStreamEnded)
   const job = useJobsStore(state => state.jobs.find(item => item.fileId === fileId && item.status === 'running'))
   const cancel = useJobsStore(state => state.cancel)
   // the account writing this note shows as one written here: its stage and Cancelar, never "ainda não foi escrita" (25/11)
   const inAccount = useAccountJobsStore(state => writingJob(state.jobs, fileId))
   const writing = job ?? (inAccount ? asNoteJob(inAccount, 'generation') : undefined)
-  // Spec 009 (FR-012): hydrate active progressive markdown snapshot on open/reload/reconnect
+  const [hasBelow, setHasBelow] = useState(false)
+  const articleRef = useRef<HTMLElement>(null)
+  // Spec 009 (FR-012) & Spec 010 (US1): hydrate active progressive markdown snapshot on open, reload, reconnect, and visibilitychange
   useEffect(() => {
-    if (!inAccount || inAccount.state !== 'running' || live) return
+    if (!inAccount || inAccount.state !== 'running') return
     let active = true
-    void noteStream(fileId)
-      .then(snap => {
-        if (active && snap.active && typeof snap.markdown === 'string') {
-          useJobsStore.getState().setLiveStream(fileId, snap.jobId ?? inAccount.id, snap.seq ?? 1, snap.markdown)
-        }
-      })
-      .catch(() => undefined)
+    const hydrate = () => {
+      void noteStream(fileId)
+        .then(snap => {
+          if (active && snap.active && typeof snap.markdown === 'string') {
+            useJobsStore.getState().setLiveStream(fileId, snap.jobId ?? inAccount.id, snap.seq ?? 1, snap.markdown, {
+              kind: snap.kind,
+              phase: snap.phase,
+              doneParts: snap.doneParts,
+              totalParts: snap.totalParts,
+            })
+          }
+        })
+        .catch(() => undefined)
+    }
+    if (!live) hydrate()
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') hydrate()
+    }
+    document.addEventListener('visibilitychange', onVisible)
     return () => {
       active = false
+      document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [fileId, inAccount?.id, inAccount?.state, live])
+  }, [fileId, inAccount?.id, inAccount?.state, Boolean(live)])
+  // Scroll-anchor detection: never force auto-scroll; offer a quiet "Novos trechos abaixo ↓" chip only when user scrolled up
+  useEffect(() => {
+    if (!live) {
+      setHasBelow(false)
+      return
+    }
+    const scroller = articleRef.current?.closest('.pane-scroll, main') ?? document.scrollingElement
+    if (!scroller) return
+    const check = () => {
+      const gap = scroller.scrollHeight - (scroller.scrollTop + scroller.clientHeight)
+      setHasBelow(gap > 160)
+    }
+    check()
+    const target = scroller === document.scrollingElement ? window : scroller
+    target.addEventListener('scroll', check, { passive: true })
+    return () => target.removeEventListener('scroll', check)
+  }, [live])
   const search = new URLSearchParams(useLocation().search)
   const asked = Number(search.get('t'))
   // the words of the search that opened the note (FR-074)
@@ -474,11 +509,37 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
   const keepMarks = (marks: RecordingMark[]) => saveMarks(fileId, marks)
 
   return (
-    <article className="article" style={compact ? { padding: 0 } : undefined}>
+    <article ref={articleRef} className="article" style={compact ? { padding: 0 } : undefined}>
       {!readOnly && <TagSuggestion meta={meta} />}
       {!readOnly && <SyncLocalBanner fileId={fileId} />}
       <DocumentHead meta={meta} onInfo={showInfo} transcribed={transcribed} />
       {error && <div className="banner">{error}</div>}
+      {!writing && streamEnded && (
+        <div className="banner reader-stream-interrupted" role="alert">
+          <span>
+            {streamEnded.status === 'cancelled'
+              ? 'Geração cancelada antes de terminar. O conteúdo exibido antes era apenas parcial.'
+              : `Geração interrompida${streamEnded.reason ? `: ${streamEnded.reason}` : '.'} O texto parcial não foi salvo como definitivo.`}
+          </span>
+          <div className="reader-stream-interrupted-actions">
+            {!readOnly && (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => {
+                  clearStreamEnded(fileId)
+                  ui.open({ kind: 'pending', fileId: meta.id })
+                }}
+              >
+                Tentar de novo
+              </button>
+            )}
+            <button type="button" className="ibtn banner-close" aria-label="Fechar aviso" onClick={() => clearStreamEnded(fileId)}>
+              <Icon name="x" />
+            </button>
+          </div>
+        </div>
+      )}
       {meta.status !== 'ready' && !writing && (
         <div className="empty" style={{ margin: '24px auto' }}>
           <Icon name="file" />
@@ -493,11 +554,29 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
         <div className="reader-live reader-live-wait">
           <div className="reader-live-body">
             <WaitStatus wait={waitOfNoteJob(writing)} />
+            {liveMeta?.totalParts && liveMeta.totalParts > 1 && (
+              <div className="reader-live-parts" aria-live="polite">
+                Seção {Math.min(liveMeta.doneParts ?? 0, liveMeta.totalParts)} de {liveMeta.totalParts}
+              </div>
+            )}
           </div>
           <button type="button" className="btn danger reader-live-cancel" onClick={() => (job ? cancel(job.id) : inAccount && void useAccountJobsStore.getState().cancel(inAccount.id).catch(() => undefined))}>
             Cancelar
           </button>
         </div>
+      )}
+      {live && hasBelow && (
+        <button
+          type="button"
+          className="reader-live-jump"
+          aria-label="Ir para os novos trechos abaixo"
+          onClick={() => {
+            const scroller = articleRef.current?.closest('.pane-scroll, main') ?? document.scrollingElement
+            scroller?.scrollTo?.({ top: scroller.scrollHeight, behavior: 'smooth' })
+          }}
+        >
+          Novos trechos abaixo ↓
+        </button>
       )}
       {opening ? (
         <Opening />

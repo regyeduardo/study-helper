@@ -119,6 +119,47 @@ func (a *serverAtaAI) Text(ctx context.Context, pass, system, user string, o gen
 	return text, nil
 }
 
+// StreamText streams an Ata pass progressively via StreamWithFallback (Spec 010 US1).
+func (a *serverAtaAI) StreamText(ctx context.Context, pass, system, user string, o generate.TextOptions, onDelta func(string)) (string, error) {
+	use := passStep[pass]
+	if use == "" {
+		use = "ata"
+	}
+	pick := a.uidFor(pass)
+	chain := a.srv.ResolveFallbackChain(use, pick)
+	if len(chain) == 0 {
+		return "", errors.New("nenhum modelo de IA do servidor escreve a ata: escolha um em Configurações › Inteligência artificial")
+	}
+	maxTokens := o.Max
+	if maxTokens <= 0 {
+		maxTokens = 6000
+	}
+	if reasoning.MatchString(chain[0].Model) {
+		maxTokens = min(maxAtaTokens, maxTokens*2)
+	}
+	temperature := ataTemperature
+	if o.Temperature != nil {
+		temperature = *o.Temperature
+	}
+	opts := transcribe.AskOptions{
+		MaxTokens:    maxTokens,
+		Temperature:  &temperature,
+		JSONMode:     o.JSON,
+		JSONSchema:   o.JSONSchema,
+		CacheSystem:  o.CacheSystem || o.SharedPrefix != "",
+		SharedPrefix: o.SharedPrefix,
+	}
+	text, usage, _, err := a.srv.StreamWithFallback(withStage(ctx, "ata_"+pass), use, pick, user, system, opts, onDelta, nil)
+	if err != nil {
+		return "", err
+	}
+	a.mu.Lock()
+	a.used[pass] = usage.Model
+	a.cost += usage.Cost
+	a.mu.Unlock()
+	return text, nil
+}
+
 func (a *serverAtaAI) See(context.Context, []string, string, int) (string, error) {
 	return "", errors.New("sem leitura da tela nesta ata")
 }
@@ -277,8 +318,25 @@ func (srv *Server) ataPlan(ctx context.Context, userID string, args []json.RawMe
 			}
 		}
 		activity := srv.startActivity(ctx, userID, map[string]any{"kind": "meeting", "label": "Ata: " + source.Name, "origin": origin, "destination": destination, "fileId": at})
+		noteID := ""
+		var isStreamActive func() bool
 		fail := func(reason string) error {
 			after := context.WithoutCancel(ctx)
+			endStatus := "failed"
+			endReason := reason
+			if ctx.Err() != nil {
+				endStatus = "cancelled"
+				endReason = "Cancelado por você."
+			}
+			if noteID != "" && isStreamActive != nil && isStreamActive() {
+				srv.live.endStreamWithReason(userID, noteID, start.ID, endStatus, endReason)
+			}
+			if noteID != "" {
+				_ = srv.changeNote(userID, noteID, func(row *libraryRow, meta map[string]any) (string, bool) {
+					meta["status"] = "pending"
+					return row.Name, true
+				})
+			}
 			if ctx.Err() != nil {
 				srv.finishActivity(after, userID, activity, "cancelled", "Cancelado por você.")
 				return ctx.Err()
@@ -294,7 +352,44 @@ func (srv *Server) ataPlan(ctx context.Context, userID string, args []json.RawMe
 		if err != nil {
 			return fail(err.Error())
 		}
-		done, err := generate.BuildAta(ctx, generate.AtaRequest{Recording: recording, Marks: marks, Parts: parts, Model: model, StartedAt: meetingStart(source, meta), Instruction: instruction, ExactTerms: exact, Screen: screen, Progress: func(message string) { srv.jobSays(start.ID, userID, message, nil) }}, writer)
+		// Spec 010 US1: create or mark destination Ata note as "generating" before BuildAta so the reader can follow the live stream immediately.
+		if replaced != nil {
+			noteID = replaced.ID
+			_ = srv.changeNote(userID, noteID, func(row *libraryRow, meta map[string]any) (string, bool) {
+				meta["status"] = "generating"
+				return row.Name, true
+			})
+		} else {
+			fresh, err := findRow(srv.db, userID, fileID)
+			if err != nil || fresh == nil {
+				return fail("A nota de origem não está mais lá.")
+			}
+			folderID := place.FolderID
+			if home {
+				if folderID, err = srv.homeFolder(userID, fresh); err != nil {
+					return fail("A pasta da nota não foi feita: " + err.Error())
+				}
+			}
+			noteID, err = srv.newNote(ctx, userID, map[string]any{"name": "Ata: " + fresh.Name, "type": "meeting", "description": "gerado de " + fresh.Name, "folderId": optional(folderID), "parentFileId": fileID, "status": "generating",
+				"origin": map[string]any{"input": "text", "name": fresh.Name, "storage": "none"}}, sourceOf{})
+			if err != nil {
+				return fail("A ata não foi criada: " + err.Error())
+			}
+		}
+		emitSnap, checkActive := srv.newNoteStreamer(userID, noteID, start.ID, "ata", "Escrevendo a ata")
+		isStreamActive = checkActive
+		done, err := generate.BuildAta(ctx, generate.AtaRequest{
+			Recording:   recording,
+			Marks:       marks,
+			Parts:       parts,
+			Model:       model,
+			StartedAt:   meetingStart(source, meta),
+			Instruction: instruction,
+			ExactTerms:  exact,
+			Screen:      screen,
+			Progress:    func(message string) { srv.jobSays(start.ID, userID, message, nil) },
+			OnStream:    emitSnap,
+		}, writer)
 		if err != nil {
 			return fail(ataFailure(err))
 		}
@@ -327,26 +422,6 @@ func (srv *Server) ataPlan(ctx context.Context, userID string, args []json.RawMe
 		if kind == "video" && asked != "transcricao" {
 			made["steps"] = srv.stepsOf(chosen)
 		}
-		noteID := ""
-		if replaced != nil {
-			noteID = replaced.ID
-		} else {
-			fresh, err := findRow(srv.db, userID, fileID)
-			if err != nil || fresh == nil {
-				return fail("A nota de origem não está mais lá.")
-			}
-			folderID := place.FolderID
-			if home {
-				if folderID, err = srv.homeFolder(userID, fresh); err != nil {
-					return fail("A pasta da nota não foi feita: " + err.Error())
-				}
-			}
-			noteID, err = srv.newNote(ctx, userID, map[string]any{"name": "Ata: " + fresh.Name, "type": "meeting", "description": "gerado de " + fresh.Name, "folderId": optional(folderID), "parentFileId": fileID, "status": "ready",
-				"origin": map[string]any{"input": "text", "name": fresh.Name, "storage": "none"}}, sourceOf{})
-			if err != nil {
-				return fail("A ata não foi criada: " + err.Error())
-			}
-		}
 		// the note is the Ata; its document keeps how it was made (the old map and deck of the note stay as they were)
 		note, _ := findRow(srv.db, userID, noteID)
 		documents := map[string]any{"documents": []any{document}, "cards": nil, "mindmap": nil}
@@ -369,10 +444,13 @@ func (srv *Server) ataPlan(ctx context.Context, userID string, args []json.RawMe
 			return fail("A ata não foi guardada: " + err.Error())
 		}
 		if err := srv.changeNote(userID, noteID, func(row *libraryRow, meta map[string]any) (string, bool) {
-			meta["made"], meta["words"], meta["readingMinutes"], meta["updated"] = made, wordCount(done.Markdown), readingMinutes(done.Markdown), srv.stamp()
+			meta["status"], meta["made"], meta["words"], meta["readingMinutes"], meta["updated"] = "ready", made, wordCount(done.Markdown), readingMinutes(done.Markdown), srv.stamp()
 			return row.Name, true
 		}); err != nil {
 			return fail("A ata não foi guardada: " + err.Error())
+		}
+		if isStreamActive != nil && isStreamActive() {
+			srv.live.endStreamWithReason(userID, noteID, start.ID, "done", "")
 		}
 		srv.finishActivity(ctx, userID, activity, "done", "Ata pronta.")
 		result, _ := json.Marshal(noteID)

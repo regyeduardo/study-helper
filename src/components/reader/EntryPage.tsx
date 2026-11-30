@@ -20,6 +20,7 @@ import { WaitStatus } from '@/components/ui/WaitStatus'
 import { useDocument } from '@/hooks/use-document'
 import { asNoteJob, noteAccountJob, TRANSCRIBING, useAccountJobsStore, waitOfNoteJob } from '@/stores/account-jobs'
 import { useSyncStore } from '@/stores/sync'
+import { noteStream } from '@/controllers/api.controller'
 import { usePathName } from '@/hooks/use-library-view'
 import { descendantsOf, familyCount } from '@/lib/family'
 import { isSourceNote, mediaLength, mediaOf } from '@/lib/file-types'
@@ -279,13 +280,73 @@ function Transcript({ entry, opened, canTranscribe, canPlay, playback, marking }
     void useSyncStore.getState().syncNow().catch(() => undefined)
   }, [ended, entry.id])
   const job = here ?? (inAccount ? asNoteJob(inAccount, 'transcription') : undefined)
+  const liveTranscript = useJobsStore(state => state.liveTranscript[entry.id])
+  const streamEnded = useJobsStore(state => state.streamEnded[entry.id])
+  // Spec 010 (US1): hydrate active transcript_stream on open, reconnect, or tab visibility return
+  useEffect(() => {
+    if (!inAccount || inAccount.state !== 'running') return
+    let active = true
+    const hydrate = () => {
+      void noteStream(entry.id)
+        .then(snap => {
+          if (active && snap.active && snap.streamType === 'transcript' && Array.isArray(snap.blocks)) {
+            useJobsStore.getState().setLiveTranscript(entry.id, snap.jobId ?? inAccount.id, snap.seq ?? 1, {
+              phase: snap.phase ?? 'transcribing',
+              doneParts: snap.doneParts ?? 0,
+              totalParts: snap.totalParts ?? 0,
+              speakers: snap.speakers ?? {},
+              blocks: snap.blocks,
+            })
+          }
+        })
+        .catch(() => undefined)
+    }
+    hydrate()
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') hydrate()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      active = false
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [entry.id, inAccount?.id, inAccount?.state])
   if (!opened) return <div className="muted">Abrindo…</div>
   const { recording, transcript } = opened.sidecar
   const running = job?.status === 'running'
   // a transcription asked in a window offers it again, as it was filled in; one of the account is asked again there
   const retry = here?.retry
   const again = here ? (retry && !readOnly ? () => (dismiss(here.id), openOverlay(retry)) : undefined) : inAccount && !readOnly ? () => void useAccountJobsStore.getState().retry(inAccount.id).catch(() => undefined) : undefined
-  const status = job && (running ? <JobProgress job={job} /> : job.error && <Failure text={job.error} onRetry={again} />)
+  const interrupted = !running && streamEnded && (streamEnded.status === 'failed' || streamEnded.status === 'cancelled')
+  const status = job ? (
+    running ? (
+      <JobProgress job={job} />
+    ) : (
+      job.error && <Failure text={job.error} onRetry={again} />
+    )
+  ) : interrupted ? (
+    <Failure text={streamEnded.reason ? `Transcrição interrompida: ${streamEnded.reason}` : 'Transcrição interrompida antes de terminar.'} onRetry={again} />
+  ) : null
+  if (running && liveTranscript?.blocks.length) {
+    const liveRecording = {
+      blocks: liveTranscript.blocks,
+      speakers: Object.values(liveTranscript.speakers ?? {}).map(s => ({ ...s, suggested: false })),
+      marks: recording?.marks ?? [],
+    }
+    return (
+      <>
+        {status}
+        <TranscriptTab
+          recording={liveRecording}
+          name={entry.name}
+          time={playback.time}
+          onPlay={canPlay ? playback.playFrom : undefined}
+          tools={false}
+          live={{ phase: liveTranscript.phase, doneParts: liveTranscript.doneParts, totalParts: liveTranscript.totalParts }}
+        />
+      </>
+    )
+  }
   if (recording?.blocks.length) {
     // The same rename as in the note: every speech of that voice, the transcript, the note's text and the notes born of it (FR-060)
     const rename = (speakerId: string, name: string) => renameSpeakerOnClick(entry.id, speakerId, name)

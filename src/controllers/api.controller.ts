@@ -80,11 +80,17 @@ export interface RecommendedFallback {
 
 export interface NoteStreamSnapshot {
   active: boolean
+  streamType?: 'note' | 'transcript'
   fileId?: string
   jobId?: string
+  kind?: string
   seq?: number
   phase?: string
+  doneParts?: number
+  totalParts?: number
   markdown?: string
+  blocks?: { speaker: string; start: number; end: number; text: string }[]
+  speakers?: Record<string, { id: string; name: string }>
 }
 
 export interface AdminMetricsSummary {
@@ -220,18 +226,99 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+const DEVICE_TOKEN_KEY = 'study-helper-device-token'
+let memAccessToken: string | null = null
+let memAccessExpAt = 0
+
+export interface AuthExchangeResult {
+  deviceToken: string
+  accessToken: string
+  expiresIn: number
+}
+
+export function isStandaloneMode(): boolean {
+  if (typeof window === 'undefined') return false
+  const nav = window.navigator as Navigator & { standalone?: boolean }
+  return Boolean(nav.standalone) || Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches)
+}
+
+export function storeAuthTokens(tokens: AuthExchangeResult): void {
+  memAccessToken = tokens.accessToken
+  memAccessExpAt = Date.now() + Math.max(30, (tokens.expiresIn || 300) - 15) * 1000
+  try {
+    localStorage.setItem(DEVICE_TOKEN_KEY, tokens.deviceToken)
+  } catch {
+    // Private browsing or disabled storage: keep in-memory token for this session
+  }
+}
+
+export function clearStoredAuthTokens(): void {
+  memAccessToken = null
+  memAccessExpAt = 0
+  try {
+    localStorage.removeItem(DEVICE_TOKEN_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+function readDeviceToken(): string | null {
+  try {
+    return localStorage.getItem(DEVICE_TOKEN_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function getBearerToken(preferDevice = false): string | null {
+  if (!preferDevice && memAccessToken && Date.now() < memAccessExpAt) return memAccessToken
+  return readDeviceToken() ?? memAccessToken
+}
+
+/** Extracts #auth_code=... from the URL fragment and immediately cleans the URL via history.replaceState (FR-013). */
+export function consumeAuthCodeFromHash(): string | null {
+  if (typeof window === 'undefined') return null
+  const hash = window.location.hash
+  if (!hash || !hash.includes('auth_code=')) return null
+  const params = new URLSearchParams(hash.replace(/^#/, ''))
+  const code = params.get('auth_code')
+  if (!code) return null
+  params.delete('auth_code')
+  const rest = params.toString()
+  const cleanUrl = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ''}`
+  try {
+    window.history.replaceState(window.history.state, '', cleanUrl)
+  } catch {
+    // ignore
+  }
+  return code
+}
+
+async function request<T>(method: string, path: string, body?: unknown, preferDevice = false): Promise<T> {
   const headers: Record<string, string> = {}
   if (method !== 'GET') headers['X-Estudo'] = '1'
   if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const bearer = getBearerToken(preferDevice)
+  if (bearer) headers['Authorization'] = `Bearer ${bearer}`
   let response: Response
   try {
     response = await fetch(`${env.apiUrl}${path}`, { method, credentials: 'include', headers, body: body === undefined ? undefined : JSON.stringify(body) })
   } catch {
     throw new ApiError(0, 'offline')
   }
+  const renewed = response.headers?.get?.('X-Estudo-Access-Token')
+  if (renewed) {
+    memAccessToken = renewed
+    memAccessExpAt = Date.now() + 285_000
+  }
   const answer = (await response.json().catch(() => ({}))) as Record<string, unknown>
   if (!response.ok) {
+    // If short JWT expired/rejected and we hold a persistent deviceToken, retry once with deviceToken to renew seamlessly
+    if (response.status === 401 && !preferDevice && memAccessToken && readDeviceToken()) {
+      memAccessToken = null
+      memAccessExpAt = 0
+      return request<T>(method, path, body, true)
+    }
     const { error, ...data } = answer
     throw new ApiError(response.status, typeof error === 'string' ? error : 'internal_error', data)
   }
@@ -253,13 +340,30 @@ export async function getMe(): Promise<ServerMe | null> {
 
 /** Where "Entrar com o Google" goes: the server does the sign-in and comes back to `returnTo`, a path of the app. */
 export function googleSignInUrl(returnTo: string): string {
-  return `${env.apiUrl}/v1/auth/google/start?return_to=${encodeURIComponent(returnTo)}`
+  const mode = isStandaloneMode() ? '&mode=standalone' : ''
+  return `${env.apiUrl}/v1/auth/google/start?return_to=${encodeURIComponent(returnTo)}${mode}`
 }
+
+export async function exchangeAuthCode(code: string): Promise<AuthExchangeResult> {
+  const res = await request<AuthExchangeResult>('POST', '/v1/auth/exchange', { code })
+  storeAuthTokens(res)
+  return res
+}
+
+export const requestLiveTicket = () => request<{ ticket: string }>('POST', '/v1/live/ticket').then(r => r.ticket)
+export const requestMediaTicket = (fileId: string) =>
+  request<{ ticket: string; expiresAt: string }>('POST', `/v1/media/${encodeURIComponent(fileId)}/ticket`)
 
 export const loginWithPassword = (email: string, password: string) => request<{ user: { id: string; email: string } }>('POST', '/v1/auth/password/login', { email, password })
 export const registerWithPassword = (email: string, password: string, name: string) =>
   request<{ user: { id: string; email: string } }>('POST', '/v1/auth/password/register', { email, password, name })
-export const logout = () => request<{ ok: true }>('POST', '/v1/auth/logout')
+export const logout = async () => {
+  try {
+    return await request<{ ok: true }>('POST', '/v1/auth/logout')
+  } finally {
+    clearStoredAuthTokens()
+  }
+}
 /** Opens the server session with the Google access token the app already holds (no second sign-in screen). */
 export const loginWithGoogleToken = (accessToken: string) => request<{ ok: true }>('POST', '/v1/auth/google/token', { accessToken })
 
@@ -304,6 +408,20 @@ export const adminMetrics = (params: { window?: '24h' | '7d' | '30d'; kind?: str
 }
 export const adminJobMetrics = (jobId: string) => request<AdminJobMetricsResponse>('GET', `/v1/admin/metrics/jobs/${encodeURIComponent(jobId)}`)
 export const noteStream = (noteId: string) => request<NoteStreamSnapshot>('GET', `/v1/notes/${encodeURIComponent(noteId)}/stream`)
+
+export interface YoutubeDelegateReply {
+  ok: boolean
+  source: 'extension' | 'browser'
+  title?: string
+  language?: string
+  autoGenerated?: boolean
+  content?: string
+  errorCode?: string
+  reason?: string
+}
+
+export const replyYoutubeDelegate = (reqId: string, body: YoutubeDelegateReply) =>
+  request<{ accepted: boolean }>('POST', `/v1/sources/youtube/delegate/${encodeURIComponent(reqId)}`, { body })
 
 /** Spec 008 (FR-011, FR-017, FR-021, FR-027): server REST endpoints for chats, moves, Drive migration/sync, and Local job ack. */
 export interface ServerChatMessage {

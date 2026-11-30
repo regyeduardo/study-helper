@@ -1,9 +1,65 @@
 import { env } from '@/lib/env'
 
 /**
- * The live channel of the App (spec 003, entrega 4, contract api-biblioteca.md): the server says when the map changed, so another
- * device's change shows in seconds (SC-004). Without the channel, the app asks every 15 s and keeps trying to open it again.
+ * The live channel of the App (spec 003/007/009/010): the server says when the map changed, pushes jobs,
+ * progressive streams (note_stream for Aula/Explicação/Ata and transcript_stream for Transcrição),
+ * and background YouTube caption delegation requests (yt_fetch_request).
+ * Without the channel, the app asks every 15 s and keeps trying to open it again.
  */
+
+export interface LiveTranscriptBlock {
+  speaker: string
+  start: number
+  end: number
+  text: string
+}
+
+export interface LiveTranscriptSpeaker {
+  id: string
+  name: string
+}
+
+export interface LiveNoteStreamMsg {
+  fileId: string
+  jobId: string
+  kind?: string
+  seq: number
+  phase: string
+  doneParts?: number
+  totalParts?: number
+  markdown: string
+}
+
+export interface LiveStreamEndMsg {
+  fileId: string
+  jobId: string
+  status: string
+  reason?: string
+}
+
+export interface LiveTranscriptStreamMsg {
+  fileId: string
+  jobId: string
+  seq: number
+  phase: string
+  doneParts: number
+  totalParts: number
+  speakers: Record<string, LiveTranscriptSpeaker>
+  blocks: LiveTranscriptBlock[]
+}
+
+export interface LiveYoutubeFetchRequest {
+  reqId: string
+  videoId: string
+  url: string
+  language: string
+  timeoutMs: number
+}
+
+export interface LiveCapabilities {
+  youtubeExtension: boolean
+  clientKind?: string
+}
 
 export interface LiveHandlers {
   /** What this device already has: the server answers "map" at once when it has more. */
@@ -13,9 +69,20 @@ export interface LiveHandlers {
   onAccess?: (access: { status: string; deleteAt?: string }) => void
   /** A job of generating in the account changed (spec 007, história 2). */
   onJob?: (job: unknown) => void
-  /** Spec 009 (FR-012): progressive markdown chunk while an Aula/Explicação is being written on the server. */
-  onNoteStream?: (msg: { fileId: string; jobId: string; seq: number; phase: string; markdown: string }) => void
-  onNoteStreamEnd?: (msg: { fileId: string; jobId: string; status: string }) => void
+  /** Spec 009/010: progressive markdown chunk while an Aula/Explicação/Ata is being written on the server. */
+  onNoteStream?: (msg: LiveNoteStreamMsg) => void
+  onNoteStreamEnd?: (msg: LiveStreamEndMsg) => void
+  /** Spec 010 (US1): progressive transcript blocks while a Transcrição is running on the server. */
+  onTranscriptStream?: (msg: LiveTranscriptStreamMsg) => void
+  onTranscriptStreamEnd?: (msg: LiveStreamEndMsg) => void
+  /** Spec 010 (US3): silent background YouTube caption request delegated by the server. */
+  onYoutubeFetchRequest?: (req: LiveYoutubeFetchRequest) => void
+  /** Optional capabilities announced in hello (e.g. YouTube companion extension available). */
+  capabilities?: () => LiveCapabilities | undefined
+  /** Optional short-lived WebSocket auth ticket provider (Spec 010 US4 iOS ITP fallback). */
+  ticket?: () => Promise<string | null>
+  /** Optional callback when tab becomes visible again (re-hydrate streams after iOS suspension). */
+  onResume?: () => void
 }
 
 const POLL_MS = 15_000
@@ -28,10 +95,9 @@ export function openLive(handlers: LiveHandlers): () => void {
   let retry: ReturnType<typeof setTimeout> | null = null
   let tries = 0
   let stopped = false
-  const url = `${env.apiUrl.replace(/^http/, 'ws')}/v1/live`
+  let connecting = false
+  const baseUrl = `${env.apiUrl.replace(/^http/, 'ws')}/v1/live`
 
-  // without the channel, what changed is asked at once (the library opens from this device's copy without asking, spec 007 T028),
-  // then every 15 s
   const startPolling = () => {
     if (poll) return
     handlers.onMap()
@@ -42,18 +108,35 @@ export function openLive(handlers: LiveHandlers): () => void {
     poll = null
   }
 
-  const connect = () => {
-    if (stopped) return
+  const sendHello = () => {
+    if (!socket) return
+    if (typeof socket.readyState === 'number' && socket.readyState !== 1) return
+    const caps = handlers.capabilities?.()
+    socket.send(JSON.stringify({ type: 'hello', seq: handlers.seq(), ...(caps ? { capabilities: caps } : {}) }))
+  }
+
+  const connect = async () => {
+    if (stopped || connecting) return
+    connecting = true
+    let url = baseUrl
     try {
+      const ticket = handlers.ticket ? await handlers.ticket().catch(() => null) : null
+      if (stopped) {
+        connecting = false
+        return
+      }
+      if (ticket) url = `${baseUrl}?ticket=${encodeURIComponent(ticket)}`
       socket = new WebSocket(url)
     } catch {
+      connecting = false
       startPolling()
       return scheduleRetry()
     }
+    connecting = false
     socket.onopen = () => {
       tries = 0
       stopPolling()
-      socket?.send(JSON.stringify({ type: 'hello', seq: handlers.seq() }))
+      sendHello()
     }
     socket.onmessage = event => {
       let message: { type?: string; [field: string]: unknown }
@@ -70,8 +153,11 @@ export function openLive(handlers: LiveHandlers): () => void {
         handlers.onNoteStream?.({
           fileId: message.fileId,
           jobId: String(message.jobId ?? ''),
+          ...(typeof message.kind === 'string' ? { kind: message.kind } : {}),
           seq: Number(message.seq) || 0,
           phase: String(message.phase ?? 'writing'),
+          ...(typeof message.doneParts === 'number' ? { doneParts: message.doneParts } : {}),
+          ...(typeof message.totalParts === 'number' ? { totalParts: message.totalParts } : {}),
           markdown: message.markdown,
         })
       } else if (message.type === 'note_stream_end' && typeof message.fileId === 'string') {
@@ -79,6 +165,33 @@ export function openLive(handlers: LiveHandlers): () => void {
           fileId: message.fileId,
           jobId: String(message.jobId ?? ''),
           status: String(message.status ?? 'done'),
+          ...(typeof message.reason === 'string' && message.reason ? { reason: message.reason } : {}),
+        })
+      } else if (message.type === 'transcript_stream' && typeof message.fileId === 'string' && Array.isArray(message.blocks)) {
+        handlers.onTranscriptStream?.({
+          fileId: message.fileId,
+          jobId: String(message.jobId ?? ''),
+          seq: Number(message.seq) || 0,
+          phase: String(message.phase ?? 'transcribing'),
+          doneParts: Number(message.doneParts) || 0,
+          totalParts: Number(message.totalParts) || 0,
+          speakers: (message.speakers as Record<string, LiveTranscriptSpeaker>) ?? {},
+          blocks: message.blocks as LiveTranscriptBlock[],
+        })
+      } else if (message.type === 'transcript_stream_end' && typeof message.fileId === 'string') {
+        handlers.onTranscriptStreamEnd?.({
+          fileId: message.fileId,
+          jobId: String(message.jobId ?? ''),
+          status: String(message.status ?? 'done'),
+          ...(typeof message.reason === 'string' && message.reason ? { reason: message.reason } : {}),
+        })
+      } else if (message.type === 'yt_fetch_request' && typeof message.reqId === 'string' && typeof message.videoId === 'string') {
+        handlers.onYoutubeFetchRequest?.({
+          reqId: message.reqId,
+          videoId: message.videoId,
+          url: String(message.url ?? `https://www.youtube.com/watch?v=${message.videoId}`),
+          language: String(message.language ?? ''),
+          timeoutMs: Number(message.timeoutMs) || 12_000,
         })
       }
     }
@@ -95,13 +208,35 @@ export function openLive(handlers: LiveHandlers): () => void {
     retry = setTimeout(() => {
       retry = null
       tries += 1
-      connect()
+      void connect()
     }, RETRY_MS[Math.min(tries, RETRY_MS.length - 1)])
   }
 
-  connect()
+  const onVisibility = () => {
+    if (stopped || typeof document === 'undefined' || document.visibilityState !== 'visible') return
+    handlers.onResume?.()
+    if (!socket || socket.readyState === WebSocket.CLOSED || socket.readyState === WebSocket.CLOSING) {
+      if (retry) {
+        clearTimeout(retry)
+        retry = null
+      }
+      tries = 0
+      void connect()
+    } else if (socket.readyState === WebSocket.OPEN) {
+      sendHello()
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility)
+  }
+
+  void connect()
   return () => {
     stopped = true
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
     stopPolling()
     if (retry) clearTimeout(retry)
     retry = null
