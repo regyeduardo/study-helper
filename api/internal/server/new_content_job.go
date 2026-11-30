@@ -380,7 +380,7 @@ func (srv *Server) runAuxiliaryJob(ctx context.Context, start JobStart, userID, 
 		Gaps           []string                     `json:"gaps"`
 		WrongQuestions []generate.GapQuestionDetail `json:"wrongQuestions"`
 		Options        any                          `json:"options"`
-		Plan         struct {
+		Plan           struct {
 			Title   string `json:"title"`
 			Modules []struct {
 				Title   string `json:"title"`

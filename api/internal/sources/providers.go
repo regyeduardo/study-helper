@@ -180,8 +180,8 @@ func (p ytDlpProvider) Fetch(ctx context.Context, videoID, rawURL, language stri
 		return CaptionResult{}, &CaptionError{Code: "network", Message: "yt-dlp não conseguiu ler os metadados de legenda."}
 	}
 	var meta struct {
-		Title             string `json:"title"`
-		Subtitles         map[string][]struct {
+		Title     string `json:"title"`
+		Subtitles map[string][]struct {
 			Ext string `json:"ext"`
 			URL string `json:"url"`
 		} `json:"subtitles"`

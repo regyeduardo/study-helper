@@ -53,12 +53,12 @@ type Config struct {
 	// Private lets Download reach an address of an internal network (only the tests, whose fake services are local).
 	Private bool
 	// Spec 010: resilient multi-provider YouTube caption configuration (all optional).
-	SupadataAPIKey   string
-	SupadataBaseURL  string
-	TranscriptAPIKey string
+	SupadataAPIKey    string
+	SupadataBaseURL   string
+	TranscriptAPIKey  string
 	TranscriptAPIBase string
-	ProxyURL         string
-	YtDlpPath        string
+	ProxyURL          string
+	YtDlpPath         string
 	// LegacyFallback enables youtube-transcript.ai as last resort when nil (default true for backward compat) or *true.
 	LegacyFallback *bool
 	// InnertubeURL and WatchBaseURL override YouTube endpoints in tests.
