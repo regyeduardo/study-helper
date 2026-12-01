@@ -42,6 +42,7 @@ interface Props {
   card: Card
   locale: string
   slot: Slot
+  lang?: 'native' | 'target'
   answer: Answer
   onAnswer: (answer: Answer) => void
   /** After "Conferir": the answer is fixed and the right one shows. */
@@ -68,8 +69,8 @@ function rightIndex(card: Card, slot: Slot): number {
 }
 
 /** One listening card (delivery 1): what the voice says and how to answer it. */
-export function ListenCard({ card, locale, slot, answer, onAnswer, checked, result, autoPlay = true }: Props) {
-  const options = choices(card, slot)
+export function ListenCard({ card, locale, slot, lang = 'native', answer, onAnswer, checked, result, autoPlay = true }: Props) {
+  const options = choices(card, slot, lang)
   const right = rightIndex(card, slot)
   const chips = card.type === 'find_diff' || card.type === 'stress'
   return (

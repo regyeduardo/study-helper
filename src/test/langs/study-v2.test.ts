@@ -1,0 +1,126 @@
+import { describe, expect, it } from 'vitest'
+
+import type { Card, LanguageText } from '@/controllers/langs.controller'
+import { answer, currentOf, goTo, type Knowledge, langOf, partLeft, PARTS, SHOWN, startStudy, type StudyState, taught } from '@/lib/langs/study'
+import { stageOf, stageSlug } from '@/lib/langs/stage'
+
+const mc = (id: string, extra: Partial<Card> = {}): Card => ({
+  id,
+  type: 'mc',
+  skill: 'read',
+  q: `Pergunta ${id}`,
+  qEn: `Question ${id}`,
+  opts: ['a', 'b', 'c', 'd', 'e'],
+  optsEn: ['A', 'B', 'C', 'D', 'E'],
+  a: 0,
+  ...extra,
+})
+
+const NOW = new Date('2026-11-30T12:00:00Z')
+const none = () => 0
+
+function makeText(): LanguageText {
+  return {
+    id: 't1',
+    language: 'en',
+    locale: 'en-US',
+    title: 'Estudo Completo',
+    status: 'ready',
+    lines: ['I used to take off early.', 'The rain kept falling.'],
+    equivalences: [],
+    items: {
+      rain: { area: 'lexico', kind: 'word', stage: 1, label: 'rain', meaning: 'chuva', test: [mc('rain_1', { covers: ['rain'] }), mc('rain_2', { covers: ['rain'] })] },
+      used_to: { area: 'gramatica', kind: 'structure', stage: 2, label: 'used to', meaning: 'costumava', needs: ['rain'], test: [mc('used_1'), mc('used_2')] },
+      take_off: {
+        area: 'lexico',
+        kind: 'phrasal_verb',
+        stage: 3,
+        label: 'take off',
+        meaning: 'decolar / sair',
+        test: [
+          mc('take_1'),
+          { id: 'take_speak', type: 'speak', skill: 'speak', stage: 3, mode: 'repeat', q: 'Repita:', qEn: 'Repeat:', say: 'I take off early.', target: 'I take off early.', covers: ['take_off'] },
+        ],
+      },
+    },
+    practice: [
+      { id: 'p_vocab', type: 'listen_mc', skill: 'listen', stage: 1, q: 'Ouça:', qEn: 'Listen:', say: 'Rain', opts: ['chuva', 'sol', 'vento', 'mar', 'céu'], optsEn: ['rain', 'sun', 'wind', 'sea', 'sky'], a: 0, covers: ['rain'] },
+      { id: 'p_expr_speak', type: 'speak', skill: 'speak', stage: 3, mode: 'repeat', q: 'Fale:', say: 'Take off', target: 'Take off', covers: ['take_off'] },
+    ],
+    context: [mc('c1', { dp: 'literal', stage: 4 })],
+    facets: [],
+  }
+}
+
+describe('Idiomas v2 — 4 etapas, speak habilitado e idioma-alvo progressivo', () => {
+  it('mapeia área/tipo deterministicamente para etapas 1, 2 e 3', () => {
+    expect(stageOf('lexico', 'word')).toBe(1)
+    expect(stageOf('gramatica', 'structure')).toBe(2)
+    expect(stageOf('fonologia', 'linking')).toBe(2)
+    expect(stageOf('lexico', 'phrasal_verb')).toBe(3)
+    expect(stageOf('semantica', 'sense')).toBe(3)
+    expect(stageSlug(1)).toBe('vocab')
+    expect(stageSlug(2)).toBe('grammar')
+    expect(stageSlug(3)).toBe('expressions')
+    expect(stageSlug(4)).toBe('context')
+  })
+
+  it('habilita speak em SHOWN e organiza o estudo nas 4 etapas clicáveis', () => {
+    expect(SHOWN).toContain('speak')
+    expect(PARTS).toEqual(['vocab', 'grammar', 'expressions', 'context'])
+
+    const t = makeText()
+    const state = startStudy(t, {}, NOW, none)
+    expect(state.step).toBe('vocab')
+    expect(partLeft(state, 'vocab')).toBe(2) // item rain + practice p_vocab
+    expect(partLeft(state, 'grammar')).toBe(1) // item used_to
+    expect(partLeft(state, 'expressions')).toBe(2) // item take_off + practice p_expr_speak
+    expect(partLeft(state, 'context')).toBe(1) // c1
+
+    // Switching stages preserves position independently
+    const inExpr = goTo(state, 'expressions')
+    expect(inExpr.step).toBe('expressions')
+    const curExpr = currentOf(inExpr, t)
+    expect(curExpr.kind).toBe('card')
+    const afterOne = answer(inExpr, t, {}, true, 'native')
+    expect(partLeft(afterOne, 'expressions')).toBe(1)
+
+    const backToVocab = goTo(afterOne, 'vocab')
+    expect(backToVocab.step).toBe('vocab')
+    expect(partLeft(backToVocab, 'vocab')).toBe(2)
+  })
+
+  it('errou um item -> ensina e testa de novo dentro da etapa até concluir todas as 4 etapas', () => {
+    const t = makeText()
+    let state = startStudy(t, {}, NOW, none)
+    state = answer(state, t, {}, false, 'native')
+    const teachCur = currentOf(state, t)
+    expect(teachCur.kind).toBe('teach')
+    state = taught(state)
+    const retryCur = currentOf(state, t)
+    expect(retryCur.kind === 'card' && retryCur.card.id).toBe('rain_2')
+  })
+
+  it('começa em português para item novo e passa para o idioma estudado conforme domínio (recuando após 2 erros seguidos)', () => {
+    const t = makeText()
+    const state = startStudy(t, {}, NOW, none)
+    const rainCard = t.items.rain.test[0]
+
+    // Brand-new item without knowledge starts in native PT
+    expect(langOf(rainCard, state, {})).toBe('native')
+
+    // Once item is proven in base or session, escalates to target language
+    const knownBase: Knowledge = { rain: { recognize: 'learning', due: false } }
+    expect(langOf(rainCard, state, knownBase)).toBe('target')
+
+    // Two consecutive errors in target language silently fall back to native until 2 right
+    let s: StudyState = { ...state, proven: { rain: true } }
+    s = answer(s, t, knownBase, false, 'target')
+    expect(s.ptMode).toBe(false)
+    // Next card answered wrong in target triggers ptMode
+    s = { ...s, enWrong: 1 }
+    s = answer(goTo(s, 'expressions'), t, knownBase, false, 'target')
+    expect(s.ptMode).toBe(true)
+    expect(langOf(rainCard, s, knownBase)).toBe('native')
+  })
+})

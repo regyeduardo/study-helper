@@ -5,7 +5,7 @@
  * is (constitution IV). The AI is the person's own, or the app's through the server (`aiFetch` decides).
  */
 import { ApiError } from '@/controllers/api.controller'
-import type { Card } from '@/controllers/langs.controller'
+import type { AddTermsResult, Card, Item } from '@/controllers/langs.controller'
 import type { BrowserLangs, GenerationProgress, Reported } from '@/lib/langs/browser/base'
 import type { Content } from '@/lib/langs/content'
 import { linesOf } from '@/lib/langs/content'
@@ -91,23 +91,23 @@ const RULES = `ANSWER with ONE JSON object only (no text around it), with these 
       "ex": ["Don't give up! = Não desista!"],
       "needs": ["give", "up"],       // ids it needs to be known before (no cycles)
       "facets": {"spoken": "...", "written": "...", "parts": "...", "meaning": "...", "senses": "...", "associations": "...", "grammar": "...", "collocations": "...", "use": "..."},  // only the ones that matter
-      "test": [ 2 or 3 closed cards that prove the item, of different types; AT LEAST ONE is a listening card (listen_mc, dictation or dictation_gap). They are shared with other people: use your own example sentences, NEVER a sentence of the piece ]
+      "test": [ 2 or 3 closed cards of DIFFERENT senses (mix read/write, listen, and speak). Use clear generic example sentences, NEVER a unique sentence from the piece ]
     }
   },
-  "practice": [ closed cards made from THE SENTENCES OF THE PIECE; each one is solved by itself, without remembering the text. MOST ARE LISTENING CARDS (see LISTENING below) ],
-  "context":  [ closed comprehension cards about the piece (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao ]
+  "practice": [ closed cards applying the piece's sentences across ALL senses (read, listen, write/order/dictation_gap, speak); each one is self-contained without needing to remember the text ],
+  "context":  [ closed comprehension cards about the piece (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao; vary senses ]
 }
 
-CARD: common fields "id" (unique in the whole answer), "type", "skill" (read | listen | speak), "q" (the question in Portuguese), "qEn" (optional), "covers" (item ids the card trains), "needs" (item ids needed to understand the question in the studied language), "expl" (shown after answering).
+CARD: common fields "id" (unique in the whole answer), "type", "skill" (read | listen | speak), "q" (question in Portuguese), "qEn" (same question in the studied language), "covers" (item ids the card trains), "needs" (item ids needed to understand the question in the studied language), "expl" (shown after answering).
 type          fields                                                      skill
 mc            opts (exactly 5), a (index of the right one), optsEn?       read
 tf            a (true/false); q is the statement                          read
-gap           text with exactly one ___, opts (exactly 5), a              read
+gap           text with exactly one ___, opts (exactly 5), a, optsEn?     read
 order         tokens (the pieces, shuffled), answer (the sentence)        read
 match         pairs [[left, right], ...] (2 or more)                      read
-odd           opts (exactly 5), a (index of the odd one)                  read
-listen_mc     say (the sentence the voice says), opts (exactly 5), a     listen
-minimal_pair  pair [x, y] (two different words; the app says one)        listen
+odd           opts (exactly 5), a (index of the odd one), optsEn?         read
+listen_mc     say (the sentence the voice says), opts (exactly 5), a, optsEn? listen
+minimal_pair  pair [x, y] (two different words; the app says one)         listen
 same_diff     say [x, y], a ("same" or "diff")                            listen
 find_diff     text (shown), say (the audio, with ONE word changed), a (index of that word in text, counting words split by spaces)   listen
 stress        word, syllables (they make the word together), a (index of the strong syllable)   listen
@@ -115,13 +115,10 @@ dictation     say (the sentence to write)                                 listen
 dictation_gap say, text (say with ___ for each blank), answers (one list of accepted answers per blank; the blanks filled must give say)   listen
 speak         mode (repeat | read | shadow | answer | translate), say?, target, accept []   speak
 
-LISTENING (the person studies by listening): "practice" MUST have, for this piece:
-- one "dictation" for EVERY sentence of the piece (say = the sentence exactly as written);
-- at least 2 "dictation_gap" (the key words of the piece as blanks);
-- at least 1 "find_diff" and 1 "listen_mc" (the meaning of a sentence);
-- 1 "minimal_pair" or "same_diff" for each sound of the piece that confuses Brazilians (ship/sheep, walk/work, think/sink);
-- 1 "stress" for each word of 3 or more syllables.
-Reading cards may come after these.
+BALANCED MULTIMODAL MIX (ALL 4 SENSES — NO REPETITIVE BLOAT):
+- Do NOT generate a dictation for every line of the piece. Pick only the most useful sentences!
+- Across each piece's "practice", balance reading/writing (mc, gap, order, match, odd, tf), listening (listen_mc, dictation_gap, find_diff, minimal_pair/same_diff/stress only when genuinely tricky, at most 2 dictations per piece) and speaking (2 to 4 "speak" cards under 10 seconds).
+- ALWAYS include "qEn" and "optsEn" when natural so questions can progress into the target language.
 
 RULES:
 - In "gap" and "dictation_gap" the sentence with the blank goes in "text" with exactly "___" for each blank; "q" only asks ("Complete:").
@@ -440,5 +437,37 @@ Answer with ONE JSON object only: {"card": {...}}`
       if (last instanceof InvalidContent) throw last
     }
     throw last
+  }
+
+  /** Adds 1..50 standalone words or terms in Drive/Local mode: reuses existing items first, batches new ones in 1 AI call. */
+  async addTerms(code: string, rawTerms: string[]): Promise<AddTermsResult> {
+    const cleaned = [...new Set(rawTerms.flatMap(t => t.split(/\r?\n/)).map(s => s.trim().replace(/\s+/g, ' ')).filter(Boolean))]
+    if (!cleaned.length || cleaned.length > 50) throw new ApiError(400, 'invalid_terms')
+    const detail = await this.langs.getLanguage(code)
+    const base = await this.langs.base(code)
+    const byNorm = new Map<string, string>()
+    for (const item of base.list) byNorm.set(item.label.trim().toLowerCase(), item.id)
+    const reusedIds = new Set<string>()
+    const missing: string[] = []
+    for (const term of cleaned) {
+      const hit = byNorm.get(term.toLowerCase())
+      if (hit) reusedIds.add(hit)
+      else missing.push(term)
+    }
+    const toSave: Record<string, Item> = {}
+    let newEquiv: string[][] = []
+    if (missing.length) {
+      const req = `You write standalone study items for a Brazilian learning ${detail.name} (code "${code}").\nCreate ONE item in "items" for EACH term below with 2 or 3 test cards across different senses (read, listen, speak) and include "qEn"/"optsEn". Keep "practice": [] and "context": [].\n\nTERMS:\n${missing.join('\n')}\n\n${RULES}`
+      const { piece } = await this.ask(req, base.graph, base.equivalences)
+      Object.assign(toSave, piece.items)
+      newEquiv = piece.equivalences
+    }
+    if (reusedIds.size) {
+      const rev = await this.langs.getReview(code, { limit: 100 })
+      for (const id of reusedIds) {
+        if (rev.items[id]) toSave[id] = rev.items[id]
+      }
+    }
+    return this.langs.saveStandaloneItems(code, toSave, newEquiv, reusedIds)
   }
 }

@@ -63,6 +63,7 @@
 .lg-text-sub.bad{color:var(--bad)}
 .lg-text-sub .spin{width:12px;height:12px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite}
 .lg-text-act{display:flex;align-items:center;gap:6px;flex:none}
+.lg-text-act .btn{min-inline-size:138px;justify-content:center}
 .lg-newtext{display:grid;gap:10px}
 .lg-newtext textarea{min-height:200px;font-size:13.5px;line-height:1.5}
 .lg-count{margin:0;font-size:12px;color:var(--fg-faint);font-variant-numeric:tabular-nums}
@@ -143,8 +144,8 @@
 .lg-results span{font-size:12.5px;color:var(--fg-muted)}
 
 @media (prefers-reduced-motion:reduce){
-  .lg-progress i{transition:none}
-  .lg-text-sub .spin{animation:none;border-top-color:var(--border)}
+  .lg-progress i,.lg-vu-bar i{transition:none}
+  .lg-text-sub .spin,.lg-speak-status .spin{animation:none;border-top-color:var(--border)}
   .lg-opt:active:not(:disabled),.lg-chip:active:not(:disabled){transform:none}
 }
 
@@ -191,6 +192,96 @@
 .lg-examples{margin:0;padding-left:20px;display:grid;gap:4px;line-height:1.5}
 .lg-aspects summary{cursor:pointer;color:var(--fg-muted);min-height:44px;display:flex;align-items:center}
 .lg-aspects ul{margin:4px 0 0;padding-left:20px;display:grid;gap:6px;line-height:1.5}
-.lg-context{max-height:min(40vh,320px);max-height:min(40dvh,320px);overflow:auto;padding:12px 14px;border:1px solid var(--border-muted);border-radius:10px;background:var(--bg-subtle);font-size:15px;line-height:1.6}
+.lg-context{max-height:min(40vh,320px);max-height:min(40dvh,320px);overflow:auto;overscroll-behavior:contain;padding:12px 14px;border:1px solid var(--border-muted);border-radius:10px;background:var(--bg-subtle);font-size:15px;line-height:1.6}
 .lg-context p{margin:0}
 .lg-gen{display:grid;gap:2px;line-height:1.4}
+
+/* ---- Idiomas v2 (spec 011): review banner, 4 stages, standalone terms, SpeakCard A+B ---- */
+.lg-head-actions{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.lg-review-banner{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 16px;border:1px solid var(--accent);border-radius:12px;background:var(--accent-soft)}
+.lg-review-banner-text{display:grid;gap:3px;min-width:0}
+.lg-review-banner-text b{font-size:15px;color:var(--fg)}
+.lg-review-banner-text span{font-size:13px;color:var(--fg-muted)}
+.lg-review-banner .btn{flex:none}
+
+.lg-stage-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.lg-stage-card{display:grid;gap:8px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--fg);text-decoration:none;transition:border-color .15s,background-color .15s;touch-action:manipulation}
+.lg-stage-card:hover{border-color:var(--accent);background:var(--bg-hover)}
+.lg-stage-card:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.lg-stage-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.lg-stage-card-top b{font-size:14px;font-weight:600}
+.lg-stage-card-meta{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--fg-muted);font-variant-numeric:tabular-nums}
+.lg-due-pill{font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
+.lg-ok-pill{font-size:11.5px;font-weight:500;padding:2px 8px;border-radius:999px;background:var(--ok-soft);color:var(--ok);white-space:nowrap}
+
+.lg-sec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.lg-sec-head .blk-h{margin:0}
+.lg-sec-actions{display:flex;align-items:center;gap:6px}
+.lg-terms-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.lg-term-row{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg)}
+.lg-term-main{flex:1;min-width:0;display:grid;gap:2px}
+.lg-term-title{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.lg-term-title b{font-size:14.5px;font-weight:600}
+.lg-stage-tag{font-size:11px;font-weight:600;padding:1px 7px;border-radius:999px;border:1px solid var(--border-muted);color:var(--fg-muted);background:var(--bg-subtle)}
+.lg-stage-tag.s1{border-color:var(--border);color:var(--fg-muted)}
+.lg-stage-tag.s2{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
+.lg-stage-tag.s3{border-color:var(--ok);color:var(--ok);background:var(--ok-soft)}
+.lg-terms-empty{margin:0;font-size:13.5px;color:var(--fg-muted);line-height:1.5}
+
+.lg-step-n{font-size:11px;font-variant-numeric:tabular-nums;opacity:.8}
+
+/* SpeakCard (wireframes A + B) */
+.lg-speak{gap:14px}
+.lg-speak-mode{justify-self:start;font-size:12px;font-weight:600;padding:3px 10px;border-radius:999px;background:var(--bg-subtle);color:var(--fg-muted);border:1px solid var(--border-muted)}
+.lg-speak-words{margin:0;display:flex;flex-wrap:wrap;gap:8px;padding:14px;border-radius:10px;background:var(--bg-subtle);font-size:20px;line-height:1.4}
+.lg-word{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:8px;font-weight:600;border:1px solid transparent}
+.lg-word .ic{width:14px;height:14px;flex:none}
+.lg-word.ok{background:var(--ok-soft);color:var(--ok);border-color:var(--ok)}
+.lg-word.issue{background:var(--bad-soft);color:var(--bad);border-color:var(--bad)}
+
+.lg-speak-controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.btn.lg-hold{min-height:52px;padding:0 22px;font-size:15.5px;border-radius:12px;user-select:none;-webkit-user-select:none;touch-action:none}
+.btn.lg-hold.recording{background:var(--bad);border-color:var(--bad);color:#fff}
+.lg-speak-toggle{min-height:44px}
+
+.lg-vu{display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--fg-muted);font-variant-numeric:tabular-nums}
+.lg-vu-bar{flex:1;height:8px;border-radius:999px;background:var(--bg-muted);overflow:hidden}
+.lg-vu-bar i{display:block;height:100%;background:var(--accent);transform-origin:left;transition:transform 80ms linear}
+.lg-vu-time{flex:none}
+
+.lg-speak-status{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13.5px;color:var(--fg-muted)}
+.lg-speak-status .spin{width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite}
+
+.lg-speak-result{display:grid;gap:12px}
+.lg-speak-note{margin:0;padding:10px 12px;border-radius:10px;background:var(--bg-subtle);font-size:13.5px;color:var(--fg-muted)}
+.lg-tips{display:grid;gap:6px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-subtle)}
+.lg-tips h4{margin:0;font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.02em;color:var(--fg-muted)}
+.lg-tips ul{margin:0;padding-left:18px;display:grid;gap:5px;font-size:14px;line-height:1.45}
+
+.lg-proofs{border:1px solid var(--border-muted);border-radius:10px;padding:2px 12px 10px;background:var(--bg)}
+.lg-proofs summary{cursor:pointer;min-height:42px;display:flex;align-items:center;font-size:13px;font-weight:600;color:var(--fg-muted)}
+.lg-proofs ul{list-style:none;margin:4px 0 0;padding:0;display:grid;gap:8px}
+.lg-proofs li{display:grid;gap:2px;font-size:13px;padding:6px 8px;border-radius:8px;background:var(--bg-subtle)}
+.lg-proof-head{display:flex;align-items:center;gap:6px}
+.lg-proof-head .ic{width:14px;height:14px;flex:none}
+.lg-proofs li.ok .ic{color:var(--ok)}
+.lg-proofs li.bad .ic{color:var(--bad)}
+.lg-proofs li.na .ic{color:var(--fg-faint)}
+.lg-proof-badge{margin-left:auto;font-size:11.5px;color:var(--fg-muted)}
+.lg-proof-detail{font-size:12px;color:var(--fg-muted);padding-left:20px;overflow-wrap:anywhere}
+
+.lg-speak-skip-row{display:flex;justify-content:flex-start}
+.lg-skip{min-height:44px;color:var(--fg-muted);touch-action:manipulation}
+.lg-proofs summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+
+@media (max-width:760px){
+  .lg-steps{gap:6px;padding:8px 10px}
+  .lg-stage-grid{grid-template-columns:1fr}
+  .lg-review-banner{flex-direction:column;align-items:stretch}
+  .lg-review-banner .btn{justify-content:center;min-height:44px}
+  .lg-head-actions{width:100%;margin-left:0}
+  .lg-head-actions .btn{flex:1;justify-content:center;min-height:44px}
+  .lg-term-row .ibtn{width:44px;height:44px}
+  .lg-speak-controls{flex-direction:column;align-items:stretch}
+  .btn.lg-hold,.lg-speak-toggle{justify-content:center;width:100%}
+}

@@ -5,6 +5,8 @@ services:
   api:
     image: ${API_IMAGE}
     env_file: .env
+    environment:
+      PHONEMES_URL: ${PHONEMES_URL:-}
     volumes: [estudo-data:/data]
     restart: unless-stopped
     expose: ["8080"]
@@ -12,6 +14,16 @@ services:
     shm_size: 512m
     # T180 (25/11): the api is PID 1 and never reaped the Chromium of the jobs that ended; an init does (no more defunct processes)
     init: true
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
+
+  # Spec 011: local phoneme assessment service (wav2vec2-xlsr-53 + eSpeak, $0 per call, internal network only)
+  phonemes:
+    image: ${PHONEMES_IMAGE:-estudo-phonemes:latest}
+    profiles: [phonemes]
+    mem_limit: 1g
+    cpus: 2
+    expose: ["8779"]
+    restart: unless-stopped
     logging: { driver: json-file, options: { max-size: 10m, max-file: "5" } }
 
   # Backups of the database (FR-047): Litestream copies every change to R2 (litestream.yml) and does the WAL checkpoints; the

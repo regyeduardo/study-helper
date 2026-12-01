@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/regyeduardo/study-helper/api/internal/ai"
+	"github.com/regyeduardo/study-helper/api/internal/blobs"
 )
 
 // T024: the generation of a text (one at a time per account). The text the person sent stays whole; inside, the AI gets it in pieces,
@@ -46,11 +47,27 @@ type Generator struct {
 	CallTimeout time.Duration
 	// Cache keeps every item for every account (R2); nil generates everything
 	Cache *ItemCache
+	// Catalog is the SQLite + R2 cross-user global catalog (spec 011) for items and reusable cards (stages 1..3)
+	Catalog *Catalog
 
 	mu       sync.Mutex
 	queues   map[string][]string
 	working  sync.WaitGroup
 	progress map[string]GenProgress
+}
+
+func (g *Generator) catalog() *Catalog {
+	if g.Catalog != nil {
+		return g.Catalog
+	}
+	if g.DB != nil {
+		var b blobs.Store
+		if g.Cache != nil {
+			b = g.Cache.Blobs
+		}
+		return NewCatalog(g.DB, b)
+	}
+	return nil
 }
 
 // GenProgress is how far the generation of a text is (constitution IV): parts done of how many, when it started, when the last part
@@ -81,6 +98,11 @@ func ContextMeta(ctx context.Context) (userID, textID string) {
 func withLangMeta(ctx context.Context, userID, textID string) context.Context {
 	ctx = context.WithValue(ctx, userKey{}, userID)
 	return context.WithValue(ctx, textKey{}, textID)
+}
+
+// WithContextMeta attaches userID and operation label to ctx for AI usage metrics recording.
+func WithContextMeta(ctx context.Context, userID, op string) context.Context {
+	return withLangMeta(ctx, userID, op)
 }
 
 // ProgressOf is the generation of the text running now; nil when it did not start (waiting in the queue) or ended.
@@ -253,7 +275,20 @@ func (g *Generator) generate(ctx context.Context, user, code, name string, lines
 		merged.Equivalences = existing
 		existingEquiv = existing
 	}
+	cat := g.catalog()
 	index := g.Cache.Index(ctx, code)
+	if cat != nil {
+		seenReady := map[string]bool{}
+		for _, r := range index {
+			seenReady[r.ID] = true
+		}
+		for _, r := range cat.ReadyItems(code) {
+			if !seenReady[r.ID] {
+				seenReady[r.ID] = true
+				index = append(index, r)
+			}
+		}
+	}
 	mine := make([]ReadyItem, 0, len(base))
 	for _, item := range base {
 		mine = append(mine, ReadyItem{ID: item.ID, Label: item.Label, Kind: item.Kind})
@@ -352,7 +387,25 @@ func (g *Generator) generate(ctx context.Context, user, code, name string, lines
 			needCache = append(needCache, item.ID)
 		}
 	}
-	cachedItems, _ := g.Cache.GetMany(ctx, code, needCache)
+	cachedItems := map[string]CachedItem{}
+	if cat != nil && len(needCache) > 0 {
+		for k, v := range cat.GetItems(code, needCache) {
+			cachedItems[k] = v
+		}
+	}
+	missingCache := []string{}
+	for _, id := range needCache {
+		if _, ok := cachedItems[id]; !ok {
+			missingCache = append(missingCache, id)
+		}
+	}
+	if len(missingCache) > 0 {
+		if fromBlobs, err := g.Cache.GetMany(ctx, code, missingCache); err == nil {
+			for k, v := range fromBlobs {
+				cachedItems[k] = v
+			}
+		}
+	}
 
 	// Merge chunk results in deterministic index order 0..len(pieces)-1.
 	fromCache := map[string]bool{}
@@ -378,10 +431,40 @@ func (g *Generator) generate(ctx context.Context, user, code, name string, lines
 		return Content{}, "", fmt.Errorf("%w: %s", errInvalidContent, strings.Join(problems[:min(len(problems), 5)], "; "))
 	}
 
-	// Keep every new item for everyone in a single concurrent batch + single index.json commit.
+	// Assign deterministic stages (1..4) and persist new items + reusable cards (stages 1..3) to cross-user catalog (R2 + SQLite).
+	now := g.now()
+	stamp := Stamp(now)
+	for _, id := range merged.Items.Keys {
+		it := merged.Items.ByID[id]
+		it.Stage = StageOf(it.Area, it.Kind)
+		for i := range it.Test {
+			it.Test[i].Stage = it.Stage
+		}
+		merged.Items.ByID[id] = it
+	}
+	for i := range merged.Practice {
+		merged.Practice[i].Stage = CardStage(merged.Practice[i], merged.Items.ByID, "practice")
+	}
+	for i := range merged.Context {
+		merged.Context[i].Stage = StageContext
+	}
+	if cat != nil {
+		for _, id := range merged.Items.Keys {
+			if !fromCache[id] {
+				_ = cat.PutItem(ctx, code, id, merged.Items.ByID[id], used, now)
+			}
+		}
+		for _, card := range merged.Practice {
+			itemID := ""
+			if len(card.Covers) == 1 {
+				itemID = card.Covers[0]
+			}
+			_, _ = cat.PutCard(ctx, code, itemID, card.Stage, card, now)
+		}
+		cat.PutEquivalences(code, merged.Equivalences, now)
+	}
 	if g.Cache != nil {
 		toCache := make([]CachedItem, 0, len(merged.Items.Keys))
-		stamp := Stamp(g.now())
 		for _, id := range merged.Items.Keys {
 			if fromCache[id] {
 				continue

@@ -15,6 +15,7 @@ services:
       # spec 007: the clock moved for the deadline tests (`ESTUDO_AGORA=+25h npm run api:dev`), only on this local service
       ESTUDO_DEV: "1"
       ESTUDO_AGORA: ${ESTUDO_AGORA:-}
+      PHONEMES_URL: ${PHONEMES_URL:-http://phonemes:8779}
     extra_hosts: ["host.docker.internal:host-gateway"]
     shm_size: 512m
     volumes: [estudo-local:/data]

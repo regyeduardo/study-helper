@@ -2,10 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/regyeduardo/study-helper/api/internal/ai"
 	"github.com/regyeduardo/study-helper/api/internal/langs"
@@ -20,18 +23,23 @@ var languageErrors = map[error]struct {
 	status int
 	code   string
 }{
-	langs.ErrLanguageExists:  {http.StatusConflict, "language_exists"},
-	langs.ErrInvalidLanguage: {http.StatusUnprocessableEntity, "invalid_language"},
-	langs.ErrNotFound:        {http.StatusNotFound, "not_found"},
-	langs.ErrTitleRequired:   {http.StatusUnprocessableEntity, "title_required"},
-	langs.ErrTextRequired:    {http.StatusUnprocessableEntity, "text_required"},
-	langs.ErrTextTooLarge:    {http.StatusRequestEntityTooLarge, "text_too_large"},
-	langs.ErrNotFailed:       {http.StatusConflict, "not_failed"},
-	langs.ErrInvalidAnswer:   {http.StatusUnprocessableEntity, "invalid_answer"},
-	speech.ErrInvalidText:    {http.StatusUnprocessableEntity, "invalid_text"},
-	langs.ErrInvalidReason:   {http.StatusUnprocessableEntity, "invalid_reason"},
-	ai.ErrProviderDown:       {http.StatusBadGateway, "provider_down"},
-	ai.ErrNoKey:              {http.StatusServiceUnavailable, "ai_not_configured"},
+	langs.ErrLanguageExists:     {http.StatusConflict, "language_exists"},
+	langs.ErrInvalidLanguage:    {http.StatusUnprocessableEntity, "invalid_language"},
+	langs.ErrNotFound:           {http.StatusNotFound, "not_found"},
+	langs.ErrTitleRequired:      {http.StatusUnprocessableEntity, "title_required"},
+	langs.ErrTextRequired:       {http.StatusUnprocessableEntity, "text_required"},
+	langs.ErrTextTooLarge:       {http.StatusRequestEntityTooLarge, "text_too_large"},
+	langs.ErrNotFailed:          {http.StatusConflict, "not_failed"},
+	langs.ErrInvalidAnswer:      {http.StatusUnprocessableEntity, "invalid_answer"},
+	langs.ErrInvalidTerms:       {http.StatusBadRequest, "invalid_terms"},
+	speech.ErrInvalidText:       {http.StatusUnprocessableEntity, "invalid_text"},
+	speech.ErrAudioTooLong:      {http.StatusRequestEntityTooLarge, "audio_too_long"},
+	speech.ErrAudioInvalid:      {http.StatusUnprocessableEntity, "audio_invalid"},
+	speech.ErrRecordingNotFound: {http.StatusNotFound, "not_found"},
+	speech.ErrRecordingExpired:  {http.StatusGone, "recording_expired"},
+	langs.ErrInvalidReason:      {http.StatusUnprocessableEntity, "invalid_reason"},
+	ai.ErrProviderDown:          {http.StatusBadGateway, "provider_down"},
+	ai.ErrNoKey:                 {http.StatusServiceUnavailable, "ai_not_configured"},
 }
 
 func languageFail(w http.ResponseWriter, err error) {
@@ -60,9 +68,15 @@ func (srv *Server) startLanguages() {
 		HTTP:      httpClient,
 		MaxTokens: 16384,
 		OnCall: func(ctx context.Context, u ai.ChatUsage, callErr error) {
-			userID, _ := langs.ContextMeta(ctx)
+			userID, op := langs.ContextMeta(ctx)
 			if userID == "" {
 				return
+			}
+			stage := "langs_generate"
+			if op == "terms" {
+				stage = "langs_terms"
+			} else if op == "speech_assess" {
+				stage = "langs_speech"
 			}
 			status := "ok"
 			errCode, errMsg := "", ""
@@ -80,7 +94,7 @@ func (srv *Server) startLanguages() {
 				UserID:            userID,
 				JobKind:           "langs",
 				UseName:           "idiomas",
-				Stage:             "langs_generate",
+				Stage:             stage,
 				Provider:          u.Provider,
 				Model:             u.Model,
 				Status:            status,
@@ -107,8 +121,27 @@ func (srv *Server) startLanguages() {
 		voice = srv.cfg.Voice
 	}
 	first, _ := ai.ModelFor("idiomas-gerar", "")
-	srv.generator = &langs.Generator{DB: srv.db, AI: writer, Models: append([]ai.Model{first}, ai.Ladder("idiomas-gerar")...), Now: srv.cfg.Now, Cache: &langs.ItemCache{Blobs: srv.cfg.Blobs}}
-	srv.tts = &speech.TTS{AI: voice, Blobs: srv.cfg.Blobs, LeadIn: srv.cfg.LeadIn}
+	srv.generator = &langs.Generator{
+		DB:      srv.db,
+		AI:      writer,
+		Models:  append([]ai.Model{first}, ai.Ladder("idiomas-gerar")...),
+		Now:     srv.cfg.Now,
+		Cache:   &langs.ItemCache{Blobs: srv.cfg.Blobs},
+		Catalog: langs.NewCatalog(srv.db, srv.cfg.Blobs),
+	}
+	srv.tts = &speech.TTS{AI: voice, Blobs: srv.cfg.Blobs, DB: srv.db, LeadIn: srv.cfg.LeadIn}
+	var speechAI speech.SpeechAI = client
+	if srv.cfg.SpeechAI != nil {
+		speechAI = srv.cfg.SpeechAI
+	}
+	srv.assessor = &speech.Assessor{
+		DB:          srv.db,
+		Blobs:       srv.cfg.Blobs,
+		AI:          speechAI,
+		PhonemesURL: srv.cfg.PhonemesURL,
+		HTTP:        httpClient,
+		Now:         srv.cfg.Now,
+	}
 }
 
 // ResumeLanguages puts back in the queue the texts left generating when the server stopped.
@@ -310,6 +343,145 @@ func (srv *Server) speak(w http.ResponseWriter, r *http.Request, s *Session) {
 	w.Header().Set("Content-Type", "audio/mpeg")
 	w.Header().Set("Content-Length", strconv.Itoa(len(audio)))
 	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(audio)
+}
+
+// addTerms adds 1..50 standalone words or multi-word terms (global catalog reuse first, 1 AI batch for new ones).
+func (srv *Server) addTerms(w http.ResponseWriter, r *http.Request, s *Session) {
+	var body struct {
+		Terms []string `json:"terms"`
+		Text  string   `json:"text"`
+	}
+	if !readJSON(r, &body) {
+		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	raw := body.Terms
+	if len(raw) == 0 && strings.TrimSpace(body.Text) != "" {
+		raw = []string{body.Text}
+	}
+	res, err := srv.generator.AddTerms(r.Context(), s.User.ID, r.PathValue("code"), raw)
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (srv *Server) listTerms(w http.ResponseWriter, r *http.Request, s *Session) {
+	terms, err := langs.ListStandaloneTerms(srv.db, s.User.ID, r.PathValue("code"), srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"terms": terms})
+}
+
+func (srv *Server) deleteTerm(w http.ResponseWriter, r *http.Request, s *Session) {
+	if err := langs.DeleteStandaloneTerm(srv.db, s.User.ID, r.PathValue("code"), r.PathValue("id")); err != nil {
+		languageFail(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// getReview returns due/relearning cards across stages 1..3 (all texts + standalone terms), never stage 4 context.
+func (srv *Server) getReview(w http.ResponseWriter, r *http.Request, s *Session) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	stage := langs.ParseStage(q.Get("stage"))
+	if stage == langs.StageContext {
+		stage = 0
+	}
+	rev, err := langs.Review(srv.db, s.User.ID, r.PathValue("code"), langs.ReviewOptions{
+		Limit:  limit,
+		Stage:  stage,
+		Source: strings.TrimSpace(q.Get("source")),
+	}, srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rev)
+}
+
+// assessSpeech evaluates learner pronunciation with independent proofs (local phonemes + Whisper + Gemini listener).
+func (srv *Server) assessSpeech(w http.ResponseWriter, r *http.Request, s *Session) {
+	var (
+		audio    []byte
+		expected string
+		langCode string
+		cardID   string
+		accept   []string
+	)
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(speech.MaxAudioBytes + (256 << 10)); err != nil {
+			fail(w, http.StatusRequestEntityTooLarge, "audio_too_long", nil)
+			return
+		}
+		file, _, err := r.FormFile("audio")
+		if err != nil {
+			fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+			return
+		}
+		defer file.Close()
+		audio, err = io.ReadAll(io.LimitReader(file, speech.MaxAudioBytes+1))
+		if err != nil {
+			fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+			return
+		}
+		expected = r.FormValue("expected")
+		langCode = r.FormValue("lang")
+		cardID = r.FormValue("cardId")
+		if rawAcc := strings.TrimSpace(r.FormValue("accept")); rawAcc != "" {
+			_ = json.Unmarshal([]byte(rawAcc), &accept)
+		}
+	} else {
+		var body struct {
+			Audio    string   `json:"audio"`
+			Expected string   `json:"expected"`
+			Lang     string   `json:"lang"`
+			CardID   string   `json:"cardId"`
+			Accept   []string `json:"accept"`
+		}
+		if !readJSON(r, &body) {
+			fail(w, http.StatusBadRequest, "invalid_body", nil)
+			return
+		}
+		decoded, err := base64.StdEncoding.DecodeString(body.Audio)
+		if err != nil {
+			fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+			return
+		}
+		audio, expected, langCode, cardID, accept = decoded, body.Expected, body.Lang, body.CardID, body.Accept
+	}
+
+	res, err := srv.assessor.Assess(langs.WithContextMeta(r.Context(), s.User.ID, "speech_assess"), speech.AssessRequest{
+		UserID:   s.User.ID,
+		Lang:     langCode,
+		CardID:   cardID,
+		Expected: expected,
+		Accept:   accept,
+		Audio:    audio,
+	})
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (srv *Server) getRecording(w http.ResponseWriter, r *http.Request, s *Session) {
+	audio, err := srv.assessor.GetRecording(r.Context(), s.User.ID, r.PathValue("id"))
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", strconv.Itoa(len(audio)))
+	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(audio)
 }

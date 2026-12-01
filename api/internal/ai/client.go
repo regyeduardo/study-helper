@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -275,4 +276,87 @@ func (c *Client) Transcribe(ctx context.Context, model Model, audio []byte, lang
 		return "", ErrProviderDown
 	}
 	return answer.Text, nil
+}
+
+// ListenAudio sends a WAV recording + prompt to an audio-capable chat model (e.g. Gemini on OpenRouter)
+// using OpenAI-compatible input_audio base64 blocks, reporting token/cost usage via OnCall/OnUsage.
+func (c *Client) ListenAudio(ctx context.Context, model Model, audio []byte, prompt, format string) (string, ChatUsage, error) {
+	started := time.Now()
+	if format == "" {
+		format = "wav"
+	}
+	request := map[string]any{
+		"model": model.ID,
+		"messages": []map[string]any{{
+			"role": "user",
+			"content": []map[string]any{
+				{"type": "text", "text": prompt},
+				{"type": "input_audio", "input_audio": map[string]string{
+					"data":   base64.StdEncoding.EncodeToString(audio),
+					"format": format,
+				}},
+			},
+		}},
+		"response_format": map[string]string{"type": "json_object"},
+	}
+	if c.MaxTokens > 0 {
+		request["max_tokens"] = min(c.MaxTokens, 2048)
+	}
+	body, _ := json.Marshal(request)
+	out, err := c.do(ctx, model, "/chat/completions", "application/json", body)
+	if err != nil {
+		u := ChatUsage{Provider: model.Provider, Model: model.ID, DurationMs: time.Since(started).Milliseconds()}
+		if c.OnCall != nil {
+			c.OnCall(ctx, u, err)
+		}
+		return "", u, err
+	}
+	var answer struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage struct {
+			PromptTokens     int      `json:"prompt_tokens"`
+			CompletionTokens int      `json:"completion_tokens"`
+			Cost             *float64 `json:"cost"`
+			EstimatedCost    *float64 `json:"estimated_cost"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(out, &answer) != nil || len(answer.Choices) == 0 {
+		u := ChatUsage{Provider: model.Provider, Model: model.ID, DurationMs: time.Since(started).Milliseconds()}
+		if c.OnCall != nil {
+			c.OnCall(ctx, u, ErrProviderDown)
+		}
+		return "", u, ErrProviderDown
+	}
+	usage := ChatUsage{
+		Provider:     model.Provider,
+		Model:        model.ID,
+		InputTokens:  answer.Usage.PromptTokens,
+		OutputTokens: answer.Usage.CompletionTokens,
+		FinishReason: answer.Choices[0].FinishReason,
+		DurationMs:   time.Since(started).Milliseconds(),
+	}
+	switch {
+	case answer.Usage.Cost != nil && *answer.Usage.Cost >= 0:
+		usage.Cost = *answer.Usage.Cost
+	case answer.Usage.EstimatedCost != nil && *answer.Usage.EstimatedCost >= 0:
+		usage.Cost = *answer.Usage.EstimatedCost
+		usage.CostEstimated = true
+	case usage.InputTokens > 0 || usage.OutputTokens > 0:
+		if est, ok := EstimateCostUSD(model.Provider, model.ID, usage.InputTokens, usage.OutputTokens, 0); ok {
+			usage.Cost = est
+			usage.CostEstimated = true
+		}
+	}
+	if c.OnUsage != nil {
+		c.OnUsage(usage)
+	}
+	if c.OnCall != nil {
+		c.OnCall(ctx, usage, nil)
+	}
+	return answer.Choices[0].Message.Content, usage, nil
 }

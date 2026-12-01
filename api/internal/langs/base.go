@@ -38,7 +38,7 @@ func TextOut(db *sql.DB, user, code, id string) (Text, Status, error) {
 		return out, Status{}, err
 	}
 	out.Practice, out.Context = []Card{}, []Card{}
-	rows, err := db.Query(`SELECT tc.part, COALESCE(c.item_id, ''), c.data FROM lang_text_cards tc
+	rows, err := db.Query(`SELECT tc.part, COALESCE(c.item_id, ''), c.stage, c.data FROM lang_text_cards tc
 		JOIN lang_cards c ON c.user_id = tc.user_id AND c.language = tc.language AND c.id = tc.card_id
 		WHERE tc.user_id = ? AND tc.text_id = ? ORDER BY tc.position`, user, id)
 	if err != nil {
@@ -47,12 +47,20 @@ func TextOut(db *sql.DB, user, code, id string) (Text, Status, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var part, item, data string
-		if err := rows.Scan(&part, &item, &data); err != nil {
+		var stage int
+		if err := rows.Scan(&part, &item, &stage, &data); err != nil {
 			return out, Status{}, err
 		}
 		var card Card
 		if err := json.Unmarshal([]byte(data), &card); err != nil {
 			return out, Status{}, err
+		}
+		if part == "context" {
+			card.Stage = StageContext
+		} else if stage >= StageVocab && stage <= StageContext {
+			card.Stage = stage
+		} else {
+			card.Stage = CardStage(card, out.Items.ByID, part)
 		}
 		switch part {
 		case "test":
@@ -60,7 +68,7 @@ func TextOut(db *sql.DB, user, code, id string) (Text, Status, error) {
 				it.Test = append(it.Test, card)
 				out.Items.ByID[item] = it
 			}
-		case "practice":
+		case "practice", "vocab", "grammar", "expressions":
 			out.Practice = append(out.Practice, card)
 		case "context":
 			out.Context = append(out.Context, card)
@@ -164,8 +172,11 @@ func scanItem(rows *sql.Rows) (string, Item, error) {
 	var id, data string
 	var word, pattern, core sql.NullString
 	var it Item
-	if err := rows.Scan(&id, &it.Area, &it.Kind, &it.Label, &it.Meaning, &word, &pattern, &core, &data); err != nil {
+	if err := rows.Scan(&id, &it.Area, &it.Kind, &it.Label, &it.Meaning, &word, &pattern, &core, &data, &it.Stage, &it.Source); err != nil {
 		return "", it, err
+	}
+	if it.Stage < StageVocab || it.Stage > StageExpressions {
+		it.Stage = StageOf(it.Area, it.Kind)
 	}
 	it.Word, it.Pattern, it.Core = word.String, pattern.String, core.String
 	var extra storedItem
@@ -181,7 +192,7 @@ func scanItem(rows *sql.Rows) (string, Item, error) {
 	return id, it, nil
 }
 
-const itemColumns = `i.id, i.area, i.kind, i.label, i.meaning, i.word, i.pattern, i.core, i.data`
+const itemColumns = `i.id, i.area, i.kind, i.label, i.meaning, i.word, i.pattern, i.core, i.data, i.stage, i.source`
 
 func textItems(db *sql.DB, user, code, textID string) (Items, error) {
 	items := Items{ByID: map[string]Item{}}
@@ -289,12 +300,18 @@ func SaveContent(db *sql.DB, user, code, textID string, c Content, model string,
 	}
 	for _, id := range c.Items.Keys {
 		it := c.Items.ByID[id]
+		stage := it.Stage
+		if stage < StageVocab || stage > StageExpressions {
+			stage = StageOf(it.Area, it.Kind)
+			it.Stage = stage
+			c.Items.ByID[id] = it
+		}
 		data, _ := json.Marshal(storedItem{Say: it.Say, Expl: it.Expl, Ex: it.Ex, Facets: it.Facets})
-		if _, err := tx.Exec(`INSERT INTO lang_items (user_id, language, id, area, kind, label, meaning, word, pattern, core, data, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		if _, err := tx.Exec(`INSERT INTO lang_items (user_id, language, id, area, kind, label, meaning, word, pattern, core, data, stage, source, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'text', ?, ?)
 			ON CONFLICT (user_id, language, id) DO UPDATE SET area = excluded.area, kind = excluded.kind, label = excluded.label, meaning = excluded.meaning,
-			word = excluded.word, pattern = excluded.pattern, core = excluded.core, data = excluded.data, updated_at = excluded.updated_at`,
-			user, code, id, it.Area, it.Kind, it.Label, it.Meaning, nullable(it.Word), nullable(it.Pattern), nullable(it.Core), string(data), at, at); err != nil {
+			word = excluded.word, pattern = excluded.pattern, core = excluded.core, data = excluded.data, stage = excluded.stage, updated_at = excluded.updated_at`,
+			user, code, id, it.Area, it.Kind, it.Label, it.Meaning, nullable(it.Word), nullable(it.Pattern), nullable(it.Core), string(data), stage, at, at); err != nil {
 			return err
 		}
 	}
@@ -332,10 +349,23 @@ func SaveContent(db *sql.DB, user, code, textID string, c Content, model string,
 		if part == "test" && len(card.Covers) == 0 {
 			card.Covers = []string{item}
 		}
+		stage := CardStage(card, c.Items.ByID, part)
+		if part == "test" && item != "" {
+			if it, ok := c.Items.ByID[item]; ok && it.Stage >= StageVocab && it.Stage <= StageExpressions {
+				stage = it.Stage
+			}
+		}
+		card.Stage = stage
 		key := ""
+		gKey := ""
 		switch part {
+		case "test":
+			gKey = CardGlobalKey(code, item, card)
+			card.GlobalKey = gKey
 		case "practice":
 			key = reuseKey(card)
+			gKey = CardGlobalKey(code, item, card)
+			card.GlobalKey = gKey
 			var existing string
 			if tx.QueryRow(`SELECT id FROM lang_cards WHERE user_id = ? AND language = ? AND reuse_key = ?`, user, code, key).Scan(&existing) == nil {
 				card.ID, key = existing, ""
@@ -344,15 +374,16 @@ func SaveContent(db *sql.DB, user, code, textID string, c Content, model string,
 			}
 		case "context":
 			card.ID = textID + "." + card.ID
+			card.Stage = StageContext
 		}
 		data, err := json.Marshal(card)
 		if err != nil {
 			return err
 		}
 		if key != "" || part != "practice" {
-			if _, err := tx.Exec(`INSERT INTO lang_cards (user_id, language, id, item_id, type, skill, reuse_key, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-				ON CONFLICT (user_id, language, id) DO UPDATE SET item_id = excluded.item_id, type = excluded.type, skill = excluded.skill, data = excluded.data`,
-				user, code, card.ID, nullable(item), card.Type, card.Skill, nullable(key), string(data), at); err != nil {
+			if _, err := tx.Exec(`INSERT INTO lang_cards (user_id, language, id, item_id, type, skill, reuse_key, stage, global_key, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT (user_id, language, id) DO UPDATE SET item_id = excluded.item_id, type = excluded.type, skill = excluded.skill, stage = excluded.stage, global_key = excluded.global_key, data = excluded.data`,
+				user, code, card.ID, nullable(item), card.Type, card.Skill, nullable(key), card.Stage, gKey, string(data), at); err != nil {
 				return err
 			}
 			for role, list := range map[string][]string{"covers": card.Covers, "needs": card.Needs} {
@@ -491,20 +522,31 @@ func Body(db *sql.DB, user, textID string) (code, name, body string, err error) 
 
 // Answer is one answer to a card. OK nil is a skipped card: recorded, never counted.
 type Answer struct {
-	TextID     string `json:"textId"`
-	CardID     string `json:"cardId"`
-	Stage      string `json:"stage"`
-	PromptLang string `json:"promptLang"`
-	Answer     string `json:"answer"`
-	OK         *bool  `json:"ok"`
-	Retry      bool   `json:"retry"`
+	TextID       string          `json:"textId"`
+	CardID       string          `json:"cardId"`
+	Stage        string          `json:"stage"`
+	PromptLang   string          `json:"promptLang"`
+	Answer       string          `json:"answer"`
+	OK           *bool           `json:"ok"`
+	Retry        bool            `json:"retry"`
+	RecordingKey string          `json:"recordingId,omitempty"`
+	Proofs       json.RawMessage `json:"proofs,omitempty"`
 	// Schedule is the card's FSRS state after this answer, computed by the app (none when skipped).
 	Schedule *Schedule `json:"schedule"`
 }
 
+func validAnswerStage(s string) bool {
+	switch s {
+	case "test", "practice", "context", "vocab", "grammar", "expressions", "review":
+		return true
+	}
+	return false
+}
+
 // RecordAnswer keeps the answer, with its FSRS rating, and the card's schedule the app computed (FR-025, FR-029).
+// TextID may be empty when answering from general review or standalone terms.
 func RecordAnswer(db *sql.DB, user, code string, a Answer, now time.Time) error {
-	if (a.Stage != "test" && a.Stage != "practice" && a.Stage != "context") || (a.PromptLang != "native" && a.PromptLang != "target") {
+	if !validAnswerStage(a.Stage) || (a.PromptLang != "native" && a.PromptLang != "target") {
 		return ErrInvalidAnswer
 	}
 	code = strings.ToLower(code)
@@ -514,8 +556,12 @@ func RecordAnswer(db *sql.DB, user, code string, a Answer, now time.Time) error 
 	}
 	defer tx.Rollback()
 	var found int
-	err = tx.QueryRow(`SELECT 1 FROM lang_texts t JOIN lang_cards c ON c.user_id = t.user_id AND c.language = t.language AND c.id = ?
-		WHERE t.user_id = ? AND t.id = ? AND t.language = ?`, a.CardID, user, a.TextID, code).Scan(&found)
+	if strings.TrimSpace(a.TextID) != "" {
+		err = tx.QueryRow(`SELECT 1 FROM lang_texts t JOIN lang_cards c ON c.user_id = t.user_id AND c.language = t.language AND c.id = ?
+			WHERE t.user_id = ? AND t.id = ? AND t.language = ?`, a.CardID, user, a.TextID, code).Scan(&found)
+	} else {
+		err = tx.QueryRow(`SELECT 1 FROM lang_cards WHERE user_id = ? AND language = ? AND id = ?`, user, code, a.CardID).Scan(&found)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -533,8 +579,12 @@ func RecordAnswer(db *sql.DB, user, code string, a Answer, now time.Time) error 
 	if a.Retry {
 		retry = 1
 	}
-	if _, err := tx.Exec(`INSERT INTO lang_answers (user_id, language, text_id, card_id, stage, prompt_lang, answer, ok, retry, rating, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		user, code, a.TextID, a.CardID, a.Stage, a.PromptLang, nullable(a.Answer), ok, retry, rating(a.OK, a.Retry), Stamp(now)); err != nil {
+	var proofs any
+	if len(a.Proofs) > 0 && json.Valid(a.Proofs) {
+		proofs = string(a.Proofs)
+	}
+	if _, err := tx.Exec(`INSERT INTO lang_answers (user_id, language, text_id, card_id, stage, prompt_lang, answer, ok, retry, recording_key, proofs, rating, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		user, code, a.TextID, a.CardID, a.Stage, a.PromptLang, nullable(a.Answer), ok, retry, nullable(a.RecordingKey), proofs, rating(a.OK, a.Retry), Stamp(now)); err != nil {
 		return err
 	}
 	if a.OK != nil && a.Schedule != nil {

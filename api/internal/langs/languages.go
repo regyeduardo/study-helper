@@ -87,8 +87,11 @@ type TextRow struct {
 type Detail struct {
 	Language
 	Counts
-	Areas map[string]AreaCount `json:"areas"`
-	Texts []TextRow            `json:"texts"`
+	Stages          []StageInfo          `json:"stages"`
+	Areas           map[string]AreaCount `json:"areas"`
+	Texts           []TextRow            `json:"texts"`
+	Standalone      []StandaloneTerm     `json:"standalone"`
+	StandaloneCount int                  `json:"standaloneCount"`
 }
 
 // AddLanguage makes a language for the account. A known code comes with its name and voice; another needs a name.
@@ -199,7 +202,17 @@ func LanguageDetail(db *sql.DB, user, code string, now time.Time) (Detail, error
 	if err != nil {
 		return Detail{}, err
 	}
-	d := Detail{Language: l, Areas: map[string]AreaCount{}, Texts: []TextRow{}}
+	d := Detail{
+		Language: l,
+		Stages: []StageInfo{
+			{Stage: StageVocab, Slug: StageSlug(StageVocab), Label: StageLabel(StageVocab)},
+			{Stage: StageGrammar, Slug: StageSlug(StageGrammar), Label: StageLabel(StageGrammar)},
+			{Stage: StageExpressions, Slug: StageSlug(StageExpressions), Label: StageLabel(StageExpressions)},
+		},
+		Areas:      map[string]AreaCount{},
+		Texts:      []TextRow{},
+		Standalone: []StandaloneTerm{},
+	}
 	if d.Counts, err = counts(db, user, l.Code, now); err != nil {
 		return d, err
 	}
@@ -207,22 +220,33 @@ func LanguageDetail(db *sql.DB, user, code string, now time.Time) (Detail, error
 	if err != nil {
 		return d, err
 	}
-	rows, err := db.Query(`SELECT id, area FROM lang_items WHERE user_id = ? AND language = ?`, user, l.Code)
+	rows, err := db.Query(`SELECT id, area, kind, stage FROM lang_items WHERE user_id = ? AND language = ?`, user, l.Code)
 	if err != nil {
 		return d, err
 	}
 	for rows.Next() {
-		var id, area string
-		if err := rows.Scan(&id, &area); err != nil {
+		var id, area, kind string
+		var stage int
+		if err := rows.Scan(&id, &area, &kind, &stage); err != nil {
 			rows.Close()
 			return d, err
 		}
+		if stage < StageVocab || stage > StageExpressions {
+			stage = StageOf(area, kind)
+		}
 		a := d.Areas[area]
 		a.Total++
+		si := &d.Stages[stage-1]
+		si.Total++
 		if skills, seen := states[id]; seen {
 			a.Seen++
+			si.Seen++
 			if fixedItem(skills) {
 				a.Fixed++
+				si.Fixed++
+			}
+			if dueItem(skills) {
+				si.Due++
 			}
 		}
 		d.Areas[area] = a
@@ -255,7 +279,177 @@ func LanguageDetail(db *sql.DB, user, code string, now time.Time) (Detail, error
 	for n := range d.Texts {
 		d.Texts[n].Known = known[d.Texts[n].ID]
 	}
+	if terms, err := ListStandaloneTerms(db, user, l.Code, now); err == nil {
+		d.Standalone = terms
+		d.StandaloneCount = len(terms)
+	}
 	return d, nil
+}
+
+// ReviewOptions filters a unified general review session (stages 1..3 only, never context).
+type ReviewOptions struct {
+	Limit  int
+	Stage  int    // optional 1..3
+	Source string // optional "standalone"
+}
+
+// ReviewOut is a Text-shaped study session for general review or standalone terms (never contains stage 4 context cards).
+type ReviewOut struct {
+	Text
+	Origin map[string]string `json:"origin"`
+	Due    int               `json:"due"`
+}
+
+// Review gathers due/relearning cards (or standalone cards when Source=="standalone") across stages 1, 2, 3.
+// Stage 4 (context) cards are strictly excluded at SQL and Go level.
+func Review(db *sql.DB, user, code string, opts ReviewOptions, now time.Time) (ReviewOut, error) {
+	l, err := language(db, user, code)
+	if err != nil {
+		return ReviewOut{}, err
+	}
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 40
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	out := ReviewOut{
+		Text: Text{
+			ID:        "review",
+			Language:  l.Code,
+			Locale:    l.Locale,
+			Title:     "Revisão geral",
+			Status:    "ready",
+			Content:   Content{Lines: []string{}, Equivalences: [][]string{}, Items: Items{ByID: map[string]Item{}}, Practice: []Card{}, Context: []Card{}},
+			Facets:    Facets,
+			Needed:    Items{ByID: map[string]Item{}},
+			Schedules: map[string]Schedule{},
+		},
+		Origin: map[string]string{},
+	}
+	if opts.Source == "standalone" {
+		out.Title = "Palavras e termos avulsos"
+	}
+	if out.Equivalences, err = Equivalences(db, user, l.Code); err != nil {
+		return out, err
+	}
+
+	at := Stamp(now)
+	var query string
+	var args []any
+	if opts.Source == "standalone" {
+		query = `SELECT c.id, COALESCE(c.item_id, ''), c.stage, c.data, COALESCE((SELECT tc.text_id FROM lang_text_cards tc WHERE tc.user_id = c.user_id AND tc.language = c.language AND tc.card_id = c.id LIMIT 1), '')
+			FROM lang_cards c
+			JOIN lang_items i ON i.user_id = c.user_id AND i.language = c.language AND i.id = c.item_id
+			LEFT JOIN lang_card_schedule s ON s.user_id = c.user_id AND s.language = c.language AND s.card_id = c.id
+			WHERE c.user_id = ? AND c.language = ? AND i.source = 'standalone' AND c.stage IN (1, 2, 3)
+			ORDER BY CASE WHEN s.state IS NULL OR s.state = 'new' THEN 0 WHEN s.state = 'relearning' THEN 1 WHEN s.due_at <= ? THEN 2 ELSE 3 END, COALESCE(s.due_at, ''), c.created_at
+			LIMIT ?`
+		args = []any{user, l.Code, at, limit}
+	} else {
+		stageFilter := "c.stage IN (1, 2, 3)"
+		if opts.Stage >= StageVocab && opts.Stage <= StageExpressions {
+			stageFilter = "c.stage = ?"
+		}
+		query = `SELECT c.id, COALESCE(c.item_id, ''), c.stage, c.data, COALESCE((SELECT tc.text_id FROM lang_text_cards tc WHERE tc.user_id = c.user_id AND tc.language = c.language AND tc.card_id = c.id AND tc.part != 'context' LIMIT 1), '')
+			FROM lang_cards c
+			JOIN lang_card_schedule s ON s.user_id = c.user_id AND s.language = c.language AND s.card_id = c.id
+			WHERE c.user_id = ? AND c.language = ? AND ` + stageFilter + `
+			  AND NOT EXISTS (SELECT 1 FROM lang_text_cards tc WHERE tc.user_id = c.user_id AND tc.language = c.language AND tc.card_id = c.id AND tc.part = 'context')
+			  AND (s.state = 'relearning' OR (s.due_at IS NOT NULL AND s.due_at <= ?) OR (s.state = 'learning' AND s.due_at IS NULL))
+			ORDER BY CASE WHEN s.state = 'relearning' THEN 0 ELSE 1 END, COALESCE(s.due_at, ''), c.id
+			LIMIT ?`
+		args = []any{user, l.Code}
+		if opts.Stage >= StageVocab && opts.Stage <= StageExpressions {
+			args = append(args, opts.Stage)
+		}
+		args = append(args, at, limit)
+	}
+
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		return out, err
+	}
+	type picked struct {
+		card   Card
+		itemID string
+		origin string
+	}
+	var list []picked
+	itemSet := map[string]bool{}
+	cardIDs := []string{}
+	for rows.Next() {
+		var cid, itemID, data, origin string
+		var stage int
+		if err := rows.Scan(&cid, &itemID, &stage, &data, &origin); err != nil {
+			rows.Close()
+			return out, err
+		}
+		if stage == StageContext {
+			continue
+		}
+		var card Card
+		if json.Unmarshal([]byte(data), &card) != nil {
+			continue
+		}
+		card.Stage = stage
+		list = append(list, picked{card: card, itemID: itemID, origin: origin})
+		out.Origin[card.ID] = origin
+		cardIDs = append(cardIDs, card.ID)
+		if itemID != "" {
+			itemSet[itemID] = true
+		}
+		for _, cov := range card.Covers {
+			itemSet[cov] = true
+		}
+	}
+	rows.Close()
+
+	// Load all referenced items so learn cards, explanations, and prerequisites work seamlessly.
+	needs, err := needsOf(db, user, l.Code)
+	if err != nil {
+		return out, err
+	}
+	for id := range itemSet {
+		irows, err := db.Query(`SELECT `+itemColumns+` FROM lang_items i WHERE i.user_id = ? AND i.language = ? AND i.id = ?`, user, l.Code, id)
+		if err != nil {
+			return out, err
+		}
+		if irows.Next() {
+			if _, it, scanErr := scanItem(irows); scanErr == nil {
+				if n := needs[id]; n != nil {
+					it.Needs = n
+				}
+				out.Items.Add(id, it)
+			}
+		}
+		irows.Close()
+	}
+
+	for _, p := range list {
+		if p.itemID != "" {
+			if it, ok := out.Items.ByID[p.itemID]; ok {
+				it.Test = append(it.Test, p.card)
+				out.Items.ByID[p.itemID] = it
+				continue
+			}
+		}
+		out.Practice = append(out.Practice, p.card)
+	}
+	out.Due = len(list)
+	if out.Needed, err = neededItems(db, user, l.Code, out.Items); err != nil {
+		return out, err
+	}
+	for _, it := range out.Needed.ByID {
+		for _, c := range it.Test {
+			cardIDs = append(cardIDs, c.ID)
+		}
+	}
+	if out.Schedules, err = Schedules(db, user, l.Code, cardIDs); err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 // knownByText is, for each text, the percent of its items proven in the base with no review due (FR-038): answered, every card

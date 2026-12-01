@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -35,6 +36,7 @@ type Speaker interface {
 type TTS struct {
 	AI    Speaker
 	Blobs blobs.Store
+	DB    *sql.DB
 	// LeadIn puts the silence before the speech (ffmpeg when nil)
 	LeadIn func([]byte) []byte
 }
@@ -93,6 +95,15 @@ func (t *TTS) Say(ctx context.Context, text, locale, voice string) ([]byte, erro
 	audio = lead(audio)
 	if t.Blobs != nil {
 		_ = t.Blobs.Put(ctx, key, audio, "audio/mpeg", nil)
+	}
+	if t.DB != nil {
+		hash := strings.TrimSuffix(strings.TrimPrefix(key, "lang/tts/"), ".mp3")
+		preview := text
+		if len(preview) > 120 {
+			preview = preview[:120]
+		}
+		_, _ = t.DB.ExecContext(ctx, `INSERT OR IGNORE INTO lang_global_audio (hash, language, voice, text_preview, r2_key, bytes, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`, hash, lang, voice, preview, key, len(audio), time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 	}
 	return audio, nil
 }

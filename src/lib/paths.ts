@@ -26,6 +26,8 @@ export const paths = {
   /** Idiomas (spec 004): the languages, each one's page, the study of a text and of an area with all the texts (FR-044). */
   languages: '/idiomas',
   language: (code: string) => `/idiomas/${encodeURIComponent(code)}`,
+  languageReview: (code: string) => `/idiomas/${encodeURIComponent(code)}/revisar`,
+  languageTerms: (code: string) => `/idiomas/${encodeURIComponent(code)}/revisar?source=standalone`,
   study: (code: string, textId: string) => `/idiomas/${encodeURIComponent(code)}/${encodeURIComponent(textId)}`,
   languageArea: (code: string, area: string) => `/idiomas/${encodeURIComponent(code)}/area/${encodeURIComponent(area)}`,
 }

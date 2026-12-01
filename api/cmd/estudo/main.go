@@ -66,6 +66,7 @@ func main() {
 		ReadDB:        readDB,
 		AI:            aiConfig(),
 		Sources:       sourcesConfig(),
+		PhonemesURL:   env("PHONEMES_URL", ""),
 		// spec 007/008: jobs run natively in Go (zero Chromium, zero Node)
 		Generators:      generators("ESTUDO_GERADORES"),
 		MediaGenerators: generators("ESTUDO_GERADORES_MIDIA"),

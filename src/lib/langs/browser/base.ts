@@ -4,11 +4,12 @@
  * JSON files of data-model.md › Drive e Local. Refusals are ApiErrors with the server's codes, so the screens treat both the same.
  */
 import { ApiError } from '@/controllers/api.controller'
-import type { AnswerBody, Area, Card, Counts, Item, LanguageDetail, LanguageSummary, LanguageText, TextRow, TextStatus } from '@/controllers/langs.controller'
+import type { AddedTerm, AddTermsResult, AnswerBody, Area, Card, Counts, Item, LanguageDetail, LanguageSummary, LanguageText, ReviewSession, StageInfo, StandaloneTerm, TextRow, TextStatus } from '@/controllers/langs.controller'
 import { type Content, FACETS, linesOf, sayList } from '@/lib/langs/content'
 import type { LangFiles } from '@/lib/langs/files'
 import type { Schedule } from '@/lib/langs/fsrs'
 import { clean } from '@/lib/langs/grade'
+import { cardStage, itemStage, stageLabel, stageSlug } from '@/lib/langs/stage'
 
 const KNOWN: Record<string, [string, string]> = {
   en: ['Inglês', 'en-US'],
@@ -228,7 +229,7 @@ export class BrowserLangs {
         skills.set(skill, state)
         state.cards++
         if (s.state === 'review' && s.scheduledDays >= FIXED_DAYS) state.fixed++
-        if (s.state !== 'review' || (s.dueAt !== null && new Date(s.dueAt).getTime() <= now.getTime())) state.due = true
+        if (s.state === 'relearning' || (s.dueAt !== null && new Date(s.dueAt).getTime() <= now.getTime()) || (s.state === 'learning' && s.dueAt === null)) state.due = true
       }
     }
     return out
@@ -287,13 +288,42 @@ export class BrowserLangs {
       const states = await this.states(l.code, now)
       const items = await this.items(l.code)
       const areas: LanguageDetail['areas'] = {}
+      const stages: StageInfo[] = [
+        { stage: 1, slug: 'vocab', label: stageLabel(1), total: 0, seen: 0, fixed: 0, due: 0 },
+        { stage: 2, slug: 'grammar', label: stageLabel(2), total: 0, seen: 0, fixed: 0, due: 0 },
+        { stage: 3, slug: 'expressions', label: stageLabel(3), total: 0, seen: 0, fixed: 0, due: 0 },
+      ]
+      const cards = await this.cards(l.code)
+      const standalone: StandaloneTerm[] = []
       for (const [id, item] of Object.entries(items)) {
+        const st = itemStage(item)
+        const si = stages[st - 1]
+        si.total++
         const area = (areas[item.area as Area] ??= { total: 0, seen: 0, fixed: 0 })
         area.total++
         const skills = states.get(id)
         if (skills) {
           area.seen++
-          if (fixedItem(skills)) area.fixed++
+          si.seen++
+          if (fixedItem(skills)) {
+            area.fixed++
+            si.fixed++
+          }
+          if (dueItem(skills)) si.due++
+        }
+        if (item.source === 'standalone') {
+          const due = Boolean(skills && dueItem(skills))
+          standalone.push({
+            id,
+            term: item.label,
+            meaning: item.meaning,
+            stage: st,
+            area: item.area,
+            kind: item.kind,
+            cardCount: Object.values(cards).filter(c => c.itemId === id).length,
+            due,
+            known: Boolean(skills && !due),
+          })
         }
       }
       const texts: TextRow[] = []
@@ -312,7 +342,7 @@ export class BrowserLangs {
           ...(generation ? { generation } : {}),
         })
       }
-      return { code: l.code, name: l.name, locale: l.locale, ...(await this.counts(l.code, now, states)), areas, texts }
+      return { code: l.code, name: l.name, locale: l.locale, ...(await this.counts(l.code, now, states)), stages, areas, texts, standalone, standaloneCount: standalone.length }
     })
   }
 
@@ -601,9 +631,9 @@ export class BrowserLangs {
   /** Keeps the answer, with its FSRS rating, and the card's schedule the app computed (FR-025, FR-029). */
   recordAnswer(code: string, body: AnswerBody): Promise<void> {
     return this.one(async () => {
-      if (!['test', 'practice', 'context'].includes(body.stage) || !['native', 'target'].includes(body.promptLang)) throw refuse(422, 'invalid_answer')
+      if (!['test', 'practice', 'context', 'vocab', 'grammar', 'expressions', 'review'].includes(body.stage) || !['native', 'target'].includes(body.promptLang)) throw refuse(422, 'invalid_answer')
       const l = await this.language(code)
-      await this.text(l.code, body.textId)
+      if (body.textId) await this.text(l.code, body.textId)
       const cards = await this.cards(l.code)
       if (!cards[body.cardId]) throw notFound()
       const schedule = body.ok !== null && body.schedule ? validSchedule(body.schedule) : null
@@ -682,6 +712,132 @@ export class BrowserLangs {
       const l = await this.language(code)
       await this.text(l.code, id)
       await this.files.write(`${l.code}/progress/${id}.json`, { state, updatedAt: this.now().toISOString() })
+    })
+  }
+
+  listStandaloneTerms(code: string): Promise<StandaloneTerm[]> {
+    return this.getLanguage(code).then(d => d.standalone ?? [])
+  }
+
+  deleteStandaloneTerm(code: string, itemId: string): Promise<void> {
+    return this.one(async () => {
+      const l = await this.language(code)
+      const items = await this.items(l.code)
+      if (!items[itemId] || items[itemId].source !== 'standalone') throw notFound()
+      items[itemId] = { ...items[itemId], source: 'text' }
+      await this.files.write(`${l.code}/items.json`, items)
+    })
+  }
+
+  saveStandaloneItems(code: string, newItems: Record<string, Item>, equiv: string[][] = [], reusedIds: Set<string> = new Set()): Promise<AddTermsResult> {
+    return this.one(async () => {
+      const l = await this.language(code)
+      const [items, cards] = await Promise.all([this.items(l.code), this.cards(l.code)])
+      const at = this.now().toISOString()
+      const added: AddedTerm[] = []
+      let reused = 0
+      let generated = 0
+      for (const [id, item] of Object.entries(newItems)) {
+        const st = itemStage(item)
+        const { test, needs, ...rest } = item
+        items[id] = { ...rest, stage: st, source: 'standalone', needs: needs ?? [], createdAt: items[id]?.createdAt ?? at, updatedAt: at }
+        for (const [idx, c] of (test ?? []).entries()) {
+          const card: Card = { ...c, id: c.id || `${id}__${idx + 1}`, stage: st, covers: c.covers?.length ? c.covers : [id] }
+          cards[card.id] = {
+            id: card.id,
+            itemId: id,
+            type: card.type,
+            skill: card.skill,
+            data: card,
+            covers: card.covers ?? [id],
+            needs: card.needs ?? [],
+            createdAt: cards[card.id]?.createdAt ?? at,
+          }
+        }
+        const isReused = reusedIds.has(id)
+        if (isReused) reused++
+        else generated++
+        added.push({ id, term: item.label, meaning: item.meaning, stage: st, area: item.area, kind: item.kind, reused: isReused, cardCount: (test ?? []).length })
+      }
+      if (equiv.length) {
+        l.equivalences = merged(l.equivalences, equiv)
+        await this.files.write(`${l.code}/language.json`, l)
+      }
+      await this.files.write(`${l.code}/items.json`, items)
+      await this.files.write(`${l.code}/cards.json`, cards)
+      return { added: added.length, reused, generated, items: added }
+    })
+  }
+
+  /** General review (stages 1..3 only, strictly excluding stage 4 context cards). */
+  getReview(code: string, opts: { limit?: number; stage?: string; source?: 'standalone' } = {}): Promise<ReviewSession> {
+    return this.one(async () => {
+      const l = await this.language(code)
+      const now = this.now()
+      const [storedItems, storedCards, schedules, texts] = await Promise.all([this.items(l.code), this.cards(l.code), this.schedules(l.code), this.texts(l.code)])
+      const contextCardIds = new Set(texts.flatMap(t => t.cards.filter(c => c.part === 'context').map(c => c.cardId)))
+      const cardOrigin: Record<string, string> = {}
+      for (const t of texts) {
+        for (const link of t.cards) {
+          if (link.part !== 'context' && !(link.cardId in cardOrigin)) cardOrigin[link.cardId] = t.id
+        }
+      }
+      const fullItems: Record<string, Item> = {}
+      for (const [id, s] of Object.entries(storedItems)) {
+        const { needs, createdAt: _c, updatedAt: _u, ...rest } = s
+        fullItems[id] = { ...rest, stage: itemStage(s), ...(needs.length ? { needs } : {}), test: [] }
+      }
+      const limit = Math.min(100, Math.max(1, opts.limit ?? 40))
+      const picked: StoredCard[] = []
+      for (const card of Object.values(storedCards)) {
+        if (contextCardIds.has(card.id) || card.data.stage === 4) continue
+        const st = cardStage(card.data, fullItems, false)
+        if (st === 4) continue
+        if (opts.stage && stageSlug(st) !== opts.stage && String(st) !== opts.stage) continue
+        if (opts.source === 'standalone') {
+          if (!card.itemId || storedItems[card.itemId]?.source !== 'standalone') continue
+          picked.push(card)
+        } else {
+          const s = schedules[card.id]
+          if (!s || s.state === 'new') continue
+          const due = s.state === 'relearning' || (s.dueAt !== null && new Date(s.dueAt).getTime() <= now.getTime()) || (s.state === 'learning' && s.dueAt === null)
+          if (due) picked.push(card)
+        }
+      }
+      const slice = picked.slice(0, limit)
+      const itemsOut: Record<string, Item> = {}
+      const practiceOut: Card[] = []
+      const origin: Record<string, string> = {}
+      const schedOut: Record<string, Schedule> = {}
+      for (const c of slice) {
+        origin[c.id] = cardOrigin[c.id] ?? ''
+        if (schedules[c.id]) schedOut[c.id] = schedules[c.id]
+        const data: Card = { ...c.data, stage: cardStage(c.data, fullItems, false) }
+        if (c.itemId && fullItems[c.itemId]) {
+          itemsOut[c.itemId] ??= { ...fullItems[c.itemId], test: [] }
+          itemsOut[c.itemId].test.push(data)
+        } else {
+          for (const cov of c.covers) if (fullItems[cov] && !itemsOut[cov]) itemsOut[cov] = { ...fullItems[cov], test: [] }
+          practiceOut.push(data)
+        }
+      }
+      return {
+        id: 'review',
+        language: l.code,
+        locale: l.locale,
+        title: opts.source === 'standalone' ? 'Palavras e termos avulsos' : 'Revisão geral',
+        status: 'ready',
+        lines: [],
+        equivalences: l.equivalences,
+        items: itemsOut,
+        practice: practiceOut,
+        context: [],
+        facets: FACETS,
+        needed: {},
+        schedules: schedOut,
+        origin,
+        due: slice.length,
+      }
     })
   }
 }

@@ -222,8 +222,9 @@ func itemStates(db *sql.DB, user, code string, now time.Time) (map[string]map[st
 		if state == "review" && days >= fixedDays {
 			s.fixed++
 		}
-		// a card in the short steps (learning again after a mistake) is due too: the item is not proven
-		if state != "review" || (due != "" && due <= at) {
+		// A card in relearning (after a mistake) or whose due_at has arrived is due.
+		// A card in initial FSRS learning with a future due_at was just answered right and is not overdue yet.
+		if state == "relearning" || (due != "" && due <= at) || (state == "learning" && due == "") {
 			s.due = true
 		}
 	}

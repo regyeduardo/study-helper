@@ -40,12 +40,55 @@ export interface TextRow {
   generation?: { done: number; total: number; startedAt: string; lastAt?: string; endsAt?: string }
 }
 
+export interface StageInfo {
+  stage: 1 | 2 | 3
+  slug: 'vocab' | 'grammar' | 'expressions'
+  label: string
+  total: number
+  seen: number
+  fixed: number
+  due: number
+}
+
+export interface StandaloneTerm {
+  id: string
+  term: string
+  meaning: string
+  stage: 1 | 2 | 3
+  area: Area
+  kind: string
+  cardCount: number
+  due: boolean
+  known: boolean
+}
+
+export interface AddedTerm {
+  id: string
+  term: string
+  meaning: string
+  stage: 1 | 2 | 3
+  area: Area
+  kind: string
+  reused: boolean
+  cardCount: number
+}
+
+export interface AddTermsResult {
+  added: number
+  reused: number
+  generated: number
+  items: AddedTerm[]
+}
+
 export interface LanguageDetail extends Counts {
   code: string
   name: string
   locale: string
+  stages?: StageInfo[]
   areas: Partial<Record<Area, { total: number; seen: number; fixed: number }>>
   texts: TextRow[]
+  standalone?: StandaloneTerm[]
+  standaloneCount?: number
 }
 
 export type CardType = 'mc' | 'tf' | 'gap' | 'order' | 'match' | 'odd' | 'listen_mc' | 'minimal_pair' | 'same_diff' | 'find_diff' | 'stress' | 'dictation' | 'dictation_gap' | 'speak'
@@ -77,11 +120,15 @@ export interface Card {
   target?: string
   accept?: string[]
   formIsTopic?: boolean
+  stage?: 1 | 2 | 3 | 4
+  globalKey?: string
 }
 
 export interface Item {
   area: Area
   kind: string
+  stage?: 1 | 2 | 3
+  source?: 'text' | 'standalone'
   label: string
   say?: string
   meaning: string
@@ -113,14 +160,52 @@ export interface LanguageText {
   schedules?: Record<string, Schedule>
 }
 
+export interface ReviewSession extends LanguageText {
+  origin: Record<string, string>
+  due: number
+}
+
+export interface SpeechIssue {
+  kind: string
+  word: string
+  expected?: string
+  heard?: string
+  tip: string
+}
+
+export interface WordFeedback {
+  word: string
+  status: 'ok' | 'issue'
+  tip?: string
+}
+
+export interface ProofResult {
+  name: string
+  label: string
+  pass: boolean | null
+  detail?: string
+}
+
+export interface SpeechAssessment {
+  pass: boolean | null
+  transcript?: string
+  recordingId?: string
+  recordingUrl?: string
+  words: WordFeedback[]
+  issues: SpeechIssue[]
+  proofs: ProofResult[]
+}
+
 export interface AnswerBody {
   textId: string
   cardId: string
-  stage: 'test' | 'practice' | 'context'
+  stage: 'test' | 'practice' | 'context' | 'vocab' | 'grammar' | 'expressions' | 'review'
   promptLang: 'native' | 'target'
   answer: string
   ok: boolean | null
   retry: boolean
+  recordingId?: string
+  proofs?: ProofResult[]
   /** The card's FSRS state after this answer (none when skipped). */
   schedule?: Schedule
 }
@@ -183,6 +268,59 @@ export const reportCard = (code: string, textId: string, cardId: string, body: {
 export const saveProgress = (code: string, id: string, state: Record<string, unknown>) =>
   inBrowser()?.langs.saveProgress(code, id, state) ?? call<void>('PUT', `${at(code)}/texts/${encodeURIComponent(id)}/progress`, { state })
 
+export function addTerms(code: string, terms: string[]): Promise<AddTermsResult> {
+  const browser = inBrowser()
+  if (browser) return browser.generator.addTerms(code, terms)
+  return call<AddTermsResult>('POST', `${at(code)}/terms`, { terms })
+}
+
+export const listTerms = (code: string) =>
+  inBrowser()?.langs.listStandaloneTerms(code) ?? call<{ terms: StandaloneTerm[] }>('GET', `${at(code)}/terms`).then(r => r.terms)
+
+export const deleteTerm = (code: string, id: string) =>
+  inBrowser()?.langs.deleteStandaloneTerm(code, id) ?? call<void>('DELETE', `${at(code)}/terms/${encodeURIComponent(id)}`)
+
+export function getReview(code: string, opts: { limit?: number; stage?: string; source?: 'standalone' } = {}): Promise<ReviewSession> {
+  const browser = inBrowser()
+  if (browser) return browser.langs.getReview(code, opts)
+  const qs = new URLSearchParams()
+  if (opts.limit) qs.set('limit', String(opts.limit))
+  if (opts.stage) qs.set('stage', opts.stage)
+  if (opts.source) qs.set('source', opts.source)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return call<ReviewSession>('GET', `${at(code)}/review${suffix}`)
+}
+
+/** Sends a 16 kHz mono WAV recording for independent pronunciation proof (spec 011 / US5). */
+export async function assessSpeech(params: { audio: Blob; expected: string; lang: string; cardId?: string; accept?: string[] }): Promise<SpeechAssessment> {
+  if (langPlace() !== 'app') throw new ApiError(0, 'speech_requires_app')
+  const form = new FormData()
+  form.append('audio', params.audio, 'fala.wav')
+  form.append('expected', params.expected)
+  form.append('lang', params.lang)
+  if (params.cardId) form.append('cardId', params.cardId)
+  if (params.accept?.length) form.append('accept', JSON.stringify(params.accept))
+  let response: Response
+  try {
+    response = await fetch(`${env.apiUrl}/v1/speech/assess`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Estudo': '1' },
+      body: form,
+    })
+  } catch {
+    throw new ApiError(0, 'offline')
+  }
+  const answer = (await response.json().catch(() => ({}))) as Record<string, unknown>
+  if (!response.ok) {
+    const { error, ...data } = answer
+    throw new ApiError(response.status, typeof error === 'string' ? error : 'internal_error', data)
+  }
+  return answer as unknown as SpeechAssessment
+}
+
+export const recordingUrl = (id: string) => `${env.apiUrl}/v1/speech/recordings/${encodeURIComponent(id)}`
+
 /** The model voice saying a sentence (mp3, cached on the server). */
 export async function speechAudio(text: string, locale: string): Promise<Blob> {
   // in the Drive and in this browser there is no server voice: the browser's voice says it
@@ -238,6 +376,16 @@ export function langsMessage(error: unknown): string {
       return 'O texto ainda está sendo preparado.'
     case 'provider_down':
       return 'A voz não respondeu agora. Tente de novo.'
+    case 'invalid_terms':
+      return 'Digite entre 1 e 50 palavras ou termos (um por linha).'
+    case 'audio_too_long':
+      return 'A gravação passou de 10 segundos. Tente falar a frase de forma mais direta.'
+    case 'audio_invalid':
+      return 'Não consegui ouvir som claro na gravação. Fale perto do microfone e tente de novo.'
+    case 'recording_expired':
+      return 'Esta gravação passou de 30 dias e não está mais disponível.'
+    case 'speech_requires_app':
+      return 'A prova de pronúncia usa a estrutura do app. Você pode clicar em "Pular (não conta)" ou ligar em Configurações › Outros.'
     default:
       return apiMessage(error)
   }

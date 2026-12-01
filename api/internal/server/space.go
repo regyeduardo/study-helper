@@ -124,6 +124,10 @@ func (srv *Server) Clean(ctx context.Context) error {
 	// Spec 008 (FR-023, FR-027): clean expired share copies (releasing quota) and expired Local job results
 	srv.cleanExpiredShareCopies(ctx)
 	srv.purgeExpiredLocalResults(ctx)
+	// Spec 011: purge expired private speech recordings (> 30 days)
+	if srv.assessor != nil {
+		_, _ = srv.assessor.CleanExpired(ctx)
+	}
 
 	_, err = srv.db.ExecContext(ctx, `DELETE FROM library_items WHERE removed_at IS NOT NULL AND removed_at < ?`, ts(now.Add(-tombstoneDays*24*time.Hour)))
 	return err

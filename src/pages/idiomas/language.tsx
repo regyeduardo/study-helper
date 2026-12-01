@@ -2,18 +2,34 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
 import { ReaderShell } from '@/components/layout/ReaderShell'
+import { NewTermsDialog } from '@/components/langs/NewTermsDialog'
 import { NewTextDialog } from '@/components/langs/NewTextDialog'
 import { Icon } from '@/components/ui/Icon'
-import { type Area, deleteText, failedReason, type LanguageDetail, langsMessage, retryText, type TextRow } from '@/controllers/langs.controller'
+import {
+  type AddTermsResult,
+  type Area,
+  deleteTerm,
+  deleteText,
+  failedReason,
+  type LanguageDetail,
+  langsMessage,
+  retryText,
+  type StandaloneTerm,
+  type TextRow,
+} from '@/controllers/langs.controller'
+import { langPlace, useLangsPlace } from '@/lib/langs/browser'
+import { stageLabel } from '@/lib/langs/stage'
 import { paths } from '@/lib/paths'
 import { useLangsStore } from '@/stores/langs'
-import { langPlace, useLangsPlace } from '@/lib/langs/browser'
 import { useUiStore } from '@/stores/ui'
 import '@/styles/langs.css'
 
 /**
- * The page of a language (spec 004, wireframe D of 21/11): the base by area in state colors, and each text with how much of it is
- * known. An area opens its study with everything generated in all the texts (25/11, FR-044).
+ * The page of a language (spec 011 / Idiomas v2):
+ * - Unified general review banner ("Revisar agora (N)") pulling stages 1–3 (never context)
+ * - 3 reusable stage overview cards (Vocabulário, Gramática, Expressões) + detailed CEFR areas table
+ * - Standalone words & terms ("Palavras e termos avulsos") with instant catalog reuse & study
+ * - Texts list with aligned action buttons and fixed "você já sabe X%"
  */
 
 export const AREAS: [Area, string][] = [
@@ -25,6 +41,42 @@ export const AREAS: [Area, string][] = [
   ['registro', 'Registro'],
   ['pragmatica', 'Uso e discurso'],
 ]
+
+function StagesStrip({ code, detail }: { code: string; detail: LanguageDetail }) {
+  const stages = detail.stages?.filter(s => s.total > 0) ?? []
+  if (!stages.length) return null
+  return (
+    <section className="blk lg-stages" aria-labelledby="lg-stages-h">
+      <h3 className="blk-h" id="lg-stages-h">
+        Etapas de estudo <span>1 a 3 · entram na revisão</span>
+      </h3>
+      <div className="lg-stage-grid">
+        {stages.map(s => {
+          const pct = s.total > 0 ? Math.round((s.seen * 100) / s.total) : 0
+          return (
+            <Link key={s.slug} to={`${paths.languageReview(code)}?stage=${s.slug}`} className="lg-stage-card">
+              <div className="lg-stage-card-top">
+                <b>{s.label}</b>
+                {s.due > 0 ? <span className="lg-due-pill">{s.due} para revisar</span> : <span className="lg-ok-pill">Em dia</span>}
+              </div>
+              <div className="lg-stage-card-meta">
+                <span>
+                  {s.seen} de {s.total} vistos ({pct}%)
+                </span>
+                <span>{s.fixed} fixados</span>
+              </div>
+              <span className="lg-bar" aria-hidden="true">
+                <i className="fixed" style={{ flexGrow: s.fixed }} />
+                <i className="learning" style={{ flexGrow: Math.max(0, s.seen - s.fixed) }} />
+                <i className="unseen" style={{ flexGrow: Math.max(0, s.total - s.seen) }} />
+              </span>
+            </Link>
+          )
+        })}
+      </div>
+    </section>
+  )
+}
 
 function Base({ code, detail }: { code: string; detail: LanguageDetail }) {
   const navigate = useNavigate()
@@ -54,7 +106,6 @@ function Base({ code, detail }: { code: string; detail: LanguageDetail }) {
             const learning = row.seen - row.fixed
             const unseen = row.total - row.seen
             return (
-              // the whole row opens the area; the name is the link (keyboard and screen reader)
               <tr key={row.area} className="lg-area-row" onClick={event => (event.target as HTMLElement).closest('a') || navigate(paths.languageArea(code, row.area))}>
                 <th scope="row">
                   <Link to={paths.languageArea(code, row.area)} title={`Estudar ${row.name} com todos os textos`}>
@@ -75,6 +126,72 @@ function Base({ code, detail }: { code: string; detail: LanguageDetail }) {
           })}
         </tbody>
       </table>
+    </section>
+  )
+}
+
+function StandaloneSection({ code, terms, onAdd, onChanged }: { code: string; terms: StandaloneTerm[]; onAdd: () => void; onChanged: () => void }) {
+  const navigate = useNavigate()
+  const ui = useUiStore()
+  const remove = (term: StandaloneTerm) =>
+    ui.open({
+      kind: 'confirm',
+      title: 'Remover da lista de avulsos?',
+      text: `“${term.term}” sai da sua lista de avulsos. O histórico de revisões e o catálogo compartilhado são preservados.`,
+      ok: 'Remover',
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await deleteTerm(code, term.id)
+          onChanged()
+        } catch (error) {
+          ui.toast(langsMessage(error))
+        }
+      },
+    })
+
+  return (
+    <section className="blk lg-terms-sec" aria-labelledby="lg-terms-h">
+      <div className="lg-sec-head">
+        <h3 className="blk-h" id="lg-terms-h">
+          Palavras e termos avulsos <span>{terms.length}</span>
+        </h3>
+        <div className="lg-sec-actions">
+          {terms.length > 0 && (
+            <button className="btn" onClick={() => navigate(paths.languageTerms(code))}>
+              <Icon name="play" />
+              Estudar avulsos
+            </button>
+          )}
+          <button className="btn quiet" onClick={onAdd}>
+            <Icon name="plus" />
+            Adicionar
+          </button>
+        </div>
+      </div>
+      {terms.length > 0 ? (
+        <ul className="lg-terms-list">
+          {terms.map(term => (
+            <li key={term.id} className="lg-term-row">
+              <div className="lg-term-main">
+                <span className="lg-term-title">
+                  <b lang={code}>{term.term}</b>
+                  <span className={`lg-stage-tag s${term.stage}`}>{stageLabel(term.stage)}</span>
+                </span>
+                <span className="lg-text-sub">
+                  {term.meaning}
+                  {term.due ? ' · revisão pendente' : term.known ? ' · em dia' : ''}
+                </span>
+              </div>
+              <button className="ibtn" aria-label={`Remover “${term.term}”`} title="Remover da lista de avulsos" onClick={() => remove(term)}>
+                <Icon name="trash" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="lg-terms-empty">Adicione palavras, phrasal verbs, expressões ou estruturas avulsas sem precisar colar um texto inteiro.</p>
+      )}
     </section>
   )
 }
@@ -125,7 +242,11 @@ function TextLine({ code, text, onChanged }: { code: string; text: TextRow; onCh
           </span>
         )}
         {text.status === 'failed' && <span className="lg-text-sub bad">Não deu para gerar: {failedReason(text.error)}</span>}
-        {text.status === 'ready' && <span className="lg-text-sub">você já sabe {text.known}%{text.progress === 'done' ? ' · terminado' : ''}</span>}
+        {text.status === 'ready' && (
+          <span className="lg-text-sub">
+            você já sabe {text.known}%{text.progress === 'done' ? ' · terminado' : ''}
+          </span>
+        )}
       </div>
       <div className="lg-text-act">
         {text.status === 'ready' && (
@@ -134,7 +255,6 @@ function TextLine({ code, text, onChanged }: { code: string; text: TextRow; onCh
             {text.progress === 'continue' ? 'Continuar' : text.progress === 'done' ? 'Estudar de novo' : 'Começar'}
           </button>
         )}
-        {/* in the Drive and Local the AI is the person's: the fix is one tap away (design review, 24/11) */}
         {text.status === 'failed' && text.error === 'ai_not_configured' && langPlace() !== 'app' && (
           <button className="btn primary" onClick={() => ui.open({ kind: 'settings', tab: 'ai' })}>
             Escolher o modelo
@@ -158,15 +278,29 @@ function TextLine({ code, text, onChanged }: { code: string; text: TextRow; onCh
 
 export default function LanguagePage() {
   const { code = '' } = useParams()
+  const navigate = useNavigate()
+  const ui = useUiStore()
   const { place, ready } = useLangsPlace()
   const { details, error, open, follow } = useLangsStore()
   const detail = details[code]
   const [writing, setWriting] = useState(false)
+  const [addingTerms, setAddingTerms] = useState(false)
+
   useEffect(() => {
     if (!ready) return
     void open(code)
     return follow(code)
   }, [code, ready, place])
+
+  const handleTermsAdded = (res: AddTermsResult) => {
+    setAddingTerms(false)
+    const parts: string[] = []
+    if (res.reused > 0) parts.push(`${res.reused} ${res.reused === 1 ? 'reaproveitado do catálogo' : 'reaproveitados do catálogo'}`)
+    if (res.generated > 0) parts.push(`${res.generated} ${res.generated === 1 ? 'gerado' : 'gerados'}`)
+    ui.toast(parts.length ? `Adicionados: ${parts.join(', ')}.` : 'Termos adicionados.')
+    void open(code)
+  }
+
   return (
     <ReaderShell>
       <div className="libwrap">
@@ -176,25 +310,49 @@ export default function LanguagePage() {
           </Link>
           <h2>{detail?.name ?? 'Idioma'}</h2>
           {detail && (
-            <span style={{ marginLeft: 'auto' }}>
+            <div className="lg-head-actions">
+              <button className="btn" onClick={() => setAddingTerms(true)}>
+                <Icon name="plus" />
+                Palavra ou termo
+              </button>
               <button className="btn primary" onClick={() => setWriting(true)}>
                 <Icon name="plus" />
                 Novo texto
               </button>
-            </span>
+            </div>
           )}
         </div>
         {!detail ? (
           error ? (
             <p className="lg-error" role="alert">
-              {error === 'not_found' ? 'Este idioma não está na sua lista.' : error === 'app_disabled' ? 'Os idiomas usam a estrutura do app. Ligue em Configurações › Outros.' : 'Não deu para abrir agora. Tente de novo.'}
+              {error === 'not_found'
+                ? 'Este idioma não está na sua lista.'
+                : error === 'app_disabled'
+                  ? 'Os idiomas usam a estrutura do app. Ligue em Configurações › Outros.'
+                  : 'Não deu para abrir agora. Tente de novo.'}
             </p>
           ) : (
             <p className="faint">Abrindo…</p>
           )
         ) : (
           <div className="libbody lg-page">
-            <Base code={code} detail={detail} />
+            {detail.due > 0 && (
+              <section className="lg-review-banner" aria-label="Revisão geral">
+                <div className="lg-review-banner-text">
+                  <b>Revisão geral disponível</b>
+                  <span>
+                    {detail.due} {detail.due === 1 ? 'item vencido' : 'itens vencidos'} nas etapas 1 a 3 (textos e termos avulsos · sem contexto)
+                  </span>
+                </div>
+                <button className="btn primary" onClick={() => navigate(paths.languageReview(code))}>
+                  <Icon name="play" />
+                  Revisar agora ({detail.due})
+                </button>
+              </section>
+            )}
+
+            <StagesStrip code={code} detail={detail} />
+
             <section className="blk" aria-labelledby="lg-texts-h">
               <h3 className="blk-h" id="lg-texts-h">
                 Textos <span>{detail.texts.length}</span>
@@ -207,7 +365,7 @@ export default function LanguagePage() {
                 </ul>
               ) : (
                 <div className="lg-empty small">
-                  <p>Mande um texto que você quer entender: uma música, um artigo, um diálogo. Ele vira frases para ouvir e cards.</p>
+                  <p>Mande um texto que você quer entender: uma música, um artigo, um diálogo. Ele vira estudo em 4 etapas (Vocabulário, Gramática, Expressões e Contexto).</p>
                   <button className="btn primary" onClick={() => setWriting(true)}>
                     <Icon name="plus" />
                     Novo texto
@@ -215,6 +373,10 @@ export default function LanguagePage() {
                 </div>
               )}
             </section>
+
+            <StandaloneSection code={code} terms={detail.standalone ?? []} onAdd={() => setAddingTerms(true)} onChanged={() => void open(code)} />
+
+            <Base code={code} detail={detail} />
           </div>
         )}
       </div>
@@ -229,6 +391,7 @@ export default function LanguagePage() {
           }}
         />
       )}
+      {addingTerms && detail && <NewTermsDialog code={code} languageName={detail.name} onClose={() => setAddingTerms(false)} onAdded={handleTermsAdded} />}
     </ReaderShell>
   )
 }

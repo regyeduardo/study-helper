@@ -66,9 +66,9 @@ export function spoken(card: Card, slot: Slot): string[] {
   return ([] as string[]).concat(card.say ?? []).filter(Boolean)
 }
 
-/** The options of a choice card in the language of the question (FR-024): the English ones when it came in English. */
+/** The options of a choice card in the language of the question (FR-024): target-language options when active. */
 function optionsOf(card: Card, lang: 'native' | 'target'): string[] {
-  return lang === 'target' && card.type === 'mc' && card.optsEn?.length === card.opts?.length ? card.optsEn! : (card.opts ?? [])
+  return lang === 'target' && card.optsEn?.length === card.opts?.length ? card.optsEn! : (card.opts ?? [])
 }
 
 const TRUE_FALSE = { native: ['Verdadeiro', 'Falso'], target: ['True', 'False'] }

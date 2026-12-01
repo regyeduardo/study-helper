@@ -77,6 +77,8 @@ type Config struct {
 	ReadDB      *sql.DB
 	LanguagesAI langs.Chatter
 	Voice       speech.Speaker
+	SpeechAI    speech.SpeechAI
+	PhonemesURL string
 	LeadIn      func([]byte) []byte
 }
 
@@ -111,9 +113,10 @@ type Server struct {
 	screenIndexes *screenIndexState
 	// the short access tokens, JWT (T210)
 	tokens *accessTokens
-	// the languages mode (spec 004)
+	// the languages mode (spec 004 / spec 011)
 	generator *langs.Generator
 	tts       *speech.TTS
+	assessor  *speech.Assessor
 	// Google Drive client used exclusively on the server (spec 008, FR-018)
 	drive *drive.Client
 	// Spec 009: shared tuned AI HTTP client, in-memory model catalog cache, cached aiChoice, and generation metrics recorder
@@ -222,10 +225,14 @@ func (srv *Server) Handler() http.Handler {
 	route("POST /v1/notes/{id}/map-chat", appOn, false, srv.mapChat)
 	route("GET /v1/notes/{id}/stream", appOn, false, srv.getNoteStream)
 	route("POST /v1/sources/youtube/delegate/{reqId}", signedIn, false, srv.handleYoutubeDelegateReply)
-	// spec 004: the languages mode, only with the structure on
+	// spec 004 / spec 011: the languages mode, only with the structure on
 	route("GET /v1/languages", appOn, false, srv.listLanguages)
 	route("POST /v1/languages", appOn, false, srv.addLanguage)
 	route("GET /v1/languages/{code}", appOn, false, srv.getLanguage)
+	route("GET /v1/languages/{code}/review", appOn, false, srv.getReview)
+	route("POST /v1/languages/{code}/terms", appOn, false, srv.addTerms)
+	route("GET /v1/languages/{code}/terms", appOn, false, srv.listTerms)
+	route("DELETE /v1/languages/{code}/terms/{id}", appOn, false, srv.deleteTerm)
 	route("POST /v1/languages/{code}/texts", appOn, false, srv.addText)
 	route("GET /v1/languages/{code}/texts/{id}", appOn, false, srv.getText)
 	route("DELETE /v1/languages/{code}/texts/{id}", appOn, false, srv.deleteText)
@@ -236,6 +243,8 @@ func (srv *Server) Handler() http.Handler {
 	route("POST /v1/languages/{code}/texts/{id}/cards/{card}/report", appOn, false, srv.reportCard)
 	route("GET /v1/languages/{code}/knowledge", appOn, false, srv.getKnowledge)
 	route("POST /v1/speech/tts", appOn, false, srv.speak)
+	route("POST /v1/speech/assess", appOn, false, srv.assessSpeech)
+	route("GET /v1/speech/recordings/{id}", appOn, false, srv.getRecording)
 	// entrega 4: the content kept in the App
 	app := func(pattern string, handle handlerFunc) { route(pattern, appOn, false, srv.withBlobs(handle)) }
 	app("GET /v1/library/items/{id}/parts/{part...}", srv.getPart)

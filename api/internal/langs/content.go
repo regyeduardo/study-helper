@@ -37,6 +37,8 @@ type Card struct {
 	Target      string          `json:"target,omitempty"`
 	Accept      []string        `json:"accept,omitempty"`
 	FormIsTopic bool            `json:"formIsTopic,omitempty"`
+	Stage       int             `json:"stage,omitempty"`
+	GlobalKey   string          `json:"globalKey,omitempty"`
 }
 
 // UnmarshalJSON reads a card even when the AI wrote a field in another shape (syllables or tokens as one string, the pair as "a/b");
@@ -123,6 +125,8 @@ func (c Card) SayPair() []string {
 type Item struct {
 	Area    string            `json:"area"`
 	Kind    string            `json:"kind"`
+	Stage   int               `json:"stage,omitempty"`
+	Source  string            `json:"source,omitempty"`
 	Label   string            `json:"label"`
 	Say     string            `json:"say,omitempty"`
 	Meaning string            `json:"meaning"`
