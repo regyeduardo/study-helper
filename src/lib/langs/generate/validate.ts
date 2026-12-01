@@ -32,6 +32,95 @@ export const DP_LEVELS = new Set(['literal', 'reorganizacao', 'inferencia', 'pre
 const BLANK = '___'
 const OPTIONS = 5
 
+const DOUBLE_QUOTED = /"[^"]*"|“[^”]*”|‘[^’]*’/g
+const SINGLE_QUOTED = /(^|[\s(\[—–:,;])'[^']*'/g
+const HAS_ANY_QUOTE = /"[^"]+"|“[^”]+”|‘[^’]+’|(?:^|[\s(\[—–:,;])'[^']+'/
+const WORK_REF_PT =
+  /\b(?:no|do|pelo|segundo\s+o|de\s+acordo\s+com\s+o|conforme\s+o|neste|nesse|deste|desse|sobre\s+o)\s+(?:texto|trecho|artigo|di[áa]logo|v[íi]deo|poema|relato|discurso|epis[óo]dio|conto|cap[íi]tulo|roteiro|depoimento)\b|\b(?:na|da|pela|segundo\s+a|de\s+acordo\s+com\s+a|conforme\s+a|nesta|nessa|desta|dessa|sobre\s+a)\s+(?:can[çc][ãa]o|letra|hist[óo]ria|entrevista|not[íi]cia|mat[ée]ria|passagem|cena|conversa)\b|\b(?:da|pela|segundo\s+a|de\s+acordo\s+com\s+a|conforme\s+a|nesta|nessa|desta|dessa|sobre\s+a)\s+m[úu]sica\b|\bna\s+m[úu]sica\s*,|\b(?:o\s+que|quem|por\s+que|como|onde|quando|qual|quais)\b[^?]*\bna\s+m[úu]sica\b/i
+const WORK_START_MUSIC = /^\s*na\s+m[úu]sica\b/i
+const WORK_REF_EN =
+  /\b(?:in|from|about|according\s+to)\s+(?:the|this)\s+(?:text|song|lyrics|passage|article|dialogue|story|video|poem|interview|excerpt|piece|chapter|conversation)\b|\b(?:the|this)\s+(?:song|text|passage|article|story|lyrics)\s+(?:says|talks|is\s+about|describes|mentions|tells|shows)\b/i
+const PERSON_REF_PT =
+  /\b(?:o|a|do|da|ao|pelo|pela|sobre\s+o|sobre\s+a)\s+(?:cantor|cantora|autor|autora|narrador|narradora|personagem|protagonista|eu[- ]l[íi]rico|entrevistado|entrevistada|palestrante|locutor|locutora|compositor|compositora)\b|\bquem\s+(?:canta|narra|escreveu|fala\s+no\s+texto)\b/i
+const PERSON_REF_EN = /\b(?:the|this)\s+(?:singer|author|narrator|writer|character|protagonist|lyricist|interviewee)\b/i
+const SPEAKER_READ_EN = /\b(?:the|this)\s+speaker\s+(?:says|feels|wants|does|thinks|mentions|talks|is|was|has|had)\b/i
+const PLOT_Q_PT = /^\s*(?:o\s+que|quem|por\s+que|como|onde|quando)\s+(?:ele|ela|eles|elas|a\s+pessoa|o\s+casal|o\s+homem|a\s+mulher|o\s+menino|a\s+menina)\b/i
+const PLOT_Q_EN = /^\s*(?:what|who|why|how|where|when)\s+(?:does|did|is|was|do|were|will|would|can|could)\s+(?:he|she|they|the\s+person|the\s+man|the\s+woman)\b/i
+const BARE_GAP_Q =
+  /^(?:complete(?:\s+(?:a\s+frase|o\s+espa[çc]o|a\s+lacuna|the\s+sentence|the\s+blank))?|preencha(?:\s+(?:a\s+lacuna|o\s+espa[çc]o))?|fill\s+in(?:\s+the\s+blank)?|escolha(?:\s+a\s+palavra\s+certa)?)[:.\s]*$/i
+
+export function stripDuplicateGapText(q: string, text: string): string {
+  const cleanQ = (q ?? '').trim()
+  const cleanText = (text ?? '').trim()
+  if (!cleanQ || !cleanText) return cleanQ
+  for (const wrapped of [`"${cleanText}"`, `'${cleanText}'`, `“${cleanText}”`, cleanText]) {
+    const idx = cleanQ.indexOf(wrapped)
+    if (idx >= 0) {
+      return `${cleanQ.slice(0, idx)} ${cleanQ.slice(idx + wrapped.length)}`
+        .trim()
+        .replace(/[ .]+$/, '')
+    }
+  }
+  return cleanQ
+}
+
+/**
+ * Flags short "gap" cards (<= 4 words) that only have a bare prompt ("Complete:") with no Portuguese meaning
+ * or disambiguating context (e.g. "___ is talking." with Everybody / Nobody / Somebody).
+ */
+export function gapAmbiguityProblem(card: Pick<Card, 'type' | 'q' | 'text' | 'covers'>, items: Record<string, Item>, owner = ''): string {
+  if (card.type !== 'gap') return ''
+  if (words(card.text ?? '').length > 4) return ''
+  if (owner) {
+    const it = items[owner]
+    if (it && (it.area === 'ortografia' || it.kind === 'spelling')) return ''
+  }
+  if (card.covers?.length) {
+    const allSpelling = card.covers.every(id => {
+      const it = items[id]
+      return Boolean(it && (it.area === 'ortografia' || it.kind === 'spelling'))
+    })
+    if (allSpelling) return ''
+  }
+  const stripped = stripDuplicateGapText(card.q ?? '', card.text ?? '')
+  if (BARE_GAP_Q.test(stripped.trim())) {
+    return 'short gap with bare prompt lacks meaning/context and can have multiple valid answers (include the Portuguese meaning in q, e.g. Complete "Ninguém está falando":, or give full disambiguating context in text)'
+  }
+  return ''
+}
+
+function stripQuoted(s: string): string {
+  return s.replace(DOUBLE_QUOTED, ' ').replace(SINGLE_QUOTED, '$1 ')
+}
+
+/**
+ * Returns a non-empty reason if a card intended for Stages 1–3 (Vocabulário, Gramática, Expressões)
+ * is anchored to the source text's content/story rather than teaching a standalone language structure.
+ * Exact mirror of api/internal/langs/validate.go `TextContextProblem`.
+ */
+export function textContextProblem(card: Pick<Card, 'dp' | 'stage' | 'q' | 'qEn' | 'skill' | 'type' | 'text'>): string {
+  if ((card.dp ?? '').trim()) return 'dp is only allowed in context cards (stage 4)'
+  if (card.stage === 4) return 'stage 4 (context) card is not allowed in stages 1-3'
+  const q = (card.q ?? '').trim()
+  const qEn = (card.qEn ?? '').trim()
+  if (WORK_START_MUSIC.test(q)) return 'references the source song/text instead of a standalone language structure'
+  const qUnq = stripQuoted(q)
+  const qEnUnq = stripQuoted(qEn)
+  for (const txt of [qUnq, qEnUnq]) {
+    if (!txt) continue
+    if (WORK_REF_PT.test(txt) || WORK_REF_EN.test(txt)) return 'references the source text/work instead of a standalone language structure'
+    if (PERSON_REF_PT.test(txt) || PERSON_REF_EN.test(txt)) return "references the text's singer/author/narrator/character instead of a standalone language structure"
+  }
+  if (card.skill === 'read') {
+    if (SPEAKER_READ_EN.test(qUnq) || SPEAKER_READ_EN.test(qEnUnq)) return 'references the text speaker instead of a standalone language structure'
+    if ((card.type === 'mc' || card.type === 'tf') && !(card.text ?? '').trim()) {
+      if (!HAS_ANY_QUOTE.test(q) && PLOT_Q_PT.test(q)) return 'asks about text content/plot without presenting a target-language structure'
+      if (qEn && !HAS_ANY_QUOTE.test(qEn) && PLOT_Q_EN.test(qEn)) return 'asks about text content/plot without presenting a target-language structure'
+    }
+  }
+  return ''
+}
+
 export type Base = Record<string, string[] | undefined>
 
 const isString = (value: unknown): value is string => typeof value === 'string'
@@ -285,6 +374,12 @@ export function validate(c: Content, base: Base = {}): string[] {
     for (const id of card.needs ?? []) if (!known(id)) add(`${card.id}: needs ${id}, which is not an item`)
     if (owner) covered.add(owner)
     if (part === 'context' && !DP_LEVELS.has(card.dp ?? '')) add(`${card.id}: dp must be literal, reorganizacao, inferencia, previsao or avaliacao`)
+    if (part !== 'context') {
+      const reason = textContextProblem(card)
+      if (reason) add(`${card.id}: stages 1-3 must teach language structures without fixed text context (${reason}); move text comprehension to context`)
+      const gapReason = gapAmbiguityProblem(card, c.items, owner)
+      if (gapReason) add(`${card.id}: ${gapReason}`)
+    }
   }
   for (const id of ids) for (const card of c.items[id].test ?? []) check(card, 'test', id)
   for (const card of c.practice ?? []) check(card, 'practice', '')
@@ -331,19 +426,25 @@ const QUOTED_BLANK = /['"“‘]([^'"”’]*___[^'"”’]*)['"”’]/
 /** Every blank as "___", the sentence with the blank from the question to the text, and a question for a card left without one. */
 export function fixBlanks(card: Card): void {
   card.q = (card.q ?? '').replace(/_{3,}/g, BLANK)
+  if (card.qEn !== undefined) card.qEn = card.qEn.replace(/_{3,}/g, BLANK)
   if (card.text !== undefined) card.text = card.text.replace(/_{3,}/g, BLANK)
-  if ((card.type === 'gap' || card.type === 'dictation_gap') && !(card.text ?? '').includes(BLANK) && card.q.includes(BLANK)) {
-    const found = QUOTED_BLANK.exec(card.q)
-    const colon = card.q.lastIndexOf(':')
-    if (found) {
-      card.text = found[1].trim()
-      card.q = (card.q.slice(0, found.index) + card.q.slice(found.index + found[0].length)).trim()
-    } else if (colon >= 0 && card.q.slice(colon).includes(BLANK)) {
-      card.text = card.q.slice(colon + 1).trim()
-      card.q = card.q.slice(0, colon + 1).trim()
-    } else {
-      card.text = card.q
-      card.q = 'Complete:'
+  if (card.type === 'gap' || card.type === 'dictation_gap') {
+    if ((card.text ?? '').includes(BLANK)) {
+      if (card.q.includes(card.text!)) card.q = stripDuplicateGapText(card.q, card.text!)
+      if (card.qEn && card.qEn.includes(card.text!)) card.qEn = stripDuplicateGapText(card.qEn, card.text!)
+    } else if (card.q.includes(BLANK)) {
+      const found = QUOTED_BLANK.exec(card.q)
+      const colon = card.q.lastIndexOf(':')
+      if (found) {
+        card.text = found[1].trim()
+        card.q = (card.q.slice(0, found.index) + card.q.slice(found.index + found[0].length)).trim()
+      } else if (colon >= 0 && card.q.slice(colon).includes(BLANK)) {
+        card.text = card.q.slice(colon + 1).trim()
+        card.q = card.q.slice(0, colon + 1).trim()
+      } else {
+        card.text = card.q
+        card.q = 'Complete:'
+      }
     }
   }
   if (!card.q.trim()) card.q = question(card)
@@ -401,11 +502,23 @@ export function repair(c: Content, base: Base = {}): string[] {
     })
   }
   for (const card of [...c.practice, ...c.context]) fixBlanks(card)
+  if (c.practice.length) {
+    const keptPractice: Card[] = []
+    for (const card of c.practice) {
+      if (DP_LEVELS.has(card.dp ?? '')) {
+        card.stage = 4
+        c.context.push(card)
+        continue
+      }
+      keptPractice.push(card)
+    }
+    c.practice = keptPractice
+  }
   for (let changed = true; changed; ) {
     changed = false
     const known = (id: string) => id in c.items || id in base
     // a card is kept when its type is right and it still covers something that exists
-    const keep = (card: Card, part: string) => {
+    const keep = (card: Card, part: string, owner = '') => {
       const problems = checkCard(card, c.equivalences)
       if (problems.length) {
         dropped.push(`${card.id}: ${problems[0]}`)
@@ -414,6 +527,18 @@ export function repair(c: Content, base: Base = {}): string[] {
       if (part === 'context' && !DP_LEVELS.has(card.dp ?? '')) {
         dropped.push(`${card.id}: dp`)
         return false
+      }
+      if (part !== 'context') {
+        const reason = textContextProblem(card)
+        if (reason) {
+          dropped.push(`${card.id}: ${reason}`)
+          return false
+        }
+        const gapReason = gapAmbiguityProblem(card, c.items, owner)
+        if (gapReason) {
+          dropped.push(`${card.id}: ${gapReason}`)
+          return false
+        }
       }
       const had = card.covers?.length ?? 0
       card.covers = (card.covers ?? []).filter(known)
@@ -431,7 +556,7 @@ export function repair(c: Content, base: Base = {}): string[] {
       for (const card of it.test) {
         // a test card always covers its own item
         if (!card.covers?.includes(id)) card.covers = [id, ...(card.covers ?? [])]
-        if (fine && keep(card, 'test')) tests.push(card)
+        if (fine && keep(card, 'test', id)) tests.push(card)
       }
       if (!fine || !tests.length) {
         dropped.push(`${id}: item without a valid test card`)

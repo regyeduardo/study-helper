@@ -9,6 +9,7 @@ import { type Content, FACETS, linesOf, sayList } from '@/lib/langs/content'
 import type { LangFiles } from '@/lib/langs/files'
 import type { Schedule } from '@/lib/langs/fsrs'
 import { clean } from '@/lib/langs/grade'
+import { DP_LEVELS, textContextProblem } from '@/lib/langs/generate/validate'
 import { cardStage, itemStage, stageLabel, stageSlug } from '@/lib/langs/stage'
 
 const KNOWN: Record<string, [string, string]> = {
@@ -385,6 +386,10 @@ export class BrowserLangs {
       for (const link of [...t.cards].sort((a, b) => a.position - b.position)) {
         const card = cards[link.cardId]
         if (!card) continue
+        if (link.part !== 'context' && textContextProblem(card.data)) {
+          context.push({ ...card.data, stage: 4, dp: DP_LEVELS.has(card.data.dp ?? '') ? card.data.dp : 'literal' })
+          continue
+        }
         if (link.part === 'test') {
           if (card.itemId && items[card.itemId]) items[card.itemId].test.push(card.data)
         } else (link.part === 'practice' ? practice : context).push(card.data)
@@ -548,8 +553,19 @@ export class BrowserLangs {
         }
         if (!t.cards.some(link => link.cardId === card.id)) t.cards.push({ cardId: card.id, part, position: t.cards.length })
       }
-      for (const id of ids) for (const card of content.items[id].test ?? []) put('test', id, card)
-      for (const card of content.practice ?? []) put('practice', '', card)
+      for (const id of ids) {
+        for (const card of content.items[id].test ?? []) {
+          if (textContextProblem(card)) continue
+          put('test', id, card)
+        }
+      }
+      for (const card of content.practice ?? []) {
+        if (textContextProblem(card)) {
+          put('context', '', { ...card, stage: 4, dp: DP_LEVELS.has(card.dp ?? '') ? card.dp : 'literal' })
+          continue
+        }
+        put('practice', '', card)
+      }
       for (const card of content.context ?? []) put('context', '', card)
       t.status = 'ready'
       delete t.error

@@ -1,5 +1,6 @@
 import type { Card, Item, LanguageText } from '@/controllers/langs.controller'
 import { isDue, type Schedule } from '@/lib/langs/fsrs'
+import { textContextProblem } from '@/lib/langs/generate/validate'
 import { newSlot, type Slot } from '@/lib/langs/listen'
 import { cardStage, itemStage, type StageSlug, stageSlug } from '@/lib/langs/stage'
 
@@ -115,7 +116,7 @@ export function fromBase(knowledge: Knowledge, id: string): boolean {
 }
 
 const itemOf = (text: LanguageText, id: string): Item | undefined => text.items[id] ?? text.needed?.[id]
-const testCards = (text: LanguageText, id: string) => (itemOf(text, id)?.test ?? []).filter(shown)
+const testCards = (text: LanguageText, id: string) => (itemOf(text, id)?.test ?? []).filter(card => shown(card) && !textContextProblem(card))
 const proven = (state: StudyState, knowledge: Knowledge, id: string) => Boolean(state.proven[id]) || fromBase(knowledge, id)
 const cardOf = (cards: Card[], entry: TestEntry) => cards[((entry.k ?? 0) + entry.n) % cards.length]
 
@@ -175,18 +176,35 @@ export function startStudy(text: LanguageText, knowledge: Knowledge, now = new D
   }
 
   // 2. Place each practice card into its corresponding stage (1..3), skipping cards waiting in FSRS review.
+  // Any text-context card never leaks into stages 1..3; it moves to stage 4 (context) only when a text is present.
+  const extraContext: Card[] = []
+  const seenContext = new Set<string>(text.context.map(card => card.id))
+  const addContext = (card: Card) => {
+    if (!text.lines.length || seenContext.has(card.id)) return
+    seenContext.add(card.id)
+    extraContext.push(card)
+  }
+  for (const item of Object.values(text.items)) {
+    for (const card of item.test ?? []) {
+      if (shown(card) && textContextProblem(card)) addContext(card)
+    }
+  }
   for (const card of text.practice) {
-    if (!shown(card) || waiting(text.schedules?.[card.id], now)) continue
+    if (!shown(card)) continue
     const slug = stageSlug(cardStage(card, allItems, false))
-    const targetBucket: Part = slug === 'context' ? 'vocab' : slug
-    buckets[targetBucket].push({
+    if (slug === 'context') {
+      addContext(card)
+      continue
+    }
+    if (waiting(text.schedules?.[card.id], now)) continue
+    buckets[slug].push({
       entry: { t: 'card', id: card.id, slot: newSlot(card) },
       priority: need(text.schedules?.[card.id], now),
     })
   }
 
   // 3. Stage 4 (context): keep comprehension order (Day & Park literal -> evaluation).
-  const ctxEntries: StageEntry[] = text.context.filter(shown).map(card => ({ t: 'card', id: card.id, slot: newSlot(card) }))
+  const ctxEntries: StageEntry[] = [...text.context.filter(shown), ...extraContext].map(card => ({ t: 'card', id: card.id, slot: newSlot(card) }))
 
   const stages: Record<Part, StageQueue> = {
     vocab: { entries: byNeed(buckets.vocab, x => x.priority, random).map(x => x.entry), pos: 0 },
@@ -236,8 +254,17 @@ export function goTo(state: StudyState, part: Part): StudyState {
 }
 
 function findCard(text: LanguageText, id: string, stage: Part): Card | undefined {
-  if (stage === 'context') return text.context.find(c => c.id === id)
-  return text.practice.find(c => c.id === id)
+  if (stage === 'context') {
+    return (
+      text.context.find(c => c.id === id) ??
+      text.practice.find(c => c.id === id) ??
+      Object.values(text.items)
+        .flatMap(it => it.test ?? [])
+        .find(c => c.id === id)
+    )
+  }
+  const found = text.practice.find(c => c.id === id)
+  return found && !textContextProblem(found) ? found : undefined
 }
 
 export function currentOf(state: StudyState, text: LanguageText): Current {
@@ -367,14 +394,28 @@ export function taught(before: StudyState): StudyState {
 
 export function prune(before: StudyState, text: LanguageText): StudyState {
   const state = copy(before)
+  const movedToContext: Card[] = []
   for (const part of PARTS) {
     const q = state.stages[part]
     const keep = (entry: StageEntry) => {
       if (entry.t === 'test' || entry.t === 'teach') return testCards(text, entry.id).length > 0
-      return Boolean(findCard(text, entry.id, part))
+      const ok = Boolean(findCard(text, entry.id, part))
+      if (!ok && part !== 'context' && text.lines.length > 0) {
+        const ctxCard = findCard(text, entry.id, 'context')
+        if (ctxCard) movedToContext.push(ctxCard)
+      }
+      return ok
     }
     q.pos -= q.entries.slice(0, q.pos).filter(entry => !keep(entry)).length
     q.entries = q.entries.filter(keep)
+  }
+  if (movedToContext.length) {
+    const existing = new Set(state.stages.context.entries.filter((e): e is CardEntry => e.t === 'card').map(e => e.id))
+    for (const card of movedToContext) {
+      if (existing.has(card.id)) continue
+      existing.add(card.id)
+      state.stages.context.entries.push({ t: 'card', id: card.id, slot: newSlot(card) })
+    }
   }
   return settle(state)
 }

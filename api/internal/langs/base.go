@@ -57,7 +57,14 @@ func TextOut(db *sql.DB, user, code, id string) (Text, Status, error) {
 		}
 		if part == "context" {
 			card.Stage = StageContext
-		} else if stage >= StageVocab && stage <= StageContext {
+		} else if TextContextProblem(card) != "" {
+			// Self-heal already-saved cards anchored to text content: context belongs ONLY in stage 4 (Contexto).
+			card.Stage = StageContext
+			if !dpLevels[card.DP] {
+				card.DP = "literal"
+			}
+			part = "context"
+		} else if stage >= StageVocab && stage <= StageExpressions {
 			card.Stage = stage
 		} else {
 			card.Stage = CardStage(card, out.Items.ByID, part)
@@ -406,12 +413,24 @@ func SaveContent(db *sql.DB, user, code, textID string, c Content, model string,
 	}
 	for _, id := range c.Items.Keys {
 		for _, card := range c.Items.ByID[id].Test {
+			if TextContextProblem(card) != "" {
+				continue
+			}
 			if err := put("test", id, card); err != nil {
 				return err
 			}
 		}
 	}
 	for _, card := range c.Practice {
+		if TextContextProblem(card) != "" {
+			if !dpLevels[card.DP] {
+				card.DP = "literal"
+			}
+			if err := put("context", "", card); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := put("practice", "", card); err != nil {
 			return err
 		}

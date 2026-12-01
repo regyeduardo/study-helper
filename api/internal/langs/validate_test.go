@@ -255,3 +255,102 @@ func TestRepairFixesTheFormAndDropsOnlyTheBadCards(t *testing.T) {
 		t.Fatalf("test card ids by item: %s %s", ids[0].ID, ids[1].ID)
 	}
 }
+
+func TestValidateAndRepairIsolateTextContextToStage4(t *testing.T) {
+	// Bad cards anchored to the source text content must be caught in Stages 1–3.
+	badQuestions := []Card{
+		{ID: "b1", Type: "mc", Skill: "read", Q: "O que a cantora diz sobre as fotos?", Opts: []string{"Ela as apaga", "Ela as queima", "Ela as deleta", "Ela as guarda todas", "Ela as publica"}, A: json.RawMessage("1"), Covers: []string{"walk"}},
+		{ID: "b2", Type: "mc", Skill: "read", Q: "No texto, por que ele sai cedo?", Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0"), Covers: []string{"walk"}},
+		{ID: "b3", Type: "mc", Skill: "read", Q: "Na música, o que ela faz com a carta?", Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0"), Covers: []string{"walk"}},
+		{ID: "b4", Type: "mc", Skill: "read", Q: "Segundo o autor, qual é o erro?", Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0"), Covers: []string{"walk"}},
+		{ID: "b5", Type: "mc", Skill: "read", Q: "O que ela faz com as fotos?", Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0"), Covers: []string{"walk"}},
+		{ID: "b6", Type: "mc", Skill: "read", Q: "What does the singer say about the photos?", QEn: "What does the singer say about the photos?", Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0"), Covers: []string{"walk"}},
+		{ID: "b7", Type: "mc", Skill: "read", Q: "\"walk\" quer dizer:", DP: "literal", Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0"), Covers: []string{"walk"}},
+	}
+	for _, bad := range badQuestions {
+		if reason := TextContextProblem(bad); reason == "" {
+			t.Fatalf("expected TextContextProblem for %s (%q)", bad.ID, bad.Q)
+		}
+		c := loadOK(t)
+		c.Practice = append(c.Practice, bad)
+		problems := Validate(c, nil)
+		if !strings.Contains(strings.Join(problems, "\n"), bad.ID) {
+			t.Fatalf("Validate should flag %s in practice, got %v", bad.ID, problems)
+		}
+	}
+
+	// Legitimate language-structure cards must NOT be falsely flagged.
+	goodCards := []Card{
+		{ID: "g1", Type: "mc", Skill: "read", Q: `Como se diz "a cantora" em inglês?`, Opts: []string{"singer", "writer", "actor", "dancer", "painter"}, A: json.RawMessage("0")},
+		{ID: "g2", Type: "order", Skill: "read", Q: `Monte "O autor escreveu um livro":`, Tokens: []string{"The", "author", "wrote", "a", "book"}, Answer: "The author wrote a book"},
+		{ID: "g3", Type: "listen_mc", Skill: "listen", Q: "O que ela diz?", Say: json.RawMessage(`"She burns the old letters."`), Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0")},
+		{ID: "g4", Type: "gap", Skill: "read", Q: "Complete:", Text: "The singer ___ a great song.", Opts: []string{"sang", "sing", "sung", "singing", "sings"}, A: json.RawMessage("0")},
+	}
+	for _, good := range goodCards {
+		if reason := TextContextProblem(good); reason != "" {
+			t.Fatalf("unexpected TextContextProblem for %s (%q): %s", good.ID, good.Q, reason)
+		}
+	}
+
+	// Repair drops text-context cards from practice/test and moves dp-tagged practice cards to context.
+	c := loadOK(t)
+	c.Practice = append(c.Practice,
+		badQuestions[0],
+		Card{ID: "p_ctx_misplaced", Type: "mc", Skill: "read", Q: "Qual o tema principal do texto?", DP: "inferencia", Opts: []string{"a", "b", "c", "d", "e"}, A: json.RawMessage("0"), Covers: []string{"walk"}},
+	)
+	Repair(&c, nil)
+	if problems := Validate(c, nil); len(problems) != 0 {
+		t.Fatalf("valid after repair: %v", problems)
+	}
+	for _, p := range c.Practice {
+		if p.ID == "b1" || p.ID == "p_ctx_misplaced" {
+			t.Fatalf("text-context card leaked into practice after Repair: %+v", p)
+		}
+	}
+	foundMoved := false
+	for _, ctxCard := range c.Context {
+		if ctxCard.ID == "p_ctx_misplaced" {
+			foundMoved = true
+		}
+	}
+	if !foundMoved {
+		t.Fatalf("expected dp-tagged practice card to move into Context, got %+v", c.Context)
+	}
+}
+
+func TestValidateAndRepairRejectAmbiguousShortBareGapAndDedupeHeading(t *testing.T) {
+	// Exact bug reported by user: "Complete: ___ is talking." + text "___ is talking." with Everybody/Nobody/Somebody.
+	ambiguous := Card{
+		ID:     "vague_gap",
+		Type:   "gap",
+		Skill:  "read",
+		Q:      "Complete: ___ is talking.",
+		Text:   "___ is talking.",
+		Opts:   []string{"Anybody", "Any", "Everybody", "Nobody", "Somebody"},
+		A:      json.RawMessage("3"),
+		Covers: []string{"walk"},
+	}
+	c := loadOK(t)
+	c.Practice = append(c.Practice, ambiguous)
+	problems := Validate(c, nil)
+	if !strings.Contains(strings.Join(problems, "\n"), "vague_gap") {
+		t.Fatalf("expected Validate to reject ambiguous short bare gap, got %v", problems)
+	}
+
+	// Same sentence WITH Portuguese meaning in q is unambiguous and valid.
+	clear := ambiguous
+	clear.ID = "clear_gap"
+	clear.Q = `Complete "Ninguém está falando":`
+	c2 := loadOK(t)
+	c2.Practice = append(c2.Practice, clear)
+	if problems := Validate(c2, nil); len(problems) != 0 {
+		t.Fatalf("expected unambiguous gap with meaning to pass, got %v", problems)
+	}
+
+	// fixBlanks removes duplicated blanked sentence from q when text already has it.
+	dup := Card{Type: "gap", Skill: "read", Q: `Complete "Ninguém está falando": ___ is talking.`, Text: "___ is talking."}
+	fixBlanks(&dup)
+	if dup.Q != `Complete "Ninguém está falando":` {
+		t.Fatalf("expected duplicate gap text stripped from q, got %q", dup.Q)
+	}
+}

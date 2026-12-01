@@ -26,6 +26,7 @@ import {
 import { areaText } from '@/lib/langs/area'
 import { useLangsPlace } from '@/lib/langs/browser'
 import { newSchedule, rate, review } from '@/lib/langs/fsrs'
+import { stripDuplicateGapText } from '@/lib/langs/generate/validate'
 import { type Answer, choices, grade, ready, type Result, type Slot } from '@/lib/langs/listen'
 import type { RecordedAudio } from '@/lib/langs/recorder'
 import { STAGE_META } from '@/lib/langs/stage'
@@ -435,7 +436,13 @@ export default function StudyPage() {
             )}
             <p className="lg-kicker">{kicker(card, text, lang)}</p>
             <h1 className="lg-q" tabIndex={-1} ref={question} lang={lang === 'target' ? text.language : undefined}>
-              {lang === 'target' && card.card.qEn ? card.card.qEn : card.card.q}
+              {(() => {
+                const rawQ = lang === 'target' && card.card.qEn ? card.card.qEn : card.card.q
+                if ((card.card.type === 'gap' || card.card.type === 'dictation_gap') && card.card.text) {
+                  return stripDuplicateGapText(rawQ, card.card.text) || rawQ
+                }
+                return rawQ
+              })()}
             </h1>
             {isSpeakCard ? (
               <SpeakCard

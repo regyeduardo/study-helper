@@ -45,17 +45,21 @@ type TTS struct {
 var kokoroVoices = map[string]string{"en-US": "af_heart", "en-GB": "bf_emma"}
 
 // Voice is the model and the voice for a locale (en-US, es-ES…).
+// For English, Kokoro uses preset voices (af_heart, bf_emma).
+// For non-English languages, Chatterbox multilingual uses "" (unless a custom DeepInfra voice_id is provided)
+// and receives extra_body.language_id=<lang>; using "" also cleanly busts any legacy audio cached under "default".
 func Voice(locale, voice string) (ai.Model, string, string) {
-	lang := strings.ToLower(strings.SplitN(locale, "-", 2)[0])
+	lang := strings.ToLower(strings.SplitN(strings.TrimSpace(locale), "-", 2)[0])
 	model, _ := ai.ModelFor("idiomas-voz", lang)
-	if voice == "" {
+	voice = strings.TrimSpace(voice)
+	if voice == "" || (lang != "en" && voice == "default") {
 		if lang == "en" {
 			voice = kokoroVoices[locale]
 			if voice == "" {
 				voice = kokoroVoices["en-US"]
 			}
 		} else {
-			voice = "default"
+			voice = ""
 		}
 	}
 	return model, voice, lang

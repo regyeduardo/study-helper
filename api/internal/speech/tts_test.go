@@ -48,8 +48,12 @@ func TestSayCachesAndPicksTheVoice(t *testing.T) {
 	_, _ = tts.Say(ctx, "The long road", "en-GB", "")
 	_, _ = tts.Say(ctx, "The long road", "en-US", "am_michael")
 	_, _ = tts.Say(ctx, "El camino largo", "es-ES", "")
-	if len(voice.calls) != 4 || !strings.HasPrefix(voice.calls[1], "hexgrad/Kokoro-82M|bf_emma|en|") || !strings.HasPrefix(voice.calls[3], "ResembleAI/chatterbox-multilingual|default|es|") {
+	if len(voice.calls) != 4 || !strings.HasPrefix(voice.calls[1], "hexgrad/Kokoro-82M|bf_emma|en|") || !strings.HasPrefix(voice.calls[3], "ResembleAI/chatterbox-multilingual||es|") {
 		t.Fatalf("each voice and language its own audio: %v", voice.calls)
+	}
+	// Spanish cache key must differ from legacy "default" key so previously poisoned English audio is automatically invalidated.
+	if Key("ResembleAI/chatterbox-multilingual", "", "es-ES", "El camino largo") == Key("ResembleAI/chatterbox-multilingual", "default", "es-ES", "El camino largo") {
+		t.Fatal("expected Spanish cache key to bust legacy default voice cache")
 	}
 	if _, err := store.Head(ctx, Key("hexgrad/Kokoro-82M", "af_heart", "en-US", "The long road")); err != nil || !strings.HasPrefix(Key("m", "v", "l", "t"), "lang/tts/") {
 		t.Fatalf("kept in lang/tts/: %v", err)

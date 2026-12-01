@@ -10,7 +10,7 @@ import type { BrowserLangs, GenerationProgress, Reported } from '@/lib/langs/bro
 import type { Content } from '@/lib/langs/content'
 import { linesOf } from '@/lib/langs/content'
 import { clean } from '@/lib/langs/grade'
-import { type Base, checkCard, fixBlanks, readCard, readContent, repair, validate } from '@/lib/langs/generate/validate'
+import { type Base, checkCard, DP_LEVELS, fixBlanks, readCard, readContent, repair, textContextProblem, validate } from '@/lib/langs/generate/validate'
 
 /** One model the generation can call: the prompt → the raw answer. */
 export interface GenModel {
@@ -42,7 +42,7 @@ function validTests(item: string, raw: unknown[]): Card[] {
   for (const value of raw) {
     const card = readCard(value)
     fixBlanks(card)
-    if (checkCard(card, []).length) continue
+    if (checkCard(card, []).length || textContextProblem(card)) continue
     card.covers = [item]
     delete card.needs
     out.push(card)
@@ -60,8 +60,21 @@ export interface KnownItem {
 /** What the AI gets for one piece of a text (prototipo/SCHEMA.md, v2): the piece, the items the language already has and the rules. */
 export function prompt(languageName: string, code: string, piece: string[], known: KnownItem[], n: number, of: number): string {
   let out = `You write study material for a Brazilian who is learning a language (${languageName}, code "${code}") from a text they chose (a song, an article, a dialogue...).
-This is piece ${n} of ${of} of the text. Teach EVERYTHING a learner needs to fully understand and use the language of this piece, from every area of the CEFR, not only words.
-All explanations, meanings and questions ("q", "meaning", "expl", "facets", options in Portuguese) are in Brazilian Portuguese. "qEn" is the same question in ${languageName}.
+This is piece ${n} of ${of} of the text. Teach EVERYTHING worth learning in this piece without omissions, organized strictly across 4 stages:
+- Stage 1 (Vocabulário): simple words and basic terms (kind="word") — language structures ONLY.
+- Stage 2 (Gramática e Estruturas): verb tenses, syntax, contractions, spoken forms, prepositions, phonology, stress, linking, spelling, register — language structures ONLY.
+- Stage 3 (Expressões e Uso Natural): phrasal verbs, collocations, idioms, fixed expressions, polysemy/senses, pragmatic functions and discourse markers — language structures ONLY.
+- Stage 4 (Contexto): the ONLY stage about the content, story, events, characters or comprehension of this text (Day & Park levels), placed exclusively in "context".
+
+CRITICAL ISOLATION RULE (STAGES 1–3 vs STAGE 4):
+- ALL cards in "items.*.test" and "practice" belong to Stages 1–3 (Vocabulário, Gramática, Expressões). They MUST teach ONLY the language structures presented by the piece, using clear, natural, generic standalone sentences of ${languageName}.
+- NEVER use the plot, story, events, facts, characters, singer, author, narrator or specific content of THE PIECE as fixed context in "items.*.test" or "practice" (e.g., NEVER ask "O que a cantora diz sobre as fotos?", "No texto...", "Na música...", "Segundo o autor..."). Those belong EXCLUSIVELY in "context" (Stage 4)!
+- NEVER put "dp" on any card in "items.*.test" or "practice".
+
+STRICT TARGET LANGUAGE LOCK:
+- The studied language is ${languageName} (code "${code}"). Every target-language field ("label", "say", "text", "answer", "tokens", "target", "accept", "word", "pair", "qEn", "optsEn", and the target side of "ex"/"match") MUST be strictly in ${languageName} — NEVER in English (unless ${languageName} IS English) and NEVER in Portuguese.
+- Note: "qEn" and "optsEn" are legacy JSON key names that ALWAYS mean the studied language (${languageName}), NOT English!
+- All explanations, meanings and Portuguese questions ("q", "meaning", "expl", "facets", options in Portuguese) are in Brazilian Portuguese. "qEn" is the same question in ${languageName}.
 
 THE PIECE:
 ${piece.join('\n')}
@@ -91,11 +104,11 @@ const RULES = `ANSWER with ONE JSON object only (no text around it), with these 
       "ex": ["Don't give up! = Não desista!"],
       "needs": ["give", "up"],       // ids it needs to be known before (no cycles)
       "facets": {"spoken": "...", "written": "...", "parts": "...", "meaning": "...", "senses": "...", "associations": "...", "grammar": "...", "collocations": "...", "use": "..."},  // only the ones that matter
-      "test": [ 2 or 3 closed cards of DIFFERENT senses (mix read/write, listen, and speak). Use clear generic example sentences, NEVER a unique sentence from the piece ]
+      "test": [ 2 or 3 closed cards of DIFFERENT senses (mix read/write, listen, and speak). Use clear generic everyday sentences of the studied language, NEVER reference the piece/song/singer/author/plot, NO "dp" ]
     }
   },
-  "practice": [ closed cards applying the piece's sentences across ALL senses (read, listen, write/order/dictation_gap, speak); each one is self-contained without needing to remember the text ],
-  "context":  [ closed comprehension cards about the piece (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao; vary senses ]
+  "practice": [ closed cards practicing the LANGUAGE STRUCTURES from the piece across ALL senses (read, listen, write/order/dictation_gap, speak) using clear, natural, generic standalone sentences of the studied language — NEVER anchored to the plot, characters, singer, author, narrator or content of the piece; NO "dp" ],
+  "context":  [ the ONLY place for comprehension cards about the piece's content/story (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao; vary senses ]
 }
 
 CARD: common fields "id" (unique in the whole answer), "type", "skill" (read | listen | speak), "q" (question in Portuguese), "qEn" (same question in the studied language), "covers" (item ids the card trains), "needs" (item ids needed to understand the question in the studied language), "expl" (shown after answering).
@@ -121,13 +134,14 @@ BALANCED MULTIMODAL MIX (ALL 4 SENSES — NO REPETITIVE BLOAT):
 - ALWAYS include "qEn" and "optsEn" when natural so questions can progress into the target language.
 
 RULES:
-- In "gap" and "dictation_gap" the sentence with the blank goes in "text" with exactly "___" for each blank; "q" only asks ("Complete:").
+- In "gap" and "dictation_gap", the sentence with the blank goes ONLY in "text" with exactly "___" for each blank — NEVER repeat the blanked sentence inside "q" or "qEn".
+- UNIQUE ANSWER RULE FOR "gap" (CRITICAL): Every "gap" card MUST have ONLY ONE grammatically AND semantically valid option among the 5 choices. NEVER write a bare "q": "Complete:" with a vague sentence where multiple options fit (e.g. NEVER text: "___ is talking." with Everybody / Nobody / Somebody — 3 options would all be right!). ALWAYS either: (a) state the intended Portuguese meaning/constraint in "q" (e.g. q: "Complete \"Ninguém está falando\":", qEn: "Complete to mean zero people are talking:") OR (b) write a self-contained sentence in "text" whose own semantic context forces ONLY ONE option (e.g. text: "The room is completely silent — ___ is talking."). For "dictation_gap", "q" asks "Ouça e complete:".
 - Every choice card (mc, gap, listen_mc, odd) has exactly 5 options, with HARD distractors: same class and same field of meaning, near synonyms that do not fit that context, false cognates, look-alike forms (want/won't, used to/get used to, quit/quite/quiet), typical mistakes of Brazilians and, in translations, almost-right translations that change the meaning. Never an absurd option. The right one in a varied position.
 - Options never bring two equivalent forms ("won't" and "will not"), unless the form itself is the subject: then the question says which form it wants and the card has "formIsTopic": true.
 - Teach the language, never analyse the text as a work: never ask about rhyme, verse, chorus, stanza, meter, the author's intention, literary figures or the structure of the song or poem.
-- In "practice", never a question that needs remembering the text.
+- STRICT STAGE ISOLATION: In "items.*.test" and "practice" (Stages 1–3: Vocabulário, Gramática, Expressões), NEVER ask about the content, events, plot, singer, author, narrator or characters of the piece (e.g. NEVER "O que a cantora diz sobre as fotos?", "No texto...", "Na música...", "Segundo o autor...") and NEVER set "dp". Stages 1–3 teach ONLY the language structures via generic, self-contained sentences. Every read-only "mc"/"tf" card in Stages 1–3 MUST present or directly test a word, phrase or structure of the studied language. Text comprehension goes EXCLUSIVELY in "context" (Stage 4).
 - Every item has 2 or 3 test cards, and every item is covered by some card.
-- Listening cards say real sentences of the language (most from the piece), never Portuguese.
+- Listening and speaking cards say real sentences of the studied language (matching the piece's language, NEVER English when studying another language like Spanish, and NEVER Portuguese).
 - No card asks a free answer judged by someone: everything is closed or compared with the expected sentence.
 `
 
@@ -327,14 +341,27 @@ Answer with ONE JSON object only: {"test": [cards]}`
   }
 
   private async remakeCard(r: Reported, reason: string, note: string): Promise<void> {
-    const text = `You write study cards for a Brazilian learning ${r.name} (code "${r.language}") from this text:
+    const isContext = r.part === 'context' || r.card.stage === 4
+    const text = isContext
+      ? `You write text-comprehension study cards (Stage 4: Contexto) for a Brazilian learning ${r.name} (code "${r.language}") from this text:
 ${r.lines.join('\n')}
 
 A person reported this card: ${complaint(reason, note)}.
 Reported card: ${JSON.stringify(r.card)}
 
-Write this card again in a DIFFERENT way, avoiding the reported problem: the same skill ("${r.card.skill}"), from the sentences of the text, covering the
-same items [${(r.card.covers ?? []).join(' ')}]. Same card format ("q" in Brazilian Portuguese; choice cards with exactly 5 options, hard distractors, never two equivalent
+Write this comprehension card again in a DIFFERENT way, avoiding the reported problem: the same skill ("${r.card.skill}"), with a valid "dp" (literal | reorganizacao | inferencia | previsao | avaliacao), covering the
+same items [${(r.card.covers ?? []).join(' ')}]. Strictly in ${r.name} for all target-language fields ("qEn" in ${r.name}, "q" in Brazilian Portuguese; choice cards with exactly 5 options, hard distractors, never two equivalent
+options; in "gap" and "dictation_gap" the sentence with "___" goes in "text").
+Answer with ONE JSON object only: {"card": {...}}`
+      : `You write standalone language-structure study cards (Stages 1–3: Vocabulário, Gramática or Expressões) for a Brazilian learning ${r.name} (code "${r.language}").
+
+A person reported this card: ${complaint(reason, note)}.
+Reported card: ${JSON.stringify(r.card)}
+
+Write this card again in a DIFFERENT way, avoiding the reported problem: the same skill ("${r.card.skill}"), covering the same items [${(r.card.covers ?? []).join(' ')}].
+CRITICAL: Use clear, generic everyday sentences strictly in ${r.name} (NEVER English unless ${r.name} is English) to train ONLY the language structure.
+NEVER reference any source text, song, singer, author, narrator, character or plot; NEVER include "dp".
+Same card format ("q" in Brazilian Portuguese, "qEn" in ${r.name}; choice cards with exactly 5 options, hard distractors, never two equivalent
 options; in "gap" and "dictation_gap" the sentence with "___" goes in "text").
 Answer with ONE JSON object only: {"card": {...}}`
     let card: Card | null = null
@@ -342,7 +369,14 @@ Answer with ONE JSON object only: {"card": {...}}`
       try {
         const made = readCard((JSON.parse(answer) as { card?: unknown }).card)
         fixBlanks(made)
-        if (!made.dp && r.card.dp) made.dp = r.card.dp
+        if (isContext) {
+          if (!made.dp && r.card.dp) made.dp = r.card.dp
+          if (!DP_LEVELS.has(made.dp ?? '')) made.dp = 'literal'
+          made.stage = 4
+        } else {
+          delete made.dp
+          if (textContextProblem(made)) return false
+        }
         made.covers = (made.covers ?? []).filter(id => r.textItems.includes(id))
         if (!made.covers.length) made.covers = r.card.covers
         made.id = r.card.id

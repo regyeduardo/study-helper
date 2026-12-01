@@ -23,7 +23,7 @@ export function Player({ texts, locale, autoPlay = true }: { texts: string[]; lo
       if (timer) clearTimeout(timer)
       stop()
     }
-  }, [key])
+  }, [key, locale])
   if (!texts.length) return null
   return (
     <div className="lg-play">

@@ -95,9 +95,9 @@ func ParseStage(raw string) int {
 	}
 }
 
-// CardStage resolves a card's stage (1..3) from its explicit stage, owner item, or covered items.
+// CardStage resolves a card's stage (1..4) from its explicit stage, context markers, owner item, or covered items.
 func CardStage(card Card, items map[string]Item, part string) int {
-	if part == "context" || card.Stage == StageContext {
+	if part == "context" || card.Stage == StageContext || strings.TrimSpace(card.DP) != "" || TextContextProblem(card) != "" {
 		return StageContext
 	}
 	if card.Stage >= StageVocab && card.Stage <= StageExpressions {

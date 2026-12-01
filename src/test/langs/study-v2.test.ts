@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
 import type { Card, LanguageText } from '@/controllers/langs.controller'
-import { answer, currentOf, goTo, type Knowledge, langOf, partLeft, PARTS, SHOWN, startStudy, type StudyState, taught } from '@/lib/langs/study'
-import { stageOf, stageSlug } from '@/lib/langs/stage'
+import { fixBlanks, gapAmbiguityProblem, stripDuplicateGapText, textContextProblem } from '@/lib/langs/generate/validate'
+import { answer, currentOf, goTo, type Knowledge, langOf, partLeft, PARTS, prune, SHOWN, startStudy, type StudyState, taught } from '@/lib/langs/study'
+import { cardStage, stageOf, stageSlug } from '@/lib/langs/stage'
 
 const mc = (id: string, extra: Partial<Card> = {}): Card => ({
   id,
@@ -122,5 +123,72 @@ describe('Idiomas v2 — 4 etapas, speak habilitado e idioma-alvo progressivo', 
     s = answer(goTo(s, 'expressions'), t, knownBase, false, 'target')
     expect(s.ptMode).toBe(true)
     expect(langOf(rainCard, s, knownBase)).toBe('native')
+  })
+
+  it('nunca coloca cards presos ao conteúdo do texto nas etapas 1–3 (Vocabulário, Gramática, Expressões) — contexto só na última aba', () => {
+    const singerCard: Card = {
+      id: 'p_singer_photos',
+      type: 'mc',
+      skill: 'read',
+      stage: 1,
+      q: 'O que a cantora diz sobre as fotos?',
+      opts: ['Ela as apaga', 'Ela as queima', 'Ela as deleta', 'Ela as guarda todas', 'Ela as publica'],
+      a: 1,
+      covers: ['rain'],
+    }
+    expect(textContextProblem(singerCard)).not.toBe('')
+    expect(cardStage(singerCard, makeText().items, false)).toBe(4)
+
+    const t = makeText()
+    t.practice.push(singerCard)
+    const state = startStudy(t, {}, NOW, none)
+
+    // Vocabulário must NOT contain the singer/photos comprehension card; it moves to Contexto.
+    expect(state.stages.vocab.entries.some(e => e.t === 'card' && e.id === 'p_singer_photos')).toBe(false)
+    expect(state.stages.grammar.entries.some(e => e.t === 'card' && e.id === 'p_singer_photos')).toBe(false)
+    expect(state.stages.expressions.entries.some(e => e.t === 'card' && e.id === 'p_singer_photos')).toBe(false)
+    expect(state.stages.context.entries.some(e => e.t === 'card' && e.id === 'p_singer_photos')).toBe(true)
+
+    // Saved progress that previously had the card inside vocab gets pruned and migrated to context.
+    const legacyState: StudyState = {
+      ...state,
+      stages: {
+        ...state.stages,
+        vocab: { entries: [{ t: 'card', id: 'p_singer_photos', slot: {} }, ...state.stages.vocab.entries], pos: 0 },
+        context: { entries: [{ t: 'card', id: 'c1', slot: {} }], pos: 0 },
+      },
+    }
+    const migrated = prune(legacyState, t)
+    expect(migrated.stages.vocab.entries.some(e => e.t === 'card' && e.id === 'p_singer_photos')).toBe(false)
+    expect(migrated.stages.context.entries.some(e => e.t === 'card' && e.id === 'p_singer_photos')).toBe(true)
+
+    // In general review (no text lines), text-context cards are dropped completely.
+    const reviewText: LanguageText = { ...t, lines: [], context: [] }
+    const reviewState = startStudy(reviewText, {}, NOW, none)
+    expect(reviewState.stages.vocab.entries.some(e => e.t === 'card' && e.id === 'p_singer_photos')).toBe(false)
+    expect(reviewState.stages.context.entries.length).toBe(0)
+  })
+
+  it('rejeita cards gap curtos sem pista de sentido e remove duplicação da frase no título', () => {
+    const t = makeText()
+    const vague: Card = {
+      id: 'vague_gap',
+      type: 'gap',
+      skill: 'read',
+      q: 'Complete: ___ is talking.',
+      text: '___ is talking.',
+      opts: ['Anybody', 'Any', 'Everybody', 'Nobody', 'Somebody'],
+      a: 3,
+      covers: ['rain'],
+    }
+    expect(gapAmbiguityProblem(vague, t.items)).not.toBe('')
+
+    const clear: Card = { ...vague, q: 'Complete "Ninguém está falando":' }
+    expect(gapAmbiguityProblem(clear, t.items)).toBe('')
+
+    expect(stripDuplicateGapText('Complete: ___ is talking.', '___ is talking.')).toBe('Complete:')
+    const dup: Card = { ...clear, q: 'Complete "Ninguém está falando": ___ is talking.' }
+    fixBlanks(dup)
+    expect(dup.q).toBe('Complete "Ninguém está falando":')
   })
 })

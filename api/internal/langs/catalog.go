@@ -64,12 +64,21 @@ func (c *Catalog) PutItem(ctx context.Context, code, id string, item Item, model
 		stage = StageOf(item.Area, item.Kind)
 	}
 	item.Stage = stage
-	for i := range item.Test {
-		item.Test[i].Stage = stage
-		if len(item.Test[i].Covers) == 0 {
-			item.Test[i].Covers = []string{id}
+	cleanTests := make([]Card, 0, len(item.Test))
+	for _, tc := range item.Test {
+		if TextContextProblem(tc) != "" {
+			continue
 		}
+		tc.Stage = stage
+		if len(tc.Covers) == 0 {
+			tc.Covers = []string{id}
+		}
+		cleanTests = append(cleanTests, tc)
 	}
+	if len(cleanTests) == 0 {
+		return nil
+	}
+	item.Test = cleanTests
 	stamp := Stamp(now)
 	r2Key := globalItemKey(code, id)
 	blobObj := CachedItem{ID: id, Item: item, Model: model, Version: 1, At: stamp}
@@ -106,12 +115,12 @@ func (c *Catalog) PutItem(ctx context.Context, code, id string, item Item, model
 }
 
 // PutCard stores a single reusable card (stages 1..3) in R2 (lang/cards/<lang>/<hash>.json) and lang_global_cards.
-// Stage 4 (context) cards are never stored globally and return ("", nil).
+// Stage 4 (context) or text-context-bound cards are never stored globally and return ("", nil).
 func (c *Catalog) PutCard(ctx context.Context, code, itemID string, stage int, card Card, now time.Time) (string, error) {
 	if c == nil || c.DB == nil {
 		return "", nil
 	}
-	if stage < StageVocab || stage > StageExpressions {
+	if stage < StageVocab || stage > StageExpressions || TextContextProblem(card) != "" {
 		return "", nil
 	}
 	code = strings.ToLower(strings.TrimSpace(code))
@@ -216,7 +225,10 @@ func (c *Catalog) GetItems(code string, ids []string) map[string]CachedItem {
 			var ci CachedItem
 			if json.Unmarshal([]byte(raw), &ci) == nil && ci.ID != "" {
 				ci.Item.Stage = stage
-				out[id] = ci
+				ci.Item.Test = filterReusableCards(ci.Item.Test)
+				if len(ci.Item.Test) > 0 {
+					out[id] = ci
+				}
 			}
 		}
 		rows.Close()
@@ -250,7 +262,22 @@ func (c *Catalog) FindByTerm(ctx context.Context, code, term string) (CatalogMat
 		return CatalogMatch{}, err
 	}
 	ci.Item.Stage = stage
+	ci.Item.Test = filterReusableCards(ci.Item.Test)
+	if len(ci.Item.Test) == 0 {
+		return CatalogMatch{}, nil
+	}
 	return CatalogMatch{Found: true, ItemID: id, Stage: stage, Item: ci.Item}, nil
+}
+
+func filterReusableCards(cards []Card) []Card {
+	out := make([]Card, 0, len(cards))
+	for _, card := range cards {
+		if TextContextProblem(card) != "" {
+			continue
+		}
+		out = append(out, card)
+	}
+	return out
 }
 
 // CardsForItem returns all global reusable cards (stages 1..3) associated with an item.
@@ -273,6 +300,9 @@ func (c *Catalog) CardsForItem(ctx context.Context, code, itemID string) ([]Card
 		}
 		var card Card
 		if json.Unmarshal([]byte(raw), &card) == nil {
+			if stage < StageVocab || stage > StageExpressions || TextContextProblem(card) != "" {
+				continue
+			}
 			card.Stage = stage
 			card.GlobalKey = gk
 			out = append(out, card)

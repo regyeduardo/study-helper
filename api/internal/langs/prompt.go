@@ -14,19 +14,27 @@ func SystemPrompt() string {
 func UserPrompt(languageName, code string, piece []string, known []BaseItem, ready []ReadyItem, n, of int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `You write study material for a Brazilian who is learning a language (%s, code "%s") from a text they chose (a song, an article, a dialogue...).
-This is piece %d of %d of the text. Teach EVERYTHING worth learning in this piece without omissions, organized naturally across:
-- Stage 1 (Vocabulário): simple words and basic terms (kind="word").
-- Stage 2 (Gramática e Estruturas): verb tenses, syntax, contractions, spoken forms, prepositions, phonology, stress, linking, spelling, register.
-- Stage 3 (Expressões e Uso Natural): phrasal verbs, collocations, idioms, fixed expressions, polysemy/senses, pragmatic functions and discourse markers.
-- Stage 4 (Contexto): pure comprehension of this text (Day & Park levels), in "context".
+This is piece %d of %d of the text. Teach EVERYTHING worth learning in this piece without omissions, organized strictly across 4 stages:
+- Stage 1 (Vocabulário): simple words and basic terms (kind="word") — language structures ONLY.
+- Stage 2 (Gramática e Estruturas): verb tenses, syntax, contractions, spoken forms, prepositions, phonology, stress, linking, spelling, register — language structures ONLY.
+- Stage 3 (Expressões e Uso Natural): phrasal verbs, collocations, idioms, fixed expressions, polysemy/senses, pragmatic functions and discourse markers — language structures ONLY.
+- Stage 4 (Contexto): the ONLY stage about the content, story, events, characters or comprehension of this text (Day & Park levels), placed exclusively in "context".
 
-All explanations, meanings and Portuguese questions ("q", "meaning", "expl", "facets", "opts") are in Brazilian Portuguese.
-ALWAYS include "qEn" (the same question written naturally in %s) and, when options are in Portuguese or target-language equivalents make sense, include "optsEn" (same 5 options in %s, same answer index "a") so the app can progressively challenge the learner in %s across reading, listening, writing and speaking!
+CRITICAL ISOLATION RULE (STAGES 1–3 vs STAGE 4):
+- ALL cards in "items.*.test" and "practice" belong to Stages 1–3 (Vocabulário, Gramática, Expressões). They MUST teach ONLY the language structures presented by the piece, using clear, natural, generic standalone sentences of %s.
+- NEVER use the plot, story, events, facts, characters, singer, author, narrator or specific content of THE PIECE as fixed context in "items.*.test" or "practice" (e.g., NEVER ask "O que a cantora diz sobre as fotos?", "No texto...", "Na música...", "Segundo o autor..."). Those belong EXCLUSIVELY in "context" (Stage 4)!
+- NEVER put "dp" on any card in "items.*.test" or "practice".
+
+STRICT TARGET LANGUAGE LOCK:
+- The studied language is %s (code "%s"). Every target-language field ("label", "say", "text", "answer", "tokens", "target", "accept", "word", "pair", "qEn", "optsEn", and the target side of "ex"/"match") MUST be strictly in %s — NEVER in English (unless %s IS English) and NEVER in Portuguese.
+- Note: "qEn" and "optsEn" are legacy JSON key names that ALWAYS mean the studied language (%s), NOT English!
+- All explanations, meanings and Portuguese questions ("q", "meaning", "expl", "facets", "opts" when translating to PT) are in Brazilian Portuguese.
+- ALWAYS include "qEn" (the same question written naturally in %s) and, when options are in Portuguese or target-language equivalents make sense, include "optsEn" (same 5 options in %s, same answer index "a") so the app can progressively challenge the learner in %s across reading, listening, writing and speaking!
 
 THE PIECE:
 %s
 
-`, languageName, code, n, of, languageName, languageName, languageName, strings.Join(piece, "\n"))
+`, languageName, code, n, of, languageName, languageName, code, languageName, languageName, languageName, languageName, languageName, languageName, strings.Join(piece, "\n"))
 	if len(ready) > 0 {
 		b.WriteString("READY ITEMS (already written and shared; id | label | kind). When this piece uses one, put its id in \"reuse\" and do NOT write it in \"items\"; \"needs\" and \"covers\" may point to it:\n")
 		for _, item := range ready {
@@ -50,13 +58,14 @@ func TermsPrompt(languageName, code string, terms []string, known []BaseItem) st
 	fmt.Fprintf(&b, `You write standalone study items for a Brazilian learning %s (code "%s").
 The learner added the following words, phrases, phrasal verbs, collocations or grammar structures (one per line).
 Create ONE item in "items" for EACH term listed below — classify each accurately with "area" and "kind" (Stage 1 = word; Stage 2 = structure/contraction/spoken_form/sound/stress/linking/spelling/register; Stage 3 = phrasal_verb/collocation/idiom/fixed_expression/sense/function/discourse).
-Each item MUST have 2 or 3 test cards exercising DIFFERENT senses (mix of reading/writing, listening, and speaking with type="speak").
+Each item MUST have 2 or 3 test cards exercising DIFFERENT senses (mix of reading/writing, listening, and speaking with type="speak"), using natural generic standalone sentences of %s (NEVER reference any source text, song, author or plot; NO "dp").
+STRICT LANGUAGE LOCK: All target-language fields ("label", "say", "text", "answer", "tokens", "target", "qEn", "optsEn") MUST be in %s — NEVER English unless %s IS English ("qEn"/"optsEn" are legacy key names for %s).
 ALWAYS include "qEn" (in %s) and "optsEn" when appropriate. Keep "practice": [] and "context": [].
 
 TERMS TO CREATE:
 %s
 
-`, languageName, code, languageName, strings.Join(terms, "\n"))
+`, languageName, code, languageName, languageName, languageName, languageName, languageName, strings.Join(terms, "\n"))
 	if len(known) > 0 {
 		b.WriteString("EXISTING ITEM IDS (reuse id if identical, or reference in \"needs\"):\n")
 		for _, item := range known {
@@ -89,11 +98,11 @@ const promptRules = `ANSWER with ONE JSON object only (no text around it), with 
       "ex": ["Don't give up! = Não desista!"],
       "needs": ["give", "up"],       // ids it needs to be known before (no cycles)
       "facets": {"spoken": "...", "written": "...", "parts": "...", "meaning": "...", "senses": "...", "associations": "...", "grammar": "...", "collocations": "...", "use": "..."},  // only the ones that matter
-      "test": [ 2 or 3 closed cards of DIFFERENT senses (mix read/write, listen, and speak). They are shared with ALL learners: use clear generic example sentences, NEVER a unique sentence from the piece ]
+      "test": [ 2 or 3 closed cards of DIFFERENT senses (mix read/write, listen, and speak). They are shared with ALL learners in Stages 1–3: use clear generic everyday sentences of the studied language, NEVER reference the piece/song/singer/author/plot, NO "dp" ]
     }
   },
-  "practice": [ closed cards applying the piece's sentences across ALL senses (read, listen, write/order/dictation_gap, speak); each one is self-contained without needing to remember the text ],
-  "context":  [ closed comprehension cards about the piece (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao; vary senses (mc, tf, listen_mc, gap, speak) ]
+  "practice": [ closed cards practicing the LANGUAGE STRUCTURES from the piece across ALL senses (read, listen, write/order/dictation_gap, speak) using clear, natural, generic standalone sentences of the studied language — NEVER anchored to the plot, characters, singer, author, narrator or content of the piece; NO "dp" ],
+  "context":  [ the ONLY place for comprehension cards about the piece's content/story (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao; vary senses (mc, tf, listen_mc, gap, speak) ]
 }
 
 CARD: common fields "id" (unique in the whole answer), "type", "skill" (read | listen | speak), "q" (question in Portuguese), "qEn" (same question in the studied language), "covers" (item ids the card trains), "needs" (item ids needed to understand the question in the studied language), "expl" (shown after answering).
@@ -124,12 +133,13 @@ BALANCED MULTIMODAL MIX (ALL 4 SENSES — NO REPETITIVE BLOAT):
 
 RULES:
 - Cover EVERYTHING worth learning in the piece (Stage 1 vocabulary, Stage 2 grammar/structures/phonology/register, Stage 3 phrasal verbs/collocations/idioms/senses/pragmatics) without skipping important terms.
-- In "gap" and "dictation_gap" the sentence with the blank goes in "text" with exactly "___" for each blank; "q" only asks ("Complete:").
+- In "gap" and "dictation_gap", the sentence with the blank goes ONLY in "text" with exactly "___" for each blank — NEVER repeat the blanked sentence inside "q" or "qEn".
+- UNIQUE ANSWER RULE FOR "gap" (CRITICAL): Every "gap" card MUST have ONLY ONE grammatically AND semantically valid option among the 5 choices. NEVER write a bare "q": "Complete:" with a vague sentence where multiple options fit (e.g. NEVER text: "___ is talking." with Everybody / Nobody / Somebody — 3 options would all be right!). ALWAYS either: (a) state the intended Portuguese meaning/constraint in "q" (e.g. q: "Complete \"Ninguém está falando\":", qEn: "Complete to mean zero people are talking:") OR (b) write a self-contained sentence in "text" whose own semantic context forces ONLY ONE option (e.g. text: "The room is completely silent — ___ is talking."). For "dictation_gap", "q" asks "Ouça e complete:".
 - Every choice card (mc, gap, listen_mc, odd) has exactly 5 options, with HARD distractors: same class and same field of meaning, near synonyms that do not fit that context, false cognates, look-alike forms (want/won't, used to/get used to, quit/quite/quiet), typical mistakes of Brazilians and, in translations, almost-right translations that change the meaning. Never an absurd option. Vary the right index "a".
 - Options never bring two equivalent forms ("won't" and "will not"), unless the form itself is the subject: then the question says which form it wants and the card has "formIsTopic": true.
 - Teach the language, never analyse the text as a work: never ask about rhyme, verse, chorus, stanza, meter, the author's intention, literary figures or the structure of the song or poem.
-- In "practice", never a question that needs remembering the text.
+- STRICT STAGE ISOLATION: In "items.*.test" and "practice" (Stages 1–3: Vocabulário, Gramática, Expressões), NEVER ask about the content, events, plot, singer, author, narrator or characters of the piece (e.g. NEVER "O que a cantora diz sobre as fotos?", "No texto...", "Na música...", "Segundo o autor...") and NEVER set "dp". Stages 1–3 teach ONLY the language structures via generic, self-contained sentences. Every read-only "mc"/"tf" card in Stages 1–3 MUST present or directly test a word, phrase or structure of the studied language. Text comprehension goes EXCLUSIVELY in "context" (Stage 4).
 - Every item has 2 or 3 test cards of different senses, and every item is covered by some card.
-- Listening and speaking cards say real sentences of the studied language, never Portuguese.
+- Listening and speaking cards say real sentences of the studied language (matching the piece's language, NEVER English when studying another language like Spanish, and NEVER Portuguese).
 - No card asks a free open-ended answer judged by an AI: everything is closed or compared deterministically with the expected sentence.
 `

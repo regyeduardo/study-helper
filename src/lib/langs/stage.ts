@@ -1,4 +1,5 @@
 import type { Card, Item } from '@/controllers/langs.controller'
+import { textContextProblem } from '@/lib/langs/generate/validate'
 
 export type StudyStageNum = 1 | 2 | 3 | 4
 export type StageSlug = 'vocab' | 'grammar' | 'expressions' | 'context'
@@ -44,7 +45,7 @@ export function itemStage(item: Pick<Item, 'area' | 'kind' | 'stage'> | undefine
 }
 
 export function cardStage(card: Card, items: Record<string, Item>, isContext = false): StudyStageNum {
-  if (isContext || card.stage === 4) return 4
+  if (isContext || card.stage === 4 || Boolean(card.dp?.trim()) || Boolean(textContextProblem(card))) return 4
   if (card.stage === 1 || card.stage === 2 || card.stage === 3) return card.stage
   let best: 1 | 2 | 3 = 1
   for (const id of card.covers ?? []) {

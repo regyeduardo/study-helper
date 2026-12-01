@@ -237,11 +237,27 @@ func (c *Client) ChatWithSystem(ctx context.Context, model Model, system, user s
 	return answer.Choices[0].Message.Content, usage, nil
 }
 
-// Speech is the model voice saying `text`, in mp3; `lang` goes to the voices that speak many languages (not to English).
+// Speech is the model voice saying `text`, in mp3.
+// For DeepInfra's ResembleAI/chatterbox-multilingual on /v1/openai/audio/speech,
+// the target language MUST be sent via extra_body.language_id (2-letter ISO code, e.g. "es")
+// and voice must be "" unless a custom DeepInfra voice_id is supplied (never "default").
 func (c *Client) Speech(ctx context.Context, model Model, text, voice, lang string) ([]byte, error) {
-	request := map[string]string{"model": model.ID, "input": text, "voice": voice, "response_format": "mp3"}
-	if lang != "" && lang != "en" {
-		request["language"] = lang
+	langCode := strings.ToLower(strings.SplitN(strings.TrimSpace(lang), "-", 2)[0])
+	isChatterbox := strings.Contains(strings.ToLower(model.ID), "chatterbox")
+	reqVoice := strings.TrimSpace(voice)
+	if isChatterbox && reqVoice == "default" {
+		reqVoice = ""
+	}
+	request := map[string]any{
+		"model":           model.ID,
+		"input":           text,
+		"voice":           reqVoice,
+		"response_format": "mp3",
+	}
+	if isChatterbox && langCode != "" {
+		request["extra_body"] = map[string]string{"language_id": langCode}
+	} else if langCode != "" && langCode != "en" {
+		request["language"] = langCode
 	}
 	body, _ := json.Marshal(request)
 	out, err := c.do(ctx, model, "/audio/speech", "application/json", body)

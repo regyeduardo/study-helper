@@ -157,10 +157,11 @@ Reported card: %s
 All the current test cards of the item: %s
 
 Write the item's test cards again, in a DIFFERENT way: other example sentences, other distractors, avoiding the reported problem.
-2 or 3 closed cards, AT LEAST ONE listening card (listen_mc, dictation or dictation_gap); your own example sentences, never someone's text.
-Same card format as before ("q" in Brazilian Portuguese; choice cards with exactly 5 options, hard distractors, never two equivalent options;
-in "gap" and "dictation_gap" the sentence with "___" goes in "text").
-Answer with ONE JSON object only: {"test": [cards]}`, r.name, r.language, stored.Item.Label, stored.Item.Kind, stored.Item.Meaning, complaint(reason, note), bad, current)
+2 or 3 closed cards of DIFFERENT senses (mix read/write, listen, and speak); use clear generic everyday sentences strictly in %s (NEVER English unless %s is English).
+NEVER reference any source text, song, singer, author, narrator, character or plot; NO "dp" field.
+Same card format as before ("q" in Brazilian Portuguese, "qEn" in %s; choice cards with exactly 5 options, hard distractors, never two equivalent options;
+in "gap" and "dictation_gap" the sentence with "___" goes ONLY in "text" — never repeat it in "q" — and every "gap" MUST have ONLY ONE semantically and grammatically valid option, giving the intended Portuguese meaning in "q" like Complete "Ninguém está falando": or full disambiguating context in "text").
+Answer with ONE JSON object only: {"test": [cards]}`, r.name, r.language, stored.Item.Label, stored.Item.Kind, stored.Item.Meaning, complaint(reason, note), bad, current, r.name, r.name, r.name)
 	var cards []Card
 	used, err := g.askJSON(ctx, otherFirst(g.Models, stored.Model), prompt, func(answer string) bool {
 		var got struct {
@@ -204,7 +205,7 @@ func validTests(item string, cards []Card) []Card {
 	out := []Card{}
 	for _, card := range cards {
 		fixBlanks(&card)
-		if len(checkCard(card, nil)) > 0 {
+		if len(checkCard(card, nil)) > 0 || TextContextProblem(card) != "" {
 			continue
 		}
 		card.Covers = []string{item}
@@ -304,16 +305,41 @@ func (g *Generator) remakeCard(ctx context.Context, user, textID string, r repor
 		return err
 	}
 	bad, _ := json.Marshal(r.card)
-	prompt := fmt.Sprintf(`You write study cards for a Brazilian learning %s (code "%s") from this text:
+	isContext := r.part == "context" || r.card.Stage == StageContext
+	var prompt string
+	if isContext {
+		prompt = fmt.Sprintf(`You write text-comprehension study cards (Stage 4: Contexto) for a Brazilian learning %s (code "%s") from this text:
 %s
 
 A person reported this card: %s.
 Reported card: %s
 
-Write this card again in a DIFFERENT way, avoiding the reported problem: the same skill ("%s"), from the sentences of the text, covering the
-same items %v. Same card format ("q" in Brazilian Portuguese; choice cards with exactly 5 options, hard distractors, never two equivalent
+Write this comprehension card again in a DIFFERENT way, avoiding the reported problem: the same skill ("%s"), with a valid "dp" (literal | reorganizacao | inferencia | previsao | avaliacao), covering the
+same items %v. Strictly in %s for all target-language fields ("qEn" in %s, "q" in Brazilian Portuguese; choice cards with exactly 5 options, hard distractors, never two equivalent
 options; in "gap" and "dictation_gap" the sentence with "___" goes in "text").
-Answer with ONE JSON object only: {"card": {...}}`, r.name, r.language, strings.Join(r.lines, "\n"), complaint(reason, note), bad, r.card.Skill, r.card.Covers)
+Answer with ONE JSON object only: {"card": {...}}`, r.name, r.language, strings.Join(r.lines, "\n"), complaint(reason, note), bad, r.card.Skill, r.card.Covers, r.name, r.name)
+	} else {
+		coveredDesc := make([]string, 0, len(r.card.Covers))
+		for _, id := range r.card.Covers {
+			if it, ok := items.ByID[id]; ok {
+				coveredDesc = append(coveredDesc, fmt.Sprintf("%s (%s, %s = %s)", id, it.Label, it.Kind, it.Meaning))
+			} else {
+				coveredDesc = append(coveredDesc, id)
+			}
+		}
+		prompt = fmt.Sprintf(`You write standalone language-structure study cards (Stages 1–3: Vocabulário, Gramática or Expressões) for a Brazilian learning %s (code "%s").
+Items trained by this card: %s.
+
+A person reported this card: %s.
+Reported card: %s
+
+Write this card again in a DIFFERENT way, avoiding the reported problem: the same skill ("%s"), covering the same items %v.
+CRITICAL: Use clear, generic everyday sentences strictly in %s (NEVER English unless %s is English) to train ONLY the language structure.
+NEVER reference any source text, song, singer, author, narrator, character or plot; NEVER include "dp".
+Same card format ("q" in Brazilian Portuguese, "qEn" in %s; choice cards with exactly 5 options, hard distractors, never two equivalent
+options; in "gap" and "dictation_gap" the sentence with "___" goes ONLY in "text" — never repeat it in "q" — and every "gap" MUST have ONLY ONE semantically and grammatically valid option, giving the intended Portuguese meaning in "q" or closed context in "text").
+Answer with ONE JSON object only: {"card": {...}}`, r.name, r.language, strings.Join(coveredDesc, "; "), complaint(reason, note), bad, r.card.Skill, r.card.Covers, r.name, r.name, r.name)
+	}
 	var card Card
 	_, err = g.askJSON(ctx, otherFirst(g.Models, r.model), prompt, func(answer string) bool {
 		var got struct {
@@ -324,8 +350,19 @@ Answer with ONE JSON object only: {"card": {...}}`, r.name, r.language, strings.
 		}
 		card = got.Card
 		fixBlanks(&card)
-		if card.DP == "" {
-			card.DP = r.card.DP
+		if isContext {
+			if card.DP == "" {
+				card.DP = r.card.DP
+			}
+			if !dpLevels[card.DP] {
+				card.DP = "literal"
+			}
+			card.Stage = StageContext
+		} else {
+			card.DP = ""
+			if TextContextProblem(card) != "" {
+				return false
+			}
 		}
 		card.Covers = filter(card.Covers, func(id string) bool { _, ok := items.ByID[id]; return ok })
 		if len(card.Covers) == 0 {

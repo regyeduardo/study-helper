@@ -393,6 +393,9 @@ func Review(db *sql.DB, user, code string, opts ReviewOptions, now time.Time) (R
 		if json.Unmarshal([]byte(data), &card) != nil {
 			continue
 		}
+		if TextContextProblem(card) != "" {
+			continue
+		}
 		card.Stage = stage
 		list = append(list, picked{card: card, itemID: itemID, origin: origin})
 		out.Origin[card.ID] = origin

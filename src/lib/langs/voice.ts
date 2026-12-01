@@ -19,12 +19,27 @@ function audioUrl(text: string, locale: string): Promise<string> {
   return url
 }
 
+function pickBrowserVoice(synth: SpeechSynthesis, locale: string): SpeechSynthesisVoice | null {
+  const voices = synth.getVoices?.() ?? []
+  if (!voices.length || !locale) return null
+  const norm = locale.toLowerCase()
+  const lang = norm.split('-')[0]
+  return (
+    voices.find(v => v.lang.toLowerCase() === norm) ??
+    voices.find(v => v.lang.toLowerCase().startsWith(`${lang}-`)) ??
+    voices.find(v => v.lang.toLowerCase() === lang) ??
+    null
+  )
+}
+
 function browserVoice(text: string, locale: string, slow: boolean): Promise<void> {
   return new Promise(resolve => {
     const synth = typeof speechSynthesis === 'undefined' ? null : speechSynthesis
     if (!synth || typeof SpeechSynthesisUtterance === 'undefined') return resolve()
     const utterance = new SpeechSynthesisUtterance(text)
     utterance.lang = locale
+    const matched = pickBrowserVoice(synth, locale)
+    if (matched) utterance.voice = matched
     utterance.rate = slow ? 0.7 : 1
     utterance.onend = () => resolve()
     utterance.onerror = () => resolve()

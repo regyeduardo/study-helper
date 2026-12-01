@@ -61,6 +61,20 @@ func TestClientTextVoiceAndTranscription(t *testing.T) {
 	if err != nil || string(audio) != "ID3mp3" || (*seen)[1].Header.Get("Authorization") != "Bearer k-deep" {
 		t.Fatalf("speech: %q %v", audio, err)
 	}
+	// Spanish (and any non-English language) via Chatterbox must send extra_body.language_id="es" and voice="" (never "default" or top-level "language").
+	esAudio, err := client.Speech(ctx, Model{"deepinfra", "ResembleAI/chatterbox-multilingual"}, "El camino largo", "default", "es-ES")
+	if err != nil || string(esAudio) != "ID3mp3" {
+		t.Fatalf("speech es: %q %v", esAudio, err)
+	}
+	esBody, _ := io.ReadAll((*seen)[2].Body)
+	var esPayload map[string]any
+	if err := json.Unmarshal(esBody, &esPayload); err != nil {
+		t.Fatalf("unmarshal es speech body: %v (%s)", err, esBody)
+	}
+	extra, _ := esPayload["extra_body"].(map[string]any)
+	if esPayload["voice"] != "" || extra["language_id"] != "es" || esPayload["language"] != nil {
+		t.Fatalf("chatterbox Spanish payload must use extra_body.language_id=\"es\" and voice=\"\": %s", esBody)
+	}
 	heard, err := client.Transcribe(ctx, Model{"deepinfra", "openai/whisper-large-v3"}, []byte("RIFFwav"), "en")
 	if err != nil || heard != "the long road" {
 		t.Fatalf("transcribe: %q %v", heard, err)

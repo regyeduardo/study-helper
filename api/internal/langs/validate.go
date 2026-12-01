@@ -26,7 +26,123 @@ var (
 	dpLevels    = set("literal", "reorganizacao", "inferencia", "previsao", "avaliacao")
 	blank       = "___"
 	optionCount = 5
+
+	// Text-context isolation detectors for Stages 1–3 (Vocabulário, Gramática, Expressões).
+	// Quotes are stripped before checking author/work references so translation prompts like
+	// `Como se diz "a cantora" em inglês?` are never flagged, while `O que a cantora diz sobre as fotos?` is caught.
+	doubleQuoted   = regexp.MustCompile(`"[^"]*"|“[^”]*”|‘[^’]*’`)
+	singleQuoted   = regexp.MustCompile(`(^|[\s(\[—–:,;])'[^']*'`)
+	hasAnyQuote    = regexp.MustCompile(`"[^"]+"|“[^”]+”|‘[^’]+’|(?:^|[\s(\[—–:,;])'[^']+'`)
+	workRefPT      = regexp.MustCompile(`(?i)\b(?:no|do|pelo|segundo\s+o|de\s+acordo\s+com\s+o|conforme\s+o|neste|nesse|deste|desse|sobre\s+o)\s+(?:texto|trecho|artigo|di[áa]logo|v[íi]deo|poema|relato|discurso|epis[óo]dio|conto|cap[íi]tulo|roteiro|depoimento)\b|\b(?:na|da|pela|segundo\s+a|de\s+acordo\s+com\s+a|conforme\s+a|nesta|nessa|desta|dessa|sobre\s+a)\s+(?:can[çc][ãa]o|letra|hist[óo]ria|entrevista|not[íi]cia|mat[ée]ria|passagem|cena|conversa)\b|\b(?:da|pela|segundo\s+a|de\s+acordo\s+com\s+a|conforme\s+a|nesta|nessa|desta|dessa|sobre\s+a)\s+m[úu]sica\b|\bna\s+m[úu]sica\s*,|\b(?:o\s+que|quem|por\s+que|como|onde|quando|qual|quais)\b[^?]*\bna\s+m[úu]sica\b`)
+	workStartMusic = regexp.MustCompile(`(?i)^\s*na\s+m[úu]sica\b`)
+	workRefEN      = regexp.MustCompile(`(?i)\b(?:in|from|about|according\s+to)\s+(?:the|this)\s+(?:text|song|lyrics|passage|article|dialogue|story|video|poem|interview|excerpt|piece|chapter|conversation)\b|\b(?:the|this)\s+(?:song|text|passage|article|story|lyrics)\s+(?:says|talks|is\s+about|describes|mentions|tells|shows)\b`)
+	personRefPT    = regexp.MustCompile(`(?i)\b(?:o|a|do|da|ao|pelo|pela|sobre\s+o|sobre\s+a)\s+(?:cantor|cantora|autor|autora|narrador|narradora|personagem|protagonista|eu[- ]l[íi]rico|entrevistado|entrevistada|palestrante|locutor|locutora|compositor|compositora)\b|\bquem\s+(?:canta|narra|escreveu|fala\s+no\s+texto)\b`)
+	personRefEN    = regexp.MustCompile(`(?i)\b(?:the|this)\s+(?:singer|author|narrator|writer|character|protagonist|lyricist|interviewee)\b`)
+	speakerReadEN  = regexp.MustCompile(`(?i)\b(?:the|this)\s+speaker\s+(?:says|feels|wants|does|thinks|mentions|talks|is|was|has|had)\b`)
+	plotQPT        = regexp.MustCompile(`(?i)^\s*(?:o\s+que|quem|por\s+que|como|onde|quando)\s+(?:ele|ela|eles|elas|a\s+pessoa|o\s+casal|o\s+homem|a\s+mulher|o\s+menino|a\s+menina)\b`)
+	plotQEN        = regexp.MustCompile(`(?i)^\s*(?:what|who|why|how|where|when)\s+(?:does|did|is|was|do|were|will|would|can|could)\s+(?:he|she|they|the\s+person|the\s+man|the\s+woman)\b`)
+	bareGapQ       = regexp.MustCompile(`(?i)^(?:complete(?:\s+(?:a\s+frase|o\s+espa[çc]o|a\s+lacuna|the\s+sentence|the\s+blank))?|preencha(?:\s+(?:a\s+lacuna|o\s+espa[çc]o))?|fill\s+in(?:\s+the\s+blank)?|escolha(?:\s+a\s+palavra\s+certa)?)[:.\s]*$`)
 )
+
+// GapAmbiguityProblem flags short "gap" cards (<= 4 words) that give only a bare prompt
+// ("Complete:" or "Complete: ___ is talking.") with no Portuguese meaning or disambiguating context.
+// Example caught: text="___ is talking.", q="Complete: ___ is talking.", opts=[Anybody, Any, Everybody, Nobody, Somebody].
+func GapAmbiguityProblem(card Card, items map[string]Item, owner string) string {
+	if card.Type != "gap" {
+		return ""
+	}
+	if len(words(card.Text)) > 4 {
+		return ""
+	}
+	// Pure orthography/spelling cards (e.g. your vs you're) rely on visual form alone.
+	if owner != "" {
+		if it, ok := items[owner]; ok && (it.Area == "ortografia" || it.Kind == "spelling") {
+			return ""
+		}
+	}
+	if len(card.Covers) > 0 {
+		allSpelling := true
+		for _, id := range card.Covers {
+			if it, ok := items[id]; !ok || (it.Area != "ortografia" && it.Kind != "spelling") {
+				allSpelling = false
+				break
+			}
+		}
+		if allSpelling {
+			return ""
+		}
+	}
+	q := stripDuplicateGapText(card.Q, card.Text)
+	if bareGapQ.MatchString(strings.TrimSpace(q)) {
+		return "short gap with bare prompt lacks meaning/context and can have multiple valid answers (include the Portuguese meaning in q, e.g. Complete \"Ninguém está falando\":, or give full disambiguating context in text)"
+	}
+	return ""
+}
+
+func stripDuplicateGapText(q, text string) string {
+	q = strings.TrimSpace(q)
+	text = strings.TrimSpace(text)
+	if q == "" || text == "" {
+		return q
+	}
+	for _, wrapped := range []string{`"` + text + `"`, `'` + text + `'`, `“` + text + `”`, text} {
+		if idx := strings.Index(q, wrapped); idx >= 0 {
+			cleaned := strings.TrimSpace(q[:idx] + " " + q[idx+len(wrapped):])
+			cleaned = strings.TrimRight(cleaned, " .")
+			return cleaned
+		}
+	}
+	return q
+}
+
+func stripQuoted(s string) string {
+	s = doubleQuoted.ReplaceAllString(s, " ")
+	return singleQuoted.ReplaceAllString(s, "$1 ")
+}
+
+// TextContextProblem returns a non-empty reason if a card intended for Stages 1–3
+// (Vocabulário, Gramática, Expressões) is anchored to the source text's content/story
+// rather than teaching a standalone language structure.
+func TextContextProblem(card Card) string {
+	if strings.TrimSpace(card.DP) != "" {
+		return "dp is only allowed in context cards (stage 4)"
+	}
+	if card.Stage == StageContext {
+		return "stage 4 (context) card is not allowed in stages 1-3"
+	}
+	q := strings.TrimSpace(card.Q)
+	qEn := strings.TrimSpace(card.QEn)
+	if workStartMusic.MatchString(q) {
+		return "references the source song/text instead of a standalone language structure"
+	}
+	qUnq := stripQuoted(q)
+	qEnUnq := stripQuoted(qEn)
+	for _, txt := range []string{qUnq, qEnUnq} {
+		if txt == "" {
+			continue
+		}
+		if workRefPT.MatchString(txt) || workRefEN.MatchString(txt) {
+			return "references the source text/work instead of a standalone language structure"
+		}
+		if personRefPT.MatchString(txt) || personRefEN.MatchString(txt) {
+			return "references the text's singer/author/narrator/character instead of a standalone language structure"
+		}
+	}
+	if card.Skill == "read" {
+		if speakerReadEN.MatchString(qUnq) || speakerReadEN.MatchString(qEnUnq) {
+			return "references the text speaker instead of a standalone language structure"
+		}
+		if (card.Type == "mc" || card.Type == "tf") && strings.TrimSpace(card.Text) == "" {
+			if !hasAnyQuote.MatchString(q) && plotQPT.MatchString(q) {
+				return "asks about text content/plot without presenting a target-language structure"
+			}
+			if qEn != "" && !hasAnyQuote.MatchString(qEn) && plotQEN.MatchString(qEn) {
+				return "asks about text content/plot without presenting a target-language structure"
+			}
+		}
+	}
+	return ""
+}
 
 func set(values ...string) map[string]bool {
 	out := map[string]bool{}
@@ -126,6 +242,14 @@ func Validate(c Content, base map[string][]string) []string {
 		}
 		if part == "context" && !dpLevels[card.DP] {
 			add("%s: dp must be literal, reorganizacao, inferencia, previsao or avaliacao", card.ID)
+		}
+		if part != "context" {
+			if reason := TextContextProblem(card); reason != "" {
+				add("%s: stages 1-3 must teach language structures without fixed text context (%s); move text comprehension to context", card.ID, reason)
+			}
+			if reason := GapAmbiguityProblem(card, c.Items.ByID, owner); reason != "" {
+				add("%s: %s", card.ID, reason)
+			}
 		}
 	}
 	for _, id := range c.Items.Keys {
@@ -406,8 +530,21 @@ func fixBlanks(card *Card) {
 		}
 	}()
 	card.Q = blanks.ReplaceAllString(card.Q, blank)
+	card.QEn = blanks.ReplaceAllString(card.QEn, blank)
 	card.Text = blanks.ReplaceAllString(card.Text, blank)
-	if !blankedTypes[card.Type] || strings.Contains(card.Text, blank) || !strings.Contains(card.Q, blank) {
+	if !blankedTypes[card.Type] {
+		return
+	}
+	if strings.Contains(card.Text, blank) {
+		if strings.Contains(card.Q, card.Text) {
+			card.Q = stripDuplicateGapText(card.Q, card.Text)
+		}
+		if strings.Contains(card.QEn, card.Text) {
+			card.QEn = stripDuplicateGapText(card.QEn, card.Text)
+		}
+		return
+	}
+	if !strings.Contains(card.Q, blank) {
 		return
 	}
 	if found := quotedBlank.FindStringSubmatchIndex(card.Q); found != nil {
@@ -450,6 +587,19 @@ func Repair(c *Content, base map[string][]string) []string {
 	for n := range c.Context {
 		fixBlanks(&c.Context[n])
 	}
+	// If the AI placed a Day & Park comprehension card inside practice, move it to context (stage 4).
+	if len(c.Practice) > 0 {
+		keptPractice := make([]Card, 0, len(c.Practice))
+		for _, card := range c.Practice {
+			if dpLevels[card.DP] {
+				card.Stage = StageContext
+				c.Context = append(c.Context, card)
+				continue
+			}
+			keptPractice = append(keptPractice, card)
+		}
+		c.Practice = keptPractice
+	}
 	for changed := true; changed; {
 		changed = false
 		known := func(id string) bool {
@@ -460,7 +610,7 @@ func Repair(c *Content, base map[string][]string) []string {
 			return ok
 		}
 		// a card is kept when its type is right and it still covers something that exists
-		keep := func(card *Card, part string) bool {
+		keep := func(card *Card, part, owner string) bool {
 			if problems := checkCard(*card, c.Equivalences); len(problems) > 0 {
 				dropped = append(dropped, card.ID+": "+problems[0])
 				return false
@@ -468,6 +618,16 @@ func Repair(c *Content, base map[string][]string) []string {
 			if part == "context" && !dpLevels[card.DP] {
 				dropped = append(dropped, card.ID+": dp")
 				return false
+			}
+			if part != "context" {
+				if reason := TextContextProblem(*card); reason != "" {
+					dropped = append(dropped, card.ID+": "+reason)
+					return false
+				}
+				if reason := GapAmbiguityProblem(*card, c.Items.ByID, owner); reason != "" {
+					dropped = append(dropped, card.ID+": "+reason)
+					return false
+				}
 			}
 			had := len(card.Covers)
 			card.Covers = filter(card.Covers, known)
@@ -489,7 +649,7 @@ func Repair(c *Content, base map[string][]string) []string {
 				if !contains(card.Covers, id) {
 					card.Covers = append([]string{id}, card.Covers...)
 				}
-				if fine && keep(&card, "test") {
+				if fine && keep(&card, "test", id) {
 					tests = append(tests, card)
 				}
 			}
@@ -532,7 +692,7 @@ func Repair(c *Content, base map[string][]string) []string {
 			}
 			cards := []Card{}
 			for _, card := range *part {
-				if keep(&card, name) {
+				if keep(&card, name, "") {
 					cards = append(cards, card)
 				} else {
 					changed = true

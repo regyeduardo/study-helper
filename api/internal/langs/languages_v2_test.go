@@ -179,3 +179,78 @@ func TestGeneratorPersistsToGlobalCatalogAndReusesAcrossUsers(t *testing.T) {
 		t.Fatalf("expected stage 1 on walk, got %d", out.Items.ByID["walk"].Stage)
 	}
 }
+
+func TestTextOutSelfHealsLegacyTextContextCardIntoStage4AndCatalogRejectsIt(t *testing.T) {
+	db := newDB(t)
+	mem := blobs.NewMemory()
+	cat := NewCatalog(db, mem)
+	ana := person(t, db, "ana")
+	_, _ = AddLanguage(db, ana, "es", "", "", day)
+	textID := readyText(t, db, ana, "es", "Canción")
+
+	// Simulate an already-saved poisoned practice card from before this fix ("O que a cantora diz sobre as fotos?").
+	poisoned := Card{
+		ID:     textID + ".p_singer",
+		Type:   "mc",
+		Skill:  "read",
+		Stage:  StageVocab,
+		Q:      "O que a cantora diz sobre as fotos?",
+		Opts:   []string{"Ela as apaga", "Ela as queima", "Ela as deleta", "Ela as guarda todas", "Ela as publica"},
+		A:      json.RawMessage("1"),
+		Covers: []string{"walk"},
+	}
+	raw, _ := json.Marshal(poisoned)
+	if _, err := db.Exec(`INSERT INTO lang_cards (user_id, language, id, type, skill, stage, data, created_at) VALUES (?, 'es', ?, 'mc', 'read', 1, ?, ?)`,
+		ana, poisoned.ID, string(raw), Stamp(day)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO lang_text_cards (user_id, text_id, language, card_id, part, position) VALUES (?, ?, 'es', ?, 'practice', 99)`,
+		ana, textID, poisoned.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Global catalog must reject it.
+	if gk, err := cat.PutCard(context.Background(), "es", "walk", StageVocab, poisoned, day); err != nil || gk != "" {
+		t.Fatalf("expected global catalog to reject text-context card, got key=%q err=%v", gk, err)
+	}
+
+	// 2. TextOut self-heals: poisoned card is removed from Practice (Stages 1–3) and moved to Context (Stage 4).
+	out, _, err := TextOut(db, ana, "es", textID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range out.Practice {
+		if c.ID == poisoned.ID {
+			t.Fatalf("poisoned text-context card leaked into Practice: %+v", c)
+		}
+	}
+	foundInContext := false
+	for _, c := range out.Context {
+		if c.ID == poisoned.ID && c.Stage == StageContext {
+			foundInContext = true
+		}
+	}
+	if !foundInContext {
+		t.Fatalf("expected poisoned card self-healed into Context, got %+v", out.Context)
+	}
+
+	// 3. General Review must strictly exclude it even if scheduled due.
+	yes := true
+	_ = RecordAnswer(db, ana, "es", Answer{
+		TextID:     textID,
+		CardID:     poisoned.ID,
+		Stage:      "vocab",
+		PromptLang: "native",
+		OK:         &yes,
+		Schedule:   schedule("review", 1, day.Add(time.Hour)),
+	}, day)
+	rev, err := Review(db, ana, "es", ReviewOptions{Limit: 50}, day.Add(48*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range rev.Practice {
+		if c.ID == poisoned.ID {
+			t.Fatalf("poisoned text-context card leaked into General Review: %+v", c)
+		}
+	}
+}
