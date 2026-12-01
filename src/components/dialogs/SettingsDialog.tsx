@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useInRouterContext, useNavigate } from 'react-router-dom'
 
 import type { Settings } from '@/types/domain'
 import { AccountSpace } from '@/components/dialogs/AccountSpace'
@@ -12,6 +13,7 @@ import { isNarrowScreen } from '@/hooks/use-is-narrow'
 import { fromLegacy, legacyAiOf } from '@/lib/ai/config'
 import { DEFAULT_STORAGE_LIMIT_BYTES, defaultSettings } from '@/lib/defaults'
 import { currentDevice } from '@/lib/device'
+import { paths } from '@/lib/paths'
 import { storageBreakdown, type StorageBreakdown } from '@/lib/storage/storage-usage'
 import { useAccountStore } from '@/stores/account'
 import { useLibraryStore } from '@/stores/library'
@@ -146,6 +148,23 @@ function LinksTab() {
   )
 }
 
+function AccountSpaceWithNav({ onMove }: { onMove(id: string): void }) {
+  const navigate = useNavigate()
+  return (
+    <AccountSpace
+      onMove={onMove}
+      onOpenFolder={folderId => {
+        useUiStore.getState().close()
+        navigate(paths.folder(folderId))
+      }}
+    />
+  )
+}
+
+function AccountSpaceInSettings({ onMove }: { onMove(id: string): void }) {
+  return useInRouterContext() ? <AccountSpaceWithNav onMove={onMove} /> : <AccountSpace onMove={onMove} />
+}
+
 function StorageTab({ focusId }: { focusId?: string }) {
   const account = useAccountStore(state => state.active())
   const usage = useSyncStore(state => state.usage)
@@ -159,7 +178,7 @@ function StorageTab({ focusId }: { focusId?: string }) {
   const appOn = useLibraryStore(state => state.appOn)
   return (
     <>
-      {appOn && <AccountSpace onMove={id => useUiStore.getState().open({ kind: 'settings', tab: 'storage', focusId: id })} />}
+      {appOn && <AccountSpaceInSettings onMove={id => useUiStore.getState().open({ kind: 'settings', tab: 'storage', focusId: id })} />}
       <div className="field">
         {/* with the App's space above, these two are about the app's files in the Google Drive (revisão de design da spec 007) */}
         <span className="lab">{appOn ? 'Arquivos do app no Google Drive' : 'Uso do app'}</span>

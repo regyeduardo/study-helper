@@ -10,7 +10,9 @@ import { TranscriptEditModal } from '@/components/dialogs/TranscriptEditModal'
 import { SaveToDrive } from '@/components/library/SaveToDrive'
 import { SharedBadge } from '@/components/library/SharedBadge'
 import { MarkList } from '@/components/reader/Markers'
+import { MarksTimeline } from '@/components/reader/MarksTimeline'
 import { MediaPlayer, type MeetingMedia, useMeetingMedia } from '@/components/reader/MediaPlayer'
+import { MediaMarksEditor } from '@/components/recording/MediaMarksEditor'
 import { forgetWarning, saveTranscript, TranscriptTab } from '@/components/reader/TranscriptTab'
 import { saveMarks, useMarks } from '@/components/reader/use-marks'
 import { usePlayback } from '@/components/reader/use-playback'
@@ -117,7 +119,27 @@ function DownloadSource({ origin }: { origin: SourceMeta }) {
   )
 }
 
-function MediaOriginal({ entry, origin, media, playback, date, stays }: { entry: FileMeta; origin: SourceMeta; media: MeetingMedia; playback: ReturnType<typeof usePlayback>; date: Dated; stays: string }) {
+function MediaOriginal({
+  entry,
+  origin,
+  media,
+  playback,
+  date,
+  stays,
+  marksCount,
+  marks,
+  onEditMarks,
+}: {
+  entry: FileMeta
+  origin: SourceMeta
+  media: MeetingMedia
+  playback: ReturnType<typeof usePlayback>
+  date: Dated
+  stays: string
+  marksCount: number
+  marks: import('@/types/domain').RecordingMark[]
+  onEditMarks?: () => void
+}) {
   const inBrowser = useLibraryStore(state => state.localMedia.some(item => item.fileIds.includes(entry.id)))
   const noun = mediaOf(entry) === 'video' ? 'vídeo' : 'áudio'
   const was = mediaFacts(origin)
@@ -137,6 +159,7 @@ function MediaOriginal({ entry, origin, media, playback, date, stays }: { entry:
     return (
       <>
         <MediaPlayer player={playback.player} media={media} onTime={playback.setTime} onPlayFrom={playback.playFrom} onMark={playback.onMark} />
+        <MarksTimeline marks={marks} duration={origin.durationSeconds ?? 0} currentTime={playback.time} onSeek={playback.playFrom} />
         <Facts
           rows={[
             ['Mídia', was],
@@ -144,7 +167,15 @@ function MediaOriginal({ entry, origin, media, playback, date, stays }: { entry:
             ['Fica até', stored ? (origin.expiresAt ? date(origin.expiresAt) : 'Você apagar') : ''],
           ]}
         />
-        <DownloadMedia fileId={entry.id} name={origin.name} url={media.remote ? (media.url ?? undefined) : undefined} className="btn ep-mt ep-download" />
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          {onEditMarks && (
+            <button type="button" className="btn ep-mt" onClick={onEditMarks}>
+              <Icon name="pen" />
+              {marksCount > 0 ? `Editar marcações (${marksCount})` : 'Marcar mídia'}
+            </button>
+          )}
+          <DownloadMedia fileId={entry.id} name={origin.name} url={media.remote ? (media.url ?? undefined) : undefined} className="btn ep-mt ep-download" />
+        </div>
       </>
     )
   }
@@ -168,12 +199,43 @@ function MediaOriginal({ entry, origin, media, playback, date, stays }: { entry:
   )
 }
 
-function Original({ entry, opened, media, playback, date, notes }: { entry: FileMeta; opened: OpenedFile | null; media: MeetingMedia; playback: ReturnType<typeof usePlayback>; date: Dated; notes: number }) {
+function Original({
+  entry,
+  opened,
+  media,
+  playback,
+  date,
+  notes,
+  onEditMarks,
+}: {
+  entry: FileMeta
+  opened: OpenedFile | null
+  media: MeetingMedia
+  playback: ReturnType<typeof usePlayback>
+  date: Dated
+  notes: number
+  onEditMarks?: () => void
+}) {
   const origin = entry.origin
   const created = date(entry.created.at)
   // Still opening: the sentence of the common case, so that it does not change under the reader's eyes.
   const transcribed = !opened || Boolean(opened.sidecar.recording?.blocks.length || opened.sidecar.transcript?.trim())
-  if (origin && mediaOf(entry) !== 'text') return <MediaOriginal entry={entry} origin={origin} media={media} playback={playback} date={date} stays={whatStays(transcribed, notes)} />
+  const marks = opened?.sidecar.recording?.marks ?? []
+  if (origin && mediaOf(entry) !== 'text') {
+    return (
+      <MediaOriginal
+        entry={entry}
+        origin={origin}
+        media={media}
+        playback={playback}
+        date={date}
+        stays={whatStays(transcribed, notes)}
+        marksCount={marks.length}
+        marks={marks}
+        onEditMarks={onEditMarks}
+      />
+    )
+  }
   if (origin?.input === 'url' || origin?.input === 'youtube') {
     return (
       <>
@@ -441,10 +503,10 @@ function Node({ file, ...tree }: { file: FileMeta } & Omit<TreeProps, 'parentId'
         {waiting && <span className="pending">ainda não escrita</span>}
         {failed && <span className="ep-fail">falhou</span>}
         {!readOnly && (
-          <span className="ep-where" title={tree.pathName(file.folderId)}>
+          <Link className="ep-where" to={paths.folder(file.folderId)} title={tree.pathName(file.folderId)}>
             <Icon name="folder" />
             {tree.folderName(file.folderId)}
-          </span>
+          </Link>
         )}
       </div>
       {running && <JobProgress job={job} />}
@@ -506,6 +568,7 @@ function EntryView({ fileId }: { fileId: string }) {
   const pathName = usePathName()
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null)
   const [editingTranscript, setEditingTranscript] = useState(false)
+  const [editingMarks, setEditingMarks] = useState(false)
   const family = useMemo(() => descendantsOf(files, fileId), [files, fileId])
   const childrenOf = useMemo(() => {
     const found = new Map<string, FileMeta[]>()
@@ -646,7 +709,7 @@ function EntryView({ fileId }: { fileId: string }) {
           <section className="ep-card ep-original" aria-label="Original">
             <h2>Original</h2>
             <div className="ep-card-body">
-              <Original entry={entry} opened={opened} media={media} playback={playback} date={date} notes={count.notes} />
+              <Original entry={entry} opened={opened} media={media} playback={playback} date={date} notes={count.notes} onEditMarks={!readOnly && canPlay ? () => setEditingMarks(true) : undefined} />
             </div>
           </section>
           {isMedia && (
@@ -716,6 +779,16 @@ function EntryView({ fileId }: { fileId: string }) {
           onPlay={canPlay ? playback.playFrom : undefined}
           onConfirm={nextTexts => saveTranscriptEditsOnConfirm(entry.id, nextTexts)}
           onClose={() => setEditingTranscript(false)}
+        />
+      )}
+      {editingMarks && !readOnly && isMedia && (
+        <MediaMarksEditor
+          title={entry.name}
+          media={media}
+          durationHint={entry.origin?.durationSeconds ?? 0}
+          marks={opened?.sidecar.recording?.marks ?? []}
+          onSaveMarks={next => saveMarks(fileId, next)}
+          onClose={() => setEditingMarks(false)}
         />
       )}
     </div>

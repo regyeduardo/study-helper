@@ -177,10 +177,11 @@ describe('apagar um item com descendentes', () => {
 })
 
 describe('apagar um item sem descendentes segue a confirmação de hoje', () => {
-  it('sem mídia, vai direto para a Lixeira pelo menu', async () => {
+  it('sem mídia, pede confirmação antes de mandar para a Lixeira pelo menu', async () => {
     deleteFromMenu('solta')
+    const dialog = await screen.findByRole('alertdialog', { name: 'Mandar “Ideias soltas” para a lixeira?' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Mandar para a lixeira' }))
     await waitFor(() => expect(fileOf('solta').deletedAt).toBeTruthy())
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     expect(fileOf('solta').trashedWith).toBeUndefined()
   })
 

@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 
 import type { FileMeta, FolderMeta } from '@/types/domain'
+import { FileCard, FolderCard } from '@/components/library/FileCards'
 import { FileTableRow, FolderTableRow, SortHead, TableCheck } from '@/components/library/FileRows'
 import { FilterPanel } from '@/components/library/FilterPanel'
 import { ActiveFilters, LowMasteryChip } from '@/components/library/Filters'
@@ -117,8 +118,16 @@ function useOpenResult() {
 
 export function Explorer({ view, folderId }: { view: View; folderId: string | null }) {
   // spec 007 (research R7): only the fields drawn here; the actions are read at the click (a toast or a drag must not draw the list)
-  const { filters, tag, lowMastery, query, selection, filtersCollapsed } = useUiStore(
-    useShallow(state => ({ filters: state.filters, tag: state.tag, lowMastery: state.lowMastery, query: state.query, selection: state.selection, filtersCollapsed: state.filtersCollapsed })),
+  const { filters, tag, lowMastery, query, selection, filtersCollapsed, libraryView } = useUiStore(
+    useShallow(state => ({
+      filters: state.filters,
+      tag: state.tag,
+      lowMastery: state.lowMastery,
+      query: state.query,
+      selection: state.selection,
+      filtersCollapsed: state.filtersCollapsed,
+      libraryView: state.libraryView,
+    })),
   )
   const ui = useUiStore.getState()
   const { files, folders } = useLiveLibrary()
@@ -237,6 +246,16 @@ export function Explorer({ view, folderId }: { view: View; folderId: string | nu
               <Icon name="dots" />
             </button>
           )}
+          <div className="seg ex-view-toggle" role="group" aria-label="Modo de visualização">
+            <button type="button" aria-pressed={libraryView === 'list'} aria-label="Visualização em lista" title="Lista" onClick={() => ui.setLibraryView('list')}>
+              <Icon name="list" />
+              <span className="ex-vt-lbl">Lista</span>
+            </button>
+            <button type="button" aria-pressed={libraryView === 'grid'} aria-label="Visualização em bloco" title="Blocos" onClick={() => ui.setLibraryView('grid')}>
+              <Icon name="grid" />
+              <span className="ex-vt-lbl">Blocos</span>
+            </button>
+          </div>
           <SearchBox />
         </div>
         {!shared && !searching && <SyncLocalBanner />}
@@ -265,28 +284,76 @@ export function Explorer({ view, folderId }: { view: View; folderId: string | nu
             </button>
           </div>
         )}
-        {(!searching || rows.length > 0) && (
-          <table className="ex-table" aria-label={searching ? 'Resultados da busca' : 'Notas e pastas'}>
-            <thead>
-              <tr>
-                <th className="ex-check">{selectable && <TableCheck checked={allChecked} label="Marcar todos" onToggle={() => (allChecked === true ? ui.clearSelection() : ui.setSelection([...visible]))} />}</th>
-                <SortHead column="name" label="Nome" sort={sort} onSort={sortBy} />
-                {!narrow && <SortHead column="created" label="Criado" sort={sort} onSort={sortBy} />}
-                {!narrow && <SortHead column="updated" label="Atualizado" sort={sort} onSort={sortBy} />}
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {subfolders.map(folder => (
-                <FolderTableRow key={folder.id} folder={folder} items={childCounts.get(folder.id) ?? 0} {...rowProps} />
-              ))}
-              {drawnRows.map(file => {
-                const hit = searching ? hits.get(file.id) : undefined
-                return <FileTableRow key={file.id} file={file} hit={hit} onOpen={hit && openResult(file, hit)} folderName={hit && pathName(file.folderId)} place={placeNote(file)} {...rowProps} />
-              })}
-            </tbody>
-          </table>
-        )}
+        {(!searching || rows.length > 0) &&
+          (libraryView === 'grid' ? (
+            <>
+              {(visible.size > 0 || !searching) && (
+                <div className="ex-grid-bar">
+                  {selectable && visible.size > 0 && (
+                    <label className="ex-grid-all">
+                      <TableCheck checked={allChecked} label="Marcar todos" onToggle={() => (allChecked === true ? ui.clearSelection() : ui.setSelection([...visible]))} />
+                      <span>Marcar todos</span>
+                    </label>
+                  )}
+                  <div className="ex-grid-sort" role="group" aria-label="Ordenar por">
+                    {([
+                      ['name', 'Nome'],
+                      ['created', 'Criado'],
+                      ['updated', 'Atualizado'],
+                    ] as [SortColumn, string][]).map(([col, label]) => (
+                      <button key={col} type="button" className={`ex-sort-btn${sort.column === col ? ' on' : ''}`} aria-pressed={sort.column === col} onClick={() => sortBy(col)}>
+                        {label}
+                        {sort.column === col && <span aria-hidden="true">{sort.ascending ? ' ↑' : ' ↓'}</span>}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="ex-grid" role="list" aria-label={searching ? 'Resultados da busca' : 'Notas e pastas'}>
+                {subfolders.map(folder => (
+                  <FolderCard key={folder.id} folder={folder} items={childCounts.get(folder.id) ?? 0} selectable={selectable} draggable={draggable} actions={actions} />
+                ))}
+                {drawnRows.map(file => {
+                  const hit = searching ? hits.get(file.id) : undefined
+                  const showFolder = Boolean(hit || view === 'favorites' || view === 'review' || tag || filters.folders.length)
+                  return (
+                    <FileCard
+                      key={file.id}
+                      file={file}
+                      hit={hit}
+                      onOpen={hit && openResult(file, hit)}
+                      folderName={showFolder ? pathName(file.folderId) : undefined}
+                      place={placeNote(file)}
+                      selectable={selectable}
+                      draggable={draggable}
+                      actions={actions}
+                    />
+                  )
+                })}
+              </div>
+            </>
+          ) : (
+            <table className="ex-table" aria-label={searching ? 'Resultados da busca' : 'Notas e pastas'}>
+              <thead>
+                <tr>
+                  <th className="ex-check">{selectable && <TableCheck checked={allChecked} label="Marcar todos" onToggle={() => (allChecked === true ? ui.clearSelection() : ui.setSelection([...visible]))} />}</th>
+                  <SortHead column="name" label="Nome" sort={sort} onSort={sortBy} />
+                  {!narrow && <SortHead column="created" label="Criado" sort={sort} onSort={sortBy} />}
+                  {!narrow && <SortHead column="updated" label="Atualizado" sort={sort} onSort={sortBy} />}
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {subfolders.map(folder => (
+                  <FolderTableRow key={folder.id} folder={folder} items={childCounts.get(folder.id) ?? 0} {...rowProps} />
+                ))}
+                {drawnRows.map(file => {
+                  const hit = searching ? hits.get(file.id) : undefined
+                  return <FileTableRow key={file.id} file={file} hit={hit} onOpen={hit && openResult(file, hit)} folderName={hit && pathName(file.folderId)} place={placeNote(file)} {...rowProps} />
+                })}
+              </tbody>
+            </table>
+          ))}
         {hiddenRows > 0 && drawnAll && (
           <button ref={moreRows} className="btn ex-more" onClick={() => setShownRows(count => count + FOLDER_AT_ONCE)}>
             {`Mostrar mais ${Math.min(FOLDER_AT_ONCE, hiddenRows)} de ${hiddenRows.toLocaleString('pt-BR')}`}

@@ -178,19 +178,29 @@ async function makePrints(requests: PrintRequest[], tools: AtaTools, box: Box | 
   return made
 }
 
-/** "Marcados durante a gravação": each mark with its time, its note, what was on the screen and what was being said. */
+/** "Marcados durante a gravação": each mark with its time (or clip range), its note, what was on the screen and what was being said. */
 function marksBlock(marks: RecordingMark[], blocks: Speech[], seen: Map<string, string>): string {
   if (!marks.length) return ''
   const lines = [...marks]
     .sort((a, b) => a.at - b.at)
     .map(mark => {
+      const end = mark.kind === 'clip' && mark.endAt !== undefined ? Math.max(mark.at, mark.endAt) : mark.at
       const said = blocks
-        .filter(block => block.end >= mark.at - MARK_BEFORE && block.at <= mark.at + 3)
-        .slice(-2)
+        .filter(block => block.end >= mark.at - MARK_BEFORE && block.at <= end + 3)
+        .slice(mark.kind === 'clip' ? -6 : -2)
         .map(block => `${block.who}: "${short(block.text, 160)}"`)
         .join(' ')
       const note = oneLine(mark.text)
-      return [`- [▸ ${clock(mark.at)}] ${note ? `**${note}**` : 'Marcação sem nota'}`, seen.has(mark.id) ? `Na tela: ${seen.get(mark.id)}` : '', said ? `Falando: ${said}` : ''].filter(Boolean).join(' · ')
+      const stamp = mark.kind === 'clip' && mark.endAt !== undefined ? `${clock(mark.at)} – ${clock(mark.endAt)}` : clock(mark.at)
+      const label = note ? `**${note}**` : mark.kind === 'clip' ? 'Trecho marcado' : mark.image ? 'Print marcado' : 'Marcação sem nota'
+      return [
+        `- [▸ ${stamp}] ${label}`,
+        mark.image ? '(com print anotado)' : '',
+        seen.has(mark.id) ? `Na tela: ${seen.get(mark.id)}` : '',
+        said ? `Falando: ${said}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
     })
   return `## Marcados durante a gravação\n\n${lines.join('\n')}\n`
 }

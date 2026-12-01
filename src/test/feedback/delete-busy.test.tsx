@@ -44,11 +44,12 @@ const renderApp = () =>
   )
 
 describe('Apagar: o clique responde na hora', () => {
-  it('pelo menu de uma nota: ela sai da lista na hora, e o app não trava enquanto o Drive responde', async () => {
+  it('pelo menu de uma nota: após confirmar, ela sai da lista na hora, e o app não trava enquanto o Drive responde', async () => {
     useUiStore.getState().openMenu({ kind: 'file', id: ids[0], x: 10, y: 10 })
     renderApp()
     const release = slow.hold()
     fireEvent.click(within(screen.getByRole('menu')).getByRole('button', { name: 'Apagar' }))
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Mandar para a lixeira' }))
 
     expect(fileNow(ids[0])?.deletedAt).toBeTruthy()
     expect(holding()).toHaveLength(0)
@@ -63,11 +64,12 @@ describe('Apagar: o clique responde na hora', () => {
     expect(toastsNow()).toContain('"Limites" foi para a lixeira')
   })
 
-  it('pela barra de seleção: os três saem da lista de uma vez, a seleção acaba, e o app não trava', async () => {
+  it('pela barra de seleção: após confirmar, os três saem da lista de uma vez, a seleção acaba, e o app não trava', async () => {
     useUiStore.setState({ selection: new Set(ids) })
     renderApp()
     const release = slow.hold()
     fireEvent.click(within(screen.getByRole('toolbar', { name: 'Seleção' })).getByRole('button', { name: 'Apagar' }))
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Mandar para a lixeira' }))
 
     for (const id of ids) expect(fileNow(id)?.deletedAt).toBeTruthy()
     expect(holding()).toHaveLength(0)
@@ -116,6 +118,7 @@ describe('Apagar: o clique responde na hora', () => {
       throw new Error('Drive fora do ar')
     }
     fireEvent.click(within(screen.getByRole('toolbar', { name: 'Seleção' })).getByRole('button', { name: 'Apagar' }))
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Mandar para a lixeira' }))
     await act(async () => {
       await settle()
     })

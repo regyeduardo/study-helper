@@ -7,8 +7,8 @@ export const INTEGRATION_URL = 'ws://127.0.0.1:47811'
 export const INTEGRATION_SAMPLE_RATE = 48000
 const RELEASE = 'https://github.com/regyeduardo/study-helper/releases/download/desktop-latest'
 export const INTEGRATION_DOWNLOADS = {
-  linux: `${RELEASE}/study-helper-audio-x86_64.AppImage`,
-  windows: `${RELEASE}/study-helper-audio.exe`,
+  linux: `${RELEASE}/study-helper-x86_64.AppImage`,
+  windows: `${RELEASE}/study-helper.exe`,
 }
 
 export type IntegrationOs = keyof typeof INTEGRATION_DOWNLOADS
@@ -32,10 +32,28 @@ export interface IntegrationSourceChoice {
   label?: string
 }
 
+import type { AnnotationOp } from '@/lib/recording/annotate'
+
 export interface IntegrationHello {
   version: string
   os: string
+  capabilities?: string[]
 }
+
+export interface OverlayStateReply {
+  type: 'overlay_state'
+  visible: boolean
+  interactive: boolean
+  clip_active: boolean
+  ops_count: number
+  backend: string
+}
+
+export type OverlayEvent =
+  | { type: 'overlay_event'; event: 'capture_image'; ops: AnnotationOp[]; width: number; height: number }
+  | { type: 'overlay_event'; event: 'clip_start'; ops: AnnotationOp[]; width: number; height: number }
+  | { type: 'overlay_event'; event: 'clip_end'; ops: AnnotationOp[]; width: number; height: number }
+  | { type: 'overlay_event'; event: 'state'; visible: boolean; interactive: boolean; clip_active: boolean; ops_count: number; backend: string }
 
 type Reply =
   | ({ type: 'hello' } & IntegrationHello)
@@ -43,6 +61,8 @@ type Reply =
   | { type: 'started'; source: IntegrationSource }
   | { type: 'microphones'; microphones: IntegrationDevice[] }
   | { type: 'stopped' }
+  | OverlayStateReply
+  | OverlayEvent
   | { type: 'error'; message: string }
 
 export function integrationOsOf(agent: string = navigator.userAgent): IntegrationOs | null {
@@ -63,13 +83,19 @@ export function integrationSourceOf(key: string): IntegrationSource {
 
 export class IntegrationLink {
   onFrame: ((channel: number, samples: Float32Array) => void) | null = null
+  onOverlayEvent: ((event: OverlayEvent) => void) | null = null
   private waiting: ((reply: Reply) => void)[] = []
 
   private constructor(private readonly socket: WebSocket) {
     socket.binaryType = 'arraybuffer'
     socket.onmessage = event => {
       if (typeof event.data === 'string') {
-        this.waiting.shift()?.(JSON.parse(event.data) as Reply)
+        const parsed = JSON.parse(event.data) as Reply
+        if (parsed.type === 'overlay_event') {
+          this.onOverlayEvent?.(parsed)
+          return
+        }
+        this.waiting.shift()?.(parsed)
         return
       }
       const data = event.data as ArrayBuffer
@@ -131,6 +157,26 @@ export class IntegrationLink {
 
   stop(): Promise<unknown> {
     return this.request({ type: 'stop' }, 'stopped').catch(() => undefined)
+  }
+
+  overlayShow(interactive = true): Promise<OverlayStateReply> {
+    return this.request({ type: 'overlay_show', interactive }, 'overlay_state')
+  }
+
+  overlayHide(): Promise<OverlayStateReply | undefined> {
+    return this.request({ type: 'overlay_hide' }, 'overlay_state').catch(() => undefined)
+  }
+
+  overlayMode(interactive: boolean): Promise<OverlayStateReply> {
+    return this.request({ type: 'overlay_mode', interactive }, 'overlay_state')
+  }
+
+  overlayClear(): Promise<OverlayStateReply> {
+    return this.request({ type: 'overlay_clear' }, 'overlay_state')
+  }
+
+  overlayClip(active: boolean): Promise<OverlayStateReply> {
+    return this.request({ type: 'overlay_clip', active }, 'overlay_state')
   }
 
   close(): void {

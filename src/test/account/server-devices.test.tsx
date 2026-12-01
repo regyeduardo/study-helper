@@ -67,9 +67,11 @@ describe('Aparelhos da conta do Estudo (opção B)', () => {
     expect(screen.getByText('Os aparelhos encerrados vão pedir para entrar de novo.')).toBeInTheDocument()
   })
 
-  it('signs one device out', async () => {
+  it('signs one device out after confirmation', async () => {
     render(<ServerDevices />)
     await userEvent.click(await screen.findByRole('button', { name: 'Sair de Safari no iPhone' }))
+    const ask = await screen.findByRole('alertdialog', { name: 'Sair de “Safari no iPhone”?' })
+    await userEvent.click(within(ask).getByRole('button', { name: 'Sair do aparelho' }))
     await waitFor(() => expect(screen.queryByRole('row', { name: /Safari no iPhone/ })).not.toBeInTheDocument())
     expect(calls).toContainEqual({ method: 'DELETE', path: '/v1/devices/d2' })
     expect(screen.getByRole('row', { name: /Firefox no Windows/ })).toBeInTheDocument()

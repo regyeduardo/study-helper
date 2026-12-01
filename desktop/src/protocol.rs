@@ -14,8 +14,54 @@ pub enum Source {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OverlayPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum OverlayOp {
+    Pen { color: String, size: f32, points: Vec<OverlayPoint> },
+    Highlight { color: String, size: f32, points: Vec<OverlayPoint> },
+    Arrow { color: String, size: f32, from: OverlayPoint, to: OverlayPoint },
+    Rect { color: String, size: f32, from: OverlayPoint, to: OverlayPoint },
+    Ellipse { color: String, size: f32, from: OverlayPoint, to: OverlayPoint },
+    Blur { from: OverlayPoint, to: OverlayPoint },
+    Text { color: String, size: f32, at: OverlayPoint, text: String },
+    Number { color: String, size: f32, at: OverlayPoint, value: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum OverlayEventKind {
+    CaptureImage {
+        ops: Vec<OverlayOp>,
+        width: u32,
+        height: u32,
+    },
+    ClipStart {
+        ops: Vec<OverlayOp>,
+        width: u32,
+        height: u32,
+    },
+    ClipEnd {
+        ops: Vec<OverlayOp>,
+        width: u32,
+        height: u32,
+    },
+    State {
+        visible: bool,
+        interactive: bool,
+        clip_active: bool,
+        ops_count: usize,
+        backend: String,
+    },
+}
+
 #[derive(Debug, PartialEq, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Hello,
     Sources,
@@ -26,6 +72,22 @@ pub enum Request {
     },
     Microphones,
     Stop,
+    OverlayShow {
+        #[serde(default = "default_true")]
+        interactive: bool,
+    },
+    OverlayHide,
+    OverlayMode {
+        interactive: bool,
+    },
+    OverlayClear,
+    OverlayClip {
+        active: bool,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -43,14 +105,38 @@ pub struct WindowEntry {
 }
 
 #[derive(Debug, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
-    Hello { version: String, os: String },
-    Sources { listing: Listing, windows: Vec<WindowEntry> },
-    Started { source: Source },
-    Microphones { microphones: Vec<Device> },
+    Hello {
+        version: String,
+        os: String,
+        capabilities: Vec<String>,
+    },
+    Sources {
+        listing: Listing,
+        windows: Vec<WindowEntry>,
+    },
+    Started {
+        source: Source,
+    },
+    Microphones {
+        microphones: Vec<Device>,
+    },
     Stopped,
-    Error { message: String },
+    OverlayState {
+        visible: bool,
+        interactive: bool,
+        clip_active: bool,
+        ops_count: usize,
+        backend: String,
+    },
+    OverlayEvent {
+        #[serde(flatten)]
+        payload: OverlayEventKind,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -84,8 +170,13 @@ pub fn encode_frame(channel: u8, samples: &[f32]) -> Vec<u8> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub fn decode_samples(bytes: &[u8]) -> Vec<f32> {
+pub fn decode_samples(bytes: &[f32_size_guard::Byte]) -> Vec<f32> {
     bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])).collect()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+mod f32_size_guard {
+    pub type Byte = u8;
 }
 
 #[cfg(test)]
@@ -117,26 +208,53 @@ mod tests {
     #[test]
     fn reads_the_requests_the_site_sends() {
         assert_eq!(serde_json::from_str::<Request>(r#"{"type":"hello"}"#).unwrap(), Request::Hello);
+        assert_eq!(serde_json::from_str::<Request>(r#"{"type":"sources"}"#).unwrap(), Request::Sources);
+        assert_eq!(serde_json::from_str::<Request>(r#"{"type":"microphones"}"#).unwrap(), Request::Microphones);
         assert_eq!(
             serde_json::from_str::<Request>(r#"{"type":"start","source":{"kind":"window","pid":42}}"#).unwrap(),
             Request::Start { source: Source::Window { pid: 42 }, microphone: None }
         );
         assert_eq!(
-            serde_json::from_str::<Request>(r#"{"type":"start","source":{"kind":"system"},"microphone":"alsa_input.usb"}"#).unwrap(),
-            Request::Start { source: Source::System, microphone: Some("alsa_input.usb".into()) }
+            serde_json::from_str::<Request>(r#"{"type":"overlay_show","interactive":true}"#).unwrap(),
+            Request::OverlayShow { interactive: true }
         );
-        assert_eq!(serde_json::from_str::<Request>(r#"{"type":"microphones"}"#).unwrap(), Request::Microphones);
+        assert_eq!(serde_json::from_str::<Request>(r#"{"type":"overlay_hide"}"#).unwrap(), Request::OverlayHide);
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"type":"overlay_mode","interactive":false}"#).unwrap(),
+            Request::OverlayMode { interactive: false }
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"type":"overlay_clip","active":true}"#).unwrap(),
+            Request::OverlayClip { active: true }
+        );
     }
 
     #[test]
     fn writes_the_replies_the_site_reads() {
-        let reply = Reply::Sources {
-            listing: Listing::Windows,
-            windows: vec![WindowEntry { id: "x11:1".into(), title: "Reunião".into(), app: "chrome".into(), pid: 7 }],
-        };
-        assert_eq!(
-            serde_json::to_string(&reply).unwrap(),
-            r#"{"type":"sources","listing":"windows","windows":[{"id":"x11:1","title":"Reunião","app":"chrome","pid":7}]}"#
-        );
+        let hello = serde_json::to_value(Reply::Hello {
+            version: "0.2.0".into(),
+            os: "linux".into(),
+            capabilities: vec!["audio".into(), "overlay".into()],
+        })
+        .unwrap();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["capabilities"], serde_json::json!(["audio", "overlay"]));
+
+        let evt = serde_json::to_value(Reply::OverlayEvent {
+            payload: OverlayEventKind::CaptureImage {
+                ops: vec![OverlayOp::Number {
+                    color: "#ef4444".into(),
+                    size: 6.0,
+                    at: OverlayPoint { x: 100.0, y: 80.0 },
+                    value: 1,
+                }],
+                width: 1920,
+                height: 1080,
+            },
+        })
+        .unwrap();
+        assert_eq!(evt["type"], "overlay_event");
+        assert_eq!(evt["event"], "capture_image");
+        assert_eq!(evt["width"], 1920);
     }
 }

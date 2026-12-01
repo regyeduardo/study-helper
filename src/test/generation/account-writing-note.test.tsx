@@ -11,6 +11,7 @@ import { DocumentBody } from '@/components/reader/DocumentArticle'
 import { paths } from '@/lib/paths'
 import { useAccountJobsStore } from '@/stores/account-jobs'
 import { useLibraryStore } from '@/stores/library'
+import { useUiStore } from '@/stores/ui'
 import { studyLibrary } from '@/test/generation/study-fixture'
 
 const job = (fields: Partial<AccountJob>): AccountJob => ({
@@ -51,6 +52,9 @@ describe('a nota que a conta está escrevendo', () => {
     expect(screen.queryByText(/não foi escrita|A geração não terminou/)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Gerar agora|Tentar de novo/ })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }))
+    const overlay = useUiStore.getState().overlay
+    expect(overlay?.kind).toBe('confirm')
+    if (overlay?.kind === 'confirm') await overlay.onConfirm()
     expect(cancel).toHaveBeenCalledWith('conta-1')
   })
 

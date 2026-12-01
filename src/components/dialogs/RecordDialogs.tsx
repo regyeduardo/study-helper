@@ -11,6 +11,10 @@ import { lastAta } from '@/components/dialogs/GenerateEntryDialog'
 import { MediaAnalysisField, useMediaAnalysis } from '@/components/dialogs/MediaAnalysisField'
 import { ModelPick, useModelChoice } from '@/components/dialogs/ModelPick'
 import { FolderField } from '@/components/dialogs/FolderChooser'
+import { LiveMarksDrawer } from '@/components/recording/LiveMarksDrawer'
+import { ScreenAnnotator } from '@/components/recording/ScreenAnnotator'
+import { captureStreamFrame, copyDataUrlImage, downloadDataUrl } from '@/lib/recording/annotate'
+import { clockTime } from '@/lib/transcription/export'
 import {
   IntegrationCapture,
   type IntegrationDevice,
@@ -757,26 +761,80 @@ function ScreenThumb({ stream }: { stream: MediaStream }) {
 }
 
 function RecordingControls() {
-  const { seconds, mode, live, floating, marks, finish, cancel, pause, resume, setEnabled, setScreen, switchScreen, mark, annotate, switchMicrophone, switchComputerInput, reshare, switchIntegrationSource, openFloating } = useRecorderStore()
+  const {
+    seconds,
+    mode,
+    live,
+    floating,
+    marks,
+    activeClipStart,
+    overlayVisible,
+    overlayInteractive,
+    lastShot,
+    finish,
+    cancel,
+    pause,
+    resume,
+    setEnabled,
+    setScreen,
+    switchScreen,
+    mark,
+    annotate,
+    annotateScreen,
+    startClip,
+    finishClip,
+    dismissLastShot,
+    toggleDesktopOverlay,
+    setDesktopOverlayInteractive,
+    switchMicrophone,
+    switchComputerInput,
+    reshare,
+    switchIntegrationSource,
+    openFloating,
+  } = useRecorderStore()
   const toast = useUiStore(state => state.toast)
   const [confirming, setConfirming] = useState(false)
   const [blocked, setBlocked] = useState(false)
   const [panel, setPanel] = useState<'sources' | 'note' | null>(null)
   const [note, setNote] = useState('')
+  const [fallbackAnnotator, setFallbackAnnotator] = useState<{ at: number } | null>(null)
+  const [marksViewerOpen, setMarksViewerOpen] = useState(false)
   const options = useSwitchOptions(mode)
   const attempt = (action: () => Promise<void>) => void action().catch(failure => toast(failure instanceof Error ? failure.message : 'Não deu para trocar.'))
   const what = mode === 'tab' ? 'a aba' : mode === 'screen' ? 'a tela' : mode === 'integration' && live?.computerAudio ? live.computerAudio : 'o microfone'
   const microphoneOn = live?.microphoneOn ?? true
   const sourceOn = Boolean(live?.hasSource && live.sourceOn)
   const screenOn = Boolean(live?.screenOn)
-  const flags = marks.filter(item => item.kind === 'mark').length
-  const notes = marks.length - flags
+  const clips = marks.filter(item => item.kind === 'clip').length
+  const shots = marks.filter(item => Boolean(item.image) && item.kind !== 'clip').length
+  const flags = marks.filter(item => item.kind === 'mark' && !item.image).length
+  const notes = marks.filter(item => item.kind === 'note' && !item.image).length
   // the waves only: the screen goes above them, in its own picture (mocks/gravar-reuniao, option I)
   const waves = useMemo(() => (live ? { ...live, preview: null } : null), [live])
   const keepNote = () => {
     if (note.trim()) annotate(note.trim())
     setNote('')
     setPanel(null)
+  }
+  const handleToggleSuite = async () => {
+    const modeUsed = await toggleDesktopOverlay()
+    if (modeUsed === 'fallback') {
+      if (!live?.preview) {
+        toast('Ative a gravação de tela ou abra o app desktop Study Helper para desenhar sobre a tela.')
+        return
+      }
+      setFallbackAnnotator({ at: seconds })
+    }
+  }
+  const handleClipButton = async () => {
+    if (activeClipStart === null) {
+      startClip()
+      toast(`Trecho iniciado em ${clockTime(seconds)}`)
+      return
+    }
+    const frame = live?.preview ? await captureStreamFrame(live.preview, 800) : null
+    const saved = finishClip('', frame?.dataUrl)
+    if (saved) toast(`Trecho salvo: ${clockTime(saved.at)} – ${clockTime(saved.endAt ?? saved.at)}`)
   }
   const end = () => {
     // the window grows to fit the choices of the end, in this same click (the browser only lets it grow on a click)
@@ -883,6 +941,64 @@ function RecordingControls() {
               <Tile label="Anotar" name="Anotar" icon={<Icon name="pen" />} expanded={panel === 'note'} onClick={() => setPanel(panel === 'note' ? null : 'note')} />
               <Tile label="Fontes" name="Fontes" icon={<Glyph name="window" />} expanded={false} onClick={() => setPanel('sources')} />
             </div>
+            <div className="mr-suite-bar" role="group" aria-label="Marcações de tela e trechos">
+              <button
+                type="button"
+                className="mr-suite-btn"
+                aria-pressed={overlayVisible}
+                title={overlayVisible ? 'Desativar suíte de marcação na tela' : 'Ativar suíte de marcação sobre a tela compartilhada'}
+                onClick={() => void handleToggleSuite()}
+              >
+                <Icon name="pen" />
+                {overlayVisible ? 'Suíte ativa' : 'Suíte na tela'}
+              </button>
+              {overlayVisible && (
+                <button
+                  type="button"
+                  className="mr-suite-btn"
+                  aria-pressed={overlayInteractive}
+                  title={overlayInteractive ? 'Passar cliques para a tela atrás' : 'Voltar a desenhar na tela'}
+                  onClick={() => void setDesktopOverlayInteractive(!overlayInteractive)}
+                >
+                  {overlayInteractive ? 'Interagir' : 'Desenhar'}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`mr-suite-btn${activeClipStart !== null ? ' clip-on' : ''}`}
+                aria-pressed={activeClipStart !== null}
+                onClick={() => void handleClipButton()}
+              >
+                <Icon name={activeClipStart !== null ? 'check' : 'flag'} />
+                {activeClipStart !== null ? `Fim trecho · ${clockTime(Math.max(0, seconds - activeClipStart))}` : 'Iniciar trecho'}
+              </button>
+              <button type="button" className="mr-suite-btn" onClick={() => setMarksViewerOpen(true)}>
+                Marcações
+                {marks.length > 0 && <span className="mr-suite-count">{marks.length}</span>}
+              </button>
+            </div>
+            {lastShot?.image && (
+              <div className="mr-handoff" role="status">
+                <img src={lastShot.image} alt={`Print em ${clockTime(lastShot.at)}`} />
+                <span>Print em {clockTime(lastShot.at)}</span>
+                <button
+                  type="button"
+                  className="btn quiet"
+                  onClick={async () => {
+                    const ok = await copyDataUrlImage(lastShot.image!)
+                    toast(ok ? 'Print copiado.' : 'Use PNG para salvar.')
+                  }}
+                >
+                  Copiar
+                </button>
+                <button type="button" className="btn quiet" onClick={() => downloadDataUrl(lastShot.image!, `print-${clockTime(lastShot.at).replace(/:/g, '-')}.png`)}>
+                  PNG
+                </button>
+                <button type="button" className="ibtn" style={{ width: 22, height: 22 }} aria-label="Fechar aviso do print" onClick={dismissLastShot}>
+                  <Icon name="x" />
+                </button>
+              </div>
+            )}
           </>
         )}
         {panel === 'note' ? (
@@ -909,7 +1025,18 @@ function RecordingControls() {
           (live?.computerAudio || marks.length > 0) && (
             <div className="mini-info">
               {live?.computerAudio && <span>Som do computador: {live.computerAudio}</span>}
-              {marks.length > 0 && <span>{[flags && counted(flags, 'marcação', 'marcações'), notes && counted(notes, 'anotação', 'anotações')].filter(Boolean).join(' · ')}</span>}
+              {marks.length > 0 && (
+                <span>
+                  {[
+                    flags && counted(flags, 'marcação', 'marcações'),
+                    notes && counted(notes, 'anotação', 'anotações'),
+                    shots && counted(shots, 'print', 'prints'),
+                    clips && counted(clips, 'trecho', 'trechos'),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              )}
             </div>
           )
         )}
@@ -934,6 +1061,19 @@ function RecordingControls() {
           </div>
         )}
       </div>
+      {fallbackAnnotator && (
+        <ScreenAnnotator
+          stream={live?.preview ?? null}
+          capturedAt={fallbackAnnotator.at}
+          showDesktopHint
+          onSave={(image, caption, at) => {
+            annotateScreen(image, caption, at)
+            toast(`Print marcado em ${clockTime(at)}`)
+          }}
+          onClose={() => setFallbackAnnotator(null)}
+        />
+      )}
+      {marksViewerOpen && <LiveMarksDrawer onClose={() => setMarksViewerOpen(false)} onFinishClip={() => void handleClipButton()} />}
     </>
   )
 }

@@ -68,10 +68,12 @@ describe('o espaço no App', () => {
     fireEvent.click(within(rows[0]).getByRole('button', { name: 'Mover…' }))
     expect(onMove).toHaveBeenCalledWith('v1')
     fireEvent.click(within(rows[0]).getByRole('button', { name: 'Apagar só a mídia' }))
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Apagar mídia' }))
     await waitFor(() => expect(removeMedia).toHaveBeenCalledWith('v1'))
     // the one in the Lixeira has no "Apagar" nor media to take out
     expect(within(rows[1]).queryByRole('button', { name: 'Apagar' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /Esvaziar a Lixeira/ }))
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Esvaziar a Lixeira' }))
     await waitFor(() => expect(emptyTrash).toHaveBeenCalled())
   })
 })

@@ -86,10 +86,14 @@ export function minutesFileName(subject: string, when: Date = new Date()): strin
   return `${stamp} - ${subject.trim() || 'Reunião'}`
 }
 
-type Signal = { at: number; kind: 'mark' | 'note' | 'screen'; text: string }
+type Signal = { at: number; endAt?: number; kind: 'mark' | 'note' | 'clip' | 'screen'; text: string }
 
 function markLine(mark: Signal): string {
   if (mark.kind === 'screen') return `>> TELA [${clockTime(mark.at)}]: ${mark.text}\n`
+  if (mark.kind === 'clip') {
+    const range = mark.endAt !== undefined ? `${clockTime(mark.at)} – ${clockTime(mark.endAt)}` : clockTime(mark.at)
+    return mark.text ? `>> TRECHO MARCADO [${range}]: ${mark.text}\n` : `>> TRECHO MARCADO [${range}]\n`
+  }
   return mark.kind === 'mark' ? `>> MOMENTO MARCADO [${clockTime(mark.at)}]\n` : `>> ANOTAÇÃO [${clockTime(mark.at)}]: ${mark.text}\n`
 }
 

@@ -64,7 +64,7 @@ export function Overlays() {
   else if (overlay?.kind === 'rename') content = <RenameDialog target={overlay.target} id={overlay.id} />
   else if (overlay?.kind === 'move') content = <MoveDialog fileIds={overlay.fileIds} folderIds={overlay.folderIds} />
   else if (overlay?.kind === 'confirm') content = <ConfirmDialog overlay={overlay} />
-  else if (overlay?.kind === 'delete-family') content = <DeleteFamilyDialog fileId={overlay.fileId} fileIds={overlay.fileIds} />
+  else if (overlay?.kind === 'delete-family') content = <DeleteFamilyDialog fileId={overlay.fileId} fileIds={overlay.fileIds} folderIds={overlay.folderIds} />
   else if (overlay?.kind === 'explain') content = <ExplainDialog fileId={overlay.fileId} excerpt={overlay.excerpt} />
   else if (overlay?.kind === 'from-selection') content = <FromSelectionDialog fileId={overlay.fileId} excerpt={overlay.excerpt} prefill={overlay.prefill} />
   else if (overlay?.kind === 'order') content = <OrderDialog folderId={overlay.folderId} />

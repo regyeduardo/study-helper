@@ -225,9 +225,13 @@ export interface RecordingSpeaker {
 
 export interface RecordingMark {
   id: string
-  kind: 'mark' | 'note'
+  kind: 'mark' | 'note' | 'clip'
   at: number
+  /** End timestamp in seconds when marking a video/audio clip (trecho). */
+  endAt?: number
   text: string
+  /** Optional annotated screenshot / frame thumbnail (JPEG data URL). */
+  image?: string
 }
 
 export interface ScreenFrame {

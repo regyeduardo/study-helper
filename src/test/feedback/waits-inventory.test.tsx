@@ -40,12 +40,12 @@ describe('o inventário', () => {
     const { unmount } = render(<WaitStatus wait={wait} />)
     expect(screen.getByText(entry.label)).toBeInTheDocument()
     expect(screen.getByText('2 de 10 partes')).toBeInTheDocument()
-    expect(screen.getByText(/^deve terminar por volta de \d\d:\d\d$/)).toBeInTheDocument()
-    expect(screen.getByText(/^sem travar: última parte há \d+ s$/)).toBeInTheDocument()
+    expect(screen.getByText(/^Previsão: ~\d\d:\d\d$/)).toBeInTheDocument()
+    expect(screen.getByText(/^Ativo · atualizado há \d+ s$/)).toBeInTheDocument()
     unmount()
     vi.setSystemTime(start + 2 * 1000 + 2 * entry.normalStepMs! + 1000)
     render(<WaitStatus wait={wait} />)
-    expect(screen.getByRole('alert')).toHaveTextContent('Nada andou desde')
+    expect(screen.getByRole('alert')).toHaveTextContent('Sem progresso desde')
   })
 
   it('a fila mostra a posição', () => {
@@ -72,9 +72,9 @@ describe('a janela do meio da tela (escolha F)', () => {
       })
     }
     act(() => vi.advanceTimersByTime(1000))
-    expect(screen.getByText(/deve terminar por volta de 10:00/)).toBeInTheDocument()
-    expect(screen.getByText(/^sem travar: última parte há \d+ s$/)).toBeInTheDocument()
+    expect(screen.getByText(/Previsão: ~10:00/)).toBeInTheDocument()
+    expect(screen.getByText(/^Ativo · atualizado há \d+ s$/)).toBeInTheDocument()
     act(() => vi.advanceTimersByTime(61_000))
-    expect(screen.getByRole('alert')).toHaveTextContent('Nada andou desde 10:00. Normal para esta etapa é até 30 s.')
+    expect(screen.getByRole('alert')).toHaveTextContent('Sem progresso desde 10:00. Costuma levar até 30 s.')
   })
 })

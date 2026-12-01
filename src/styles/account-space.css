@@ -17,6 +17,9 @@
 .acc-item{display:grid;min-width:0}
 .acc-item b{font-weight:600;overflow-wrap:anywhere}
 .acc-item .faint{font-size:12px}
+.acc-folder-link{display:inline;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.acc-folder-link:hover{color:var(--fg)}
+.acc-folder-link:focus-visible{outline:2px solid var(--accent);outline-offset:1px;border-radius:3px}
 .acc-size{font-weight:600;font-variant-numeric:tabular-nums}
 .acc-item-actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px}
 @media (pointer:coarse){.acc-actions .btn,.acc-item-actions .btn{min-height:44px}}

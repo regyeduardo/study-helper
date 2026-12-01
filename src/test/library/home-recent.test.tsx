@@ -42,6 +42,7 @@ function renderHome() {
       <Routes>
         <Route path="/arquivo/:fileId" element={<Where />} />
         <Route path="/entrada/:fileId" element={<Where />} />
+        <Route path="/biblioteca/:folderId" element={<Where />} />
         <Route path="*" element={<Workspace />} />
       </Routes>
     </MemoryRouter>,
@@ -49,7 +50,7 @@ function renderHome() {
 }
 
 const home = () => screen.getByRole('region', { name: 'Últimas coisas feitas' })
-const rowOf = (name: string) => within(home()).getByRole('button', { name: new RegExp(`^${name}`) })
+const rowOf = (name: string) => within(home()).getByRole('button', { name: new RegExp(`^${name}`) }).closest('li') as HTMLElement
 const rowNames = () => within(home()).getAllByRole('button').map(button => button.querySelector('.hr-name')?.firstChild?.textContent ?? '')
 const groups = () => within(home()).queryAllByRole('heading', { level: 3 }).map(heading => heading.textContent)
 const groupRows = (name: string) => within(within(home()).getByRole('heading', { level: 3, name }).closest('.hr-group') as HTMLElement).getAllByRole('button')
@@ -113,9 +114,11 @@ describe('Início: só o que foi feito por último', () => {
     expect(within(rowOf('Ata do fim de tarde')).getByText('Ata')).toBeInTheDocument()
     expect(within(rowOf('Ondas')).getByText('Explicação')).toBeInTheDocument()
     expect(within(rowOf('Anotação minha')).getByText('Nota')).toBeInTheDocument()
-    expect(within(rowOf('Aula de hoje')).getByText('Cálculo I')).toBeInTheDocument()
-    expect(within(rowOf('Ondas')).getByText('Física II')).toBeInTheDocument()
-    expect(within(rowOf('Anotação minha')).getByText('Biblioteca')).toBeInTheDocument()
+    expect(within(rowOf('Aula de hoje')).getByRole('link', { name: 'Cálculo I' })).toBeInTheDocument()
+    expect(within(rowOf('Ondas')).getByRole('link', { name: 'Física II' })).toBeInTheDocument()
+    expect(within(rowOf('Anotação minha')).getByRole('link', { name: 'Biblioteca' })).toBeInTheDocument()
+    fireEvent.click(within(rowOf('Ondas')).getByRole('link', { name: 'Física II' }))
+    expect(screen.getByLabelText('rota')).toHaveTextContent('/biblioteca/fis')
   })
 
   it('mostra as entradas também, com o que são, e as notas que nasceram delas com "de: <entrada>"', () => {
@@ -131,8 +134,9 @@ describe('Início: só o que foi feito por último', () => {
     expect(within(rowOf('Monitoria gravada')).getByText('Áudio')).toBeInTheDocument()
     expect(within(rowOf('Capítulo 2')).getByText('PDF')).toBeInTheDocument()
     expect(within(rowOf('Ata da aula 7')).getByText('de: Aula 7 em vídeo')).toBeInTheDocument()
-    // a quiet text, not a second link inside the row
-    expect(within(rowOf('Ata da aula 7')).queryByRole('link')).toBeNull()
+    // the folder is a clickable link, while "de: <entrada>" stays quiet plain text
+    expect(within(rowOf('Ata da aula 7')).getByRole('link', { name: 'Cálculo I' })).toBeInTheDocument()
+    expect(within(rowOf('Ata da aula 7')).queryByRole('link', { name: /de:/ })).toBeNull()
     // only a note born of an entrada says it; the entrada itself and a note born of a note do not
     expect(within(rowOf('Aula 7 em vídeo')).queryByText(/^de:/)).toBeNull()
     expect(within(rowOf('Explicação solta da ata')).queryByText(/^de:/)).toBeNull()
@@ -154,11 +158,11 @@ describe('Início: só o que foi feito por último', () => {
   it('o clique abre a nota, e a entrada abre a página da entrada', () => {
     put([item('nota-1', { name: 'Uma nota', at: '2026-11-14T20:00:00.000Z' }), item('video-1', { name: 'Um vídeo', role: 'entrada', origin: VIDEO, at: '2026-11-14T19:00:00.000Z' })])
     const view = renderHome()
-    fireEvent.click(rowOf('Uma nota'))
+    fireEvent.click(within(rowOf('Uma nota')).getByRole('button'))
     expect(screen.getByLabelText('rota')).toHaveTextContent('/arquivo/nota-1')
     view.unmount()
     renderHome()
-    fireEvent.click(rowOf('Um vídeo'))
+    fireEvent.click(within(rowOf('Um vídeo')).getByRole('button'))
     expect(screen.getByLabelText('rota')).toHaveTextContent('/entrada/video-1')
   })
 

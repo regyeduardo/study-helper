@@ -115,43 +115,15 @@ describe('"Apagar" da seleção com uma nota que tem filhas', () => {
       </MemoryRouter>,
     )
 
-  it('as pastas marcadas vão para a lixeira dentro da janela; só depois abre a pergunta da família', async () => {
+  it('abre a pergunta da família sem apagar a pasta antes da confirmação', async () => {
     const mother = await note('Limites')
     await note('Resumo', { parentFileId: mother })
     const folder = await store().createFolder({ name: 'Velha' })
     useUiStore.setState({ selection: new Set([mother, folder.id]) })
     open()
-    const release = slow.hold()
     fireEvent.click(within(screen.getByRole('toolbar', { name: 'Seleção' })).getByRole('button', { name: 'Apagar' }))
-    await flush()
-    await shown()
-    const window_ = windowNamed('Apagando 1 pasta…')
-    expect(window_).toHaveTextContent('0 de 1')
-    expect(window_).toHaveTextContent('Velha')
-    expect(useUiStore.getState().overlay).toBeNull()
-
-    await act(async () => {
-      release()
-      await settle()
-    })
-    noWindow()
-    expect(store().folders.find(item => item.id === folder.id)?.deletedAt).toBeTruthy()
-    expect(useUiStore.getState().overlay).toMatchObject({ kind: 'delete-family', fileId: mother })
-  })
-
-  it('não deu para apagar a pasta: a janela diz o motivo e a pergunta da família não abre', async () => {
-    const mother = await note('Limites')
-    await note('Resumo', { parentFileId: mother })
-    const folder = await store().createFolder({ name: 'Velha' })
-    useUiStore.setState({ selection: new Set([mother, folder.id]) })
-    open()
-    slow.breakWith(new Error('Drive fora do ar'))
-    fireEvent.click(within(screen.getByRole('toolbar', { name: 'Seleção' })).getByRole('button', { name: 'Apagar' }))
-    await act(async () => {
-      await settle()
-    })
-    expect(windowNamed('Apagando 1 pasta…')).toHaveTextContent('Drive fora do ar')
-    expect(useUiStore.getState().overlay).toBeNull()
+    expect(store().folders.find(item => item.id === folder.id)?.deletedAt).toBeNull()
+    expect(useUiStore.getState().overlay).toMatchObject({ kind: 'delete-family', fileId: mother, folderIds: [folder.id] })
   })
 })
 

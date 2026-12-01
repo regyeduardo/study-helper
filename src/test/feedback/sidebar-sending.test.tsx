@@ -34,7 +34,7 @@ describe('o pé da lateral enquanto sobe o que esperava', () => {
     act(() => vi.advanceTimersByTime(2000))
     queue(3)
     expect(screen.getByRole('button')).toHaveTextContent('Enviando 2 de 5 mudanças…')
-    expect(screen.getByRole('button')).toHaveAttribute('title', 'Enviando as mudanças, sem travar: 2 de 5 já subiram, e deve terminar por volta de 10:00')
+    expect(screen.getByRole('button')).toHaveAttribute('title', 'Enviando 2 de 5 · previsão ~10:00')
   })
 
   it('parado: diz desde quando nada andou', () => {
@@ -43,7 +43,7 @@ describe('o pé da lateral enquanto sobe o que esperava', () => {
     act(() => vi.advanceTimersByTime(61_000))
     queue(4)
     act(() => vi.advanceTimersByTime(1000))
-    expect(screen.getByRole('button').getAttribute('title')).toBe('Nada andou desde 10:00.')
+    expect(screen.getByRole('button').getAttribute('title')).toBe('Sem progresso desde 10:00.')
   })
 
   it('trocar para o perfil Local e voltar não derruba o pé da lateral', () => {

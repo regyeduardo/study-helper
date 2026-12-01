@@ -58,30 +58,16 @@ export function SelectionBar({ hideSingle = false }: { hideSingle?: boolean }) {
       )}
       <button
         className="btn sel-danger"
-        onClick={async () => {
+        onClick={() => {
           const withFamily = fileIds.find(id => descendantsOf(library.files, id).length)
           if (withFamily) {
-            // that window only knows files: the checked folders go first, in the window that holds the app (one Drive write each)
-            if (folderIds.length) {
-              const ok = await working(
-                `Apagando ${folderIds.length === 1 ? '1 pasta' : `${folderIds.length} pastas`}…`,
-                async blocker => {
-                  for (const [done, id] of folderIds.entries()) {
-                    blocker.progress({ done, total: folderIds.length, current: library.folders.find(folder => folder.id === id)?.name })
-                    await library.trashFolder(id)
-                  }
-                },
-                { message: 'Mandando para a lixeira' },
-              )
-              if (!ok) return
-            }
-            return ui.open({ kind: 'delete-family', fileId: withFamily, fileIds })
+            return ui.open({ kind: 'delete-family', fileId: withFamily, fileIds, ...(folderIds.length ? { folderIds } : {}) })
           }
           // the items leave the list at once; to the Lixeira, the app goes on (T194: a slow write says so in the corner, a failure brings
           // them back, saying why); with the media, which does not come back, the window holds the app until it is done, as before
           const trash = async (media: boolean) => {
             const work = async () => {
-              await library.trashFiles(fileIds, { media })
+              if (fileIds.length) await library.trashFiles(fileIds, { media })
               for (const id of folderIds) await library.trashFolder(id)
             }
             if (!media) {
@@ -92,8 +78,23 @@ export function SelectionBar({ hideSingle = false }: { hideSingle?: boolean }) {
             ui.clearSelection()
             ui.toast(`${count} na lixeira, com a mídia`)
           }
-          if (!fileIds.some(id => library.hasMedia(id))) return void trash(false)
           const one = count === 1
+          if (!fileIds.some(id => library.hasMedia(id))) {
+            return ui.open({
+              kind: 'confirm',
+              title: folderIds.length
+                ? one
+                  ? 'Mandar esta pasta para a lixeira?'
+                  : `Mandar ${count} itens para a lixeira?`
+                : `Mandar ${one ? 'esta nota' : `${count} notas`} para a lixeira?`,
+              text: folderIds.length
+                ? 'Os itens e o conteúdo das pastas selecionadas vão para a Lixeira. Você pode restaurar depois.'
+                : `${one ? 'A nota vai' : 'As notas vão'} para a Lixeira e dá para restaurar depois.`,
+              ok: 'Mandar para a lixeira',
+              danger: true,
+              onConfirm: () => trash(false),
+            })
+          }
           ui.open({
             kind: 'confirm',
             title: folderIds.length ? `Apagar ${count} itens?` : `Apagar ${count} nota${one ? '' : 's'}?`,

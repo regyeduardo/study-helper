@@ -3,7 +3,7 @@
 // all 4 deadlines (including Permanente) with quota notice for Drive/Local copy-shares,
 // and "Compartilhamentos" category + "Parar de compartilhar" in AccountSpace ("Liberar espaço").
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 
 import type { FileMeta } from '@/types/domain'
@@ -221,9 +221,11 @@ describe('US4 — Compartilhamento unificado pelo servidor Go (Drive e Local)', 
     fireEvent.click(screen.getByRole('button', { name: /Liberar espaço/i }))
     expect(await screen.findByText('Aula no Drive (cópia compartilhada)')).toBeInTheDocument()
 
-    // Click "Parar de compartilhar"
+    // Click "Parar de compartilhar" and confirm
     const stopBtn = screen.getByRole('button', { name: 'Parar de compartilhar' })
     fireEvent.click(stopBtn)
+    const confirmDialog = await screen.findByRole('alertdialog')
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Parar de compartilhar' }))
 
     await waitFor(() => {
       expect(calls.some(c => c.method === 'DELETE' && c.url === `${API}/v1/shares/shr-drv-1`)).toBe(true)

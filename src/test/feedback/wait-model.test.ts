@@ -21,9 +21,9 @@ describe('quanto já foi', () => {
     expect(progressText(wait)).toBe('120 MB de 480 MB')
   })
 
-  it('sem total, diz o que já foi contado e que o total ainda não se sabe, sem porcentagem', () => {
+  it('sem total, mostra o que já foi contado sem porcentagem', () => {
     const wait = advance(startWait('Lendo o link', { unit: 'páginas lidas', now: at(1, 0) }), { done: 3 }, at(1, 0, 20))
-    expect(progressText(wait)).toBe('3 páginas lidas · o total ainda não se sabe')
+    expect(progressText(wait)).toBe('3 páginas lidas')
     expect(estimate(wait, at(1, 0, 21))).toBeNull()
   })
 })

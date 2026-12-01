@@ -1,25 +1,70 @@
 import { useCallback, useEffect, useState } from 'react'
 
+import { Dialog } from '@/components/ui/Dialog'
 import { Icon } from '@/components/ui/Icon'
 import { stopLiveLink } from '@/controllers/live-share.controller'
 import { type AccountSpace as Space, getSpace, type LargeItem, largestItems } from '@/controllers/space.controller'
+import { useNestedEscape } from '@/hooks/use-nested-escape'
 import { working } from '@/lib/working'
 import { useLibraryStore } from '@/stores/library'
 import { formatBytes } from '@/utils/format'
 
 import '@/styles/account-space.css'
 
+interface PendingConfirm {
+  title: string
+  text: string
+  ok: string
+  danger?: boolean
+  run: () => void
+}
+
+function SpaceConfirm({ pending, onClose }: { pending: PendingConfirm; onClose(): void }) {
+  useNestedEscape(onClose)
+  return (
+    <Dialog
+      title={pending.title}
+      size="narrow"
+      role="alertdialog"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="btn quiet" onClick={onClose}>
+            Cancelar
+          </button>
+          <button
+            type="button"
+            className={`btn ${pending.danger ? 'danger' : 'primary'}`}
+            onClick={() => {
+              onClose()
+              pending.run()
+            }}
+          >
+            {pending.ok}
+          </button>
+        </>
+      }
+    >
+      <div className="db">
+        <p style={{ margin: 0, lineHeight: 1.5 }}>{pending.text}</p>
+      </div>
+    </Dialog>
+  )
+}
+
 /**
  * The space of the account in the App (spec 007, história 5, FR-050 to FR-053; owner's choice C of 21/11, "maiores primeiro"): notes,
  * media and the Lixeira apart, what is left of the 10 GB, the warning from 9 GB, and "Liberar espaço" with the biggest first and what
  * can be done with each. Every action uses what the library already does (Locais, apagar só a mídia, Lixeira).
  */
-export function AccountSpace({ onMove }: { onMove(id: string): void }) {
+export function AccountSpace({ onMove, onOpenFolder }: { onMove(id: string): void; onOpenFolder?(folderId: string | null): void }) {
   const [space, setSpace] = useState<Space | null>(null)
   const [items, setItems] = useState<LargeItem[] | null>(null)
   const [open, setOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [confirm, setConfirm] = useState<PendingConfirm | null>(null)
   const library = useLibraryStore.getState
+  const files = useLibraryStore(state => state.files)
 
   const refresh = useCallback(async () => {
     try {
@@ -94,7 +139,18 @@ export function AccountSpace({ onMove }: { onMove(id: string): void }) {
           Liberar espaço
         </button>
         {space.trash > 0 && (
-          <button className="btn quiet" onClick={() => act('Esvaziando a Lixeira…', () => library().emptyTrash())}>
+          <button
+            className="btn quiet"
+            onClick={() =>
+              setConfirm({
+                title: 'Esvaziar a Lixeira?',
+                text: `Tudo o que está na Lixeira (${formatBytes(space.trash)}) será apagado definitivamente e não poderá ser restaurado.`,
+                ok: 'Esvaziar a Lixeira',
+                danger: true,
+                run: () => act('Esvaziando a Lixeira…', () => library().emptyTrash()),
+              })
+            }
+          >
             Esvaziar a Lixeira ({formatBytes(space.trash)})
           </button>
         )}
@@ -114,12 +170,19 @@ export function AccountSpace({ onMove }: { onMove(id: string): void }) {
                 const totalBytes = item.bytes ?? item.noteBytes + item.mediaBytes
                 const sourceLabel = item.sourcePlace === 'drive' ? 'Google Drive' : item.sourcePlace === 'local' ? 'Local' : null
                 const expiryLabel = isShareCopy ? (item.expiresAt ? 'link temporário' : 'link permanente') : null
+                const libFile = !isShareCopy ? files.find(file => file.id === item.id) : undefined
                 return (
                   <li key={item.id}>
                     <div className="acc-item">
                       <b>{item.name}</b>
                       <span className="faint">
-                        {item.folderPath}
+                        {onOpenFolder && libFile && !item.trashed ? (
+                          <button type="button" className="acc-folder-link" onClick={() => onOpenFolder(libFile.folderId)}>
+                            {item.folderPath}
+                          </button>
+                        ) : (
+                          item.folderPath
+                        )}
                         {sourceLabel ? ` · ${sourceLabel}` : ''}
                         {expiryLabel ? ` · ${expiryLabel}` : ''}
                         {item.trashed ? ' · na Lixeira' : ''}
@@ -132,9 +195,16 @@ export function AccountSpace({ onMove }: { onMove(id: string): void }) {
                           type="button"
                           className="btn quiet danger"
                           onClick={() =>
-                            act(`Parando o compartilhamento de "${item.name}"…`, async () => {
-                              await stopLiveLink(item.shareId ?? item.id)
-                              await library().dropShare(item.shareId ?? item.id).catch(() => undefined)
+                            setConfirm({
+                              title: `Parar de compartilhar “${item.name}”?`,
+                              text: 'O link público deixará de funcionar imediatamente e a cópia compartilhada será removida.',
+                              ok: 'Parar de compartilhar',
+                              danger: true,
+                              run: () =>
+                                act(`Parando o compartilhamento de "${item.name}"…`, async () => {
+                                  await stopLiveLink(item.shareId ?? item.id)
+                                  await library().dropShare(item.shareId ?? item.id).catch(() => undefined)
+                                }),
                             })
                           }
                         >
@@ -146,12 +216,36 @@ export function AccountSpace({ onMove }: { onMove(id: string): void }) {
                             Mover…
                           </button>
                           {item.mediaBytes > 0 && (
-                            <button type="button" className="btn quiet" onClick={() => act(`Apagando a mídia de "${item.name}"…`, () => library().removeMedia(item.id))}>
+                            <button
+                              type="button"
+                              className="btn quiet"
+                              onClick={() =>
+                                setConfirm({
+                                  title: `Apagar só a mídia de “${item.name}”?`,
+                                  text: `A nota e a transcrição continuam salvas, mas o arquivo de mídia (${formatBytes(item.mediaBytes)}) será removido definitivamente.`,
+                                  ok: 'Apagar mídia',
+                                  danger: true,
+                                  run: () => act(`Apagando a mídia de "${item.name}"…`, () => library().removeMedia(item.id)),
+                                })
+                              }
+                            >
                               Apagar só a mídia
                             </button>
                           )}
                           {!item.trashed && (
-                            <button type="button" className="btn quiet danger" onClick={() => act(`Apagando "${item.name}"…`, () => library().trashFiles([item.id]))}>
+                            <button
+                              type="button"
+                              className="btn quiet danger"
+                              onClick={() =>
+                                setConfirm({
+                                  title: `Mandar “${item.name}” para a lixeira?`,
+                                  text: 'Você pode restaurar este item depois na Lixeira.',
+                                  ok: 'Mandar para a lixeira',
+                                  danger: true,
+                                  run: () => act(`Apagando "${item.name}"…`, () => library().trashFiles([item.id])),
+                                })
+                              }
+                            >
                               Apagar
                             </button>
                           )}
@@ -165,6 +259,7 @@ export function AccountSpace({ onMove }: { onMove(id: string): void }) {
           )}
         </div>
       )}
+      {confirm && <SpaceConfirm pending={confirm} onClose={() => setConfirm(null)} />}
     </div>
   )
 }

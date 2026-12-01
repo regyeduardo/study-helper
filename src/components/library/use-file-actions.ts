@@ -89,6 +89,11 @@ export function useFileActions() {
       ui().toast(file.favorite ? 'Tirado dos favoritos' : 'Adicionado aos favoritos')
     }
 
+    const toggleFolderFavorite = async (folder: FolderMeta) => {
+      await library().updateFolder(folder.id, { favorite: !folder.favorite })
+      ui().toast(folder.favorite ? 'Pasta tirada dos favoritos' : 'Pasta adicionada aos favoritos')
+    }
+
     const dropOn = async (event: React.DragEvent, folderId: string | null) => {
       event.preventDefault()
       ui().set({ drag: null })
@@ -149,6 +154,6 @@ export function useFileActions() {
     const dragFile = (file: FileMeta) => ({ draggable: true, onDragStart: startDrag(DRAG_FILE, file.id), onDragEnd: endDrag })
     const dragFolder = (folder: FolderMeta) => ({ draggable: true, onDragStart: startDrag(DRAG_FOLDER, folder.id), onDragEnd: endDrag })
 
-    return { openFile, toggleFavorite, dropTarget, dragFile, dragFolder }
+    return { openFile, toggleFavorite, toggleFolderFavorite, dropTarget, dragFile, dragFolder }
   }, [navigate])
 }

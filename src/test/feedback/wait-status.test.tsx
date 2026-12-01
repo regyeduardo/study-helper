@@ -28,8 +28,8 @@ describe('enquanto anda', () => {
     render(<WaitStatus wait={running()} />)
     expect(screen.getByText('Escrevendo a Ata')).toBeInTheDocument()
     expect(screen.getByText('5 de 6 pedaços')).toBeInTheDocument()
-    expect(screen.getByText('deve terminar por volta de 01:44')).toBeInTheDocument()
-    expect(screen.getByText('sem travar: última parte há 12 s')).toBeInTheDocument()
+    expect(screen.getByText('Previsão: ~01:44')).toBeInTheDocument()
+    expect(screen.getByText('Ativo · atualizado há 12 s')).toBeInTheDocument()
     const bar = screen.getByRole('progressbar')
     expect(bar).toHaveAttribute('aria-valuenow', '83')
     expect(bar).toHaveAttribute('aria-valuetext', '5 de 6 pedaços')
@@ -41,22 +41,22 @@ describe('enquanto anda', () => {
     act(() => {
       vi.advanceTimersByTime(3000)
     })
-    expect(screen.getByText('sem travar: última parte há 15 s')).toBeInTheDocument()
+    expect(screen.getByText('Ativo · atualizado há 15 s')).toBeInTheDocument()
   })
 
-  it('com a previsão pelo histórico, diz de onde ela vem', () => {
+  it('com a previsão pelo histórico, mostra o horário previsto de forma enxuta', () => {
     vi.setSystemTime(at(1, 0, 10))
     render(<WaitStatus wait={startWait('Escrevendo a Ata', { unit: 'etapas', total: 4, now: at(1, 0), history: { ms: 5 * 60_000, label: 'Atas' } })} />)
-    expect(screen.getByText('deve terminar por volta de 01:05, pelas últimas Atas parecidas')).toBeInTheDocument()
+    expect(screen.getByText('Previsão: ~01:05')).toBeInTheDocument()
   })
 
-  it('sem total, não há barra cheia nem porcentagem, e diz que o total ainda não se sabe', () => {
+  it('sem total, não há barra cheia nem porcentagem, e mostra apenas o que foi contado', () => {
     vi.setSystemTime(at(1, 0, 30))
     const wait = advance(startWait('Lendo o link', { unit: 'páginas lidas', now: at(1, 0) }), { done: 3 }, at(1, 0, 20))
     render(<WaitStatus wait={wait} />)
-    expect(screen.getByText('3 páginas lidas · o total ainda não se sabe')).toBeInTheDocument()
+    expect(screen.getByText('3 páginas lidas')).toBeInTheDocument()
     expect(screen.getByRole('progressbar')).not.toHaveAttribute('aria-valuenow')
-    expect(screen.queryByText(/deve terminar/)).toBeNull()
+    expect(screen.queryByText(/Previsão/)).toBeNull()
   })
 
   it('a linha lida pelo leitor de tela muda no máximo a cada 10 s', () => {
@@ -85,7 +85,7 @@ describe('parado', () => {
     const onRetry = vi.fn()
     render(<WaitStatus wait={wait} onCancel={onCancel} onRetry={onRetry} />)
     const alert = screen.getByRole('alert')
-    expect(alert).toHaveTextContent('Nada andou desde 01:31. Normal para esta etapa é até 1 min.')
+    expect(alert).toHaveTextContent('Sem progresso desde 01:31. Costuma levar até 1 min.')
     fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }))
     fireEvent.click(screen.getByRole('button', { name: 'Tentar de novo' }))
     expect(onCancel).toHaveBeenCalledOnce()

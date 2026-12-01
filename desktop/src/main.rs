@@ -4,6 +4,7 @@ mod capture;
 mod install;
 #[cfg(target_os = "linux")]
 mod mixer;
+mod overlay;
 mod protocol;
 mod server;
 

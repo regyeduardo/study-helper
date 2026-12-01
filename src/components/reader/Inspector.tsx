@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 
 import type { Artifact, ArtifactKind, ArtifactSummary, FileMeta, Highlight, Settings, StudyCard } from '@/types/domain'
 import { madeModelName } from '@/components/dialogs/ArtifactGenerateDialog'
@@ -166,7 +166,21 @@ export function NotesPanel({ fileId }: { fileId: string }) {
                   <button className="ibtn" style={{ width: 22, height: 22 }} onClick={() => setEditing(state => ({ ...state, [note.id]: note.text }))} aria-label="Editar nota">
                     <Icon name="pen" />
                   </button>
-                  <button className="ibtn" style={{ width: 22, height: 22 }} onClick={() => void removeHighlight(fileId, note.id)} aria-label="Apagar nota">
+                  <button
+                    className="ibtn"
+                    style={{ width: 22, height: 22 }}
+                    onClick={() =>
+                      useUiStore.getState().open({
+                        kind: 'confirm',
+                        title: 'Apagar esta anotação?',
+                        text: 'A anotação será removida desta nota.',
+                        ok: 'Apagar anotação',
+                        danger: true,
+                        onConfirm: () => removeHighlight(fileId, note.id),
+                      })
+                    }
+                    aria-label="Apagar nota"
+                  >
                     <Icon name="trash" />
                   </button>
                 </span>
@@ -483,7 +497,12 @@ export function InfoPanel({ fileId }: { fileId: string }) {
             <TagEditor meta={meta} />
           </dd>
           <dt>Pasta</dt>
-          <dd>{folder?.name ?? 'Biblioteca'}</dd>
+          <dd>
+            <Link className="ins-folder-link" to={paths.folder(meta.folderId)}>
+              <Icon name="folder" />
+              <span>{folder?.name ?? 'Biblioteca'}</span>
+            </Link>
+          </dd>
         </dl>
       </div>
     </>

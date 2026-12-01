@@ -28,7 +28,7 @@ describe('Settings › Outros', () => {
     storageBreakdown.mockResolvedValue({ mediaBytes: 50 * MB, appBytes: 10 * MB, totalBytes: 1030 * MB })
     render(<SettingsDialog initial="others" />)
     expect(screen.getByRole('button', { name: 'Outros' })).toHaveAttribute('aria-pressed', 'true')
-    expect(await screen.findByRole('link', { name: 'Baixar a integração (Windows)' })).toHaveAttribute('href', expect.stringMatching(/study-helper-audio\.exe$/))
+    expect(await screen.findByRole('link', { name: 'Baixar a integração (Windows)' })).toHaveAttribute('href', expect.stringMatching(/study-helper\.exe$/))
     expect((await screen.findByText('Gravações em Mídias')).parentElement).toHaveTextContent('50 MB')
     expect(screen.getByText('Dados do app (notas, cache e configurações)').parentElement).toHaveTextContent('10 MB')
     expect(screen.getByText('Total').parentElement).toHaveTextContent('1 GB')

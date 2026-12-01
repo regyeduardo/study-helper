@@ -120,10 +120,12 @@ describe('Gravações: o que o app gravou (003, FR-050)', () => {
     expect(rows().at(-1)).toHaveTextContent('Ideias no caminho')
   })
 
-  it('cada gravação leva à página da sua nota de mídia, pelo nome ou pela linha', () => {
+  it('cada gravação leva à página da sua nota de mídia, pelo nome ou pela linha, e a pasta abre a pasta', () => {
     renderList()
     for (const item of ENTRIES) expect(within(rowOf(item.name)).getByRole('link', { name: item.name })).toHaveAttribute('href', `/entrada/${item.id}`)
-    fireEvent.click(within(rowOf('Reunião de planejamento')).getByText('Integrais'))
+    fireEvent.click(within(rowOf('Reunião de planejamento')).getByRole('link', { name: 'Integrais' }))
+    expect(screen.getByRole('status', { name: 'Endereço' })).toHaveTextContent('/biblioteca/integ')
+    fireEvent.click(within(rowOf('Reunião de planejamento')).getByText('Vídeo'))
     expect(screen.getByRole('status', { name: 'Endereço' })).toHaveTextContent('/entrada/e-plan')
   })
 
@@ -189,7 +191,7 @@ describe('o mesmo painel e a mesma tabela do explorador (FR-044, FR-045, US4)', 
     expect(head('Criado').closest('th')).toHaveAttribute('aria-sort', 'descending')
     expect(head('Atualizado')).toBeInTheDocument()
     fireEvent.click(head('Nome'))
-    expect(rows().map(row => within(row).getByRole('link').textContent)).toEqual(ENTRIES.map(item => item.name).sort((a, b) => a.localeCompare(b, 'pt-BR')))
+    expect(rows().map(row => within(row).getAllByRole('link')[0].textContent)).toEqual(ENTRIES.map(item => item.name).sort((a, b) => a.localeCompare(b, 'pt-BR')))
     fireEvent.click(head('Nome'))
     expect(rows()[0]).toHaveTextContent('Tela do projeto')
   })

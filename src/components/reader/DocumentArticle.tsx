@@ -14,6 +14,8 @@ import { DocumentNav } from '@/components/reader/DocumentNav'
 import GithubMarkdownView, { type PaintedQuote, type ReaderSelection } from '@/components/reader/GithubMarkdownView'
 import { MediaPlayer, type MeetingMedia, playAt, useMeetingMedia } from '@/components/reader/MediaPlayer'
 import { MarkList } from '@/components/reader/Markers'
+import { MarksTimeline } from '@/components/reader/MarksTimeline'
+import { MediaMarksEditor } from '@/components/recording/MediaMarksEditor'
 import { MeetingTabs } from '@/components/reader/MeetingTabs'
 import { forgetWarning } from '@/components/reader/TranscriptTab'
 import { MinutesTab } from '@/components/reader/MinutesTab'
@@ -69,8 +71,9 @@ function Opening() {
   )
 }
 
-function MediaOnly({ media, marks = [], onMarks, onTranscribe }: { media: MeetingMedia; marks?: RecordingMark[]; onMarks?(marks: RecordingMark[]): void; onTranscribe?(): void }) {
+function MediaOnly({ media, marks = [], onMarks, onTranscribe, title = 'Mídia', durationHint = 0 }: { media: MeetingMedia; marks?: RecordingMark[]; onMarks?(marks: RecordingMark[]): void; onTranscribe?(): void; title?: string; durationHint?: number }) {
   const player = useRef<HTMLMediaElement | null>(null)
+  const [editingMarks, setEditingMarks] = useState(false)
   const marking = useMarks(marks, onMarks)
   const play = (seconds: number) => {
     const element = player.current
@@ -80,15 +83,29 @@ function MediaOnly({ media, marks = [], onMarks, onTranscribe }: { media: Meetin
   return (
     <div className="media-only">
       {media.available ? <MediaPlayer player={player} media={media} onTime={() => undefined} onPlayFrom={play} onMark={marking.add} /> : <div className="banner">{media.notice ?? 'A mídia desta nota não está mais guardada.'}</div>}
+      <MarksTimeline marks={marks} duration={durationHint} onSeek={play} />
       <MarkList marks={marks} actions={marking.actions} onPlay={media.available ? play : undefined} />
-      {onTranscribe && media.available && (
+      {media.available && (
         <div className="media-only-act">
-          <button className="btn primary" onClick={onTranscribe}>
-            <Icon name="mic" />
-            Transcrever agora
-          </button>
-          <span className="muted">necessário para gerar Ata e Aula e para a busca achar o que foi dito</span>
+          {onMarks && (
+            <button type="button" className="btn" onClick={() => setEditingMarks(true)}>
+              <Icon name="pen" />
+              {marks.length > 0 ? `Editar marcações (${marks.length})` : 'Marcar mídia'}
+            </button>
+          )}
+          {onTranscribe && (
+            <>
+              <button className="btn primary" onClick={onTranscribe}>
+                <Icon name="mic" />
+                Transcrever agora
+              </button>
+              <span className="muted">necessário para gerar Ata e Aula e para a busca achar o que foi dito</span>
+            </>
+          )}
         </div>
+      )}
+      {editingMarks && onMarks && (
+        <MediaMarksEditor title={title} media={media} durationHint={durationHint} marks={marks} onSaveMarks={onMarks} onClose={() => setEditingMarks(false)} />
       )}
     </div>
   )
@@ -560,7 +577,23 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
               </div>
             )}
           </div>
-          <button type="button" className="btn danger reader-live-cancel" onClick={() => (job ? cancel(job.id) : inAccount && void useAccountJobsStore.getState().cancel(inAccount.id).catch(() => undefined))}>
+          <button
+            type="button"
+            className="btn danger reader-live-cancel"
+            onClick={() =>
+              ui.open({
+                kind: 'confirm',
+                title: 'Cancelar esta geração?',
+                text: `O andamento de “${meta.name}” será interrompido.`,
+                ok: 'Cancelar geração',
+                danger: true,
+                onConfirm: () => {
+                  if (job) cancel(job.id)
+                  else if (inAccount) void useAccountJobsStore.getState().cancel(inAccount.id).catch(() => undefined)
+                },
+              })
+            }
+          >
             Cancelar
           </button>
         </div>
@@ -581,7 +614,14 @@ export function DocumentBody({ fileId, compact = false }: { fileId: string; comp
       {opening ? (
         <Opening />
       ) : mediaNote && !transcribed && !live && !opened?.content ? (
-        <MediaOnly media={media} marks={opened?.sidecar.recording?.marks} onMarks={readOnly ? undefined : keepMarks} onTranscribe={readOnly || job ? undefined : () => ui.open({ kind: 'transcribe', fileId: meta.id })} />
+        <MediaOnly
+          media={media}
+          title={meta.name}
+          durationHint={meta.origin?.durationSeconds ?? 0}
+          marks={opened?.sidecar.recording?.marks}
+          onMarks={readOnly ? undefined : keepMarks}
+          onTranscribe={readOnly || job ? undefined : () => ui.open({ kind: 'transcribe', fileId: meta.id })}
+        />
       ) : recording && transcribed ? (
         <MeetingTabs
           key={fileId}

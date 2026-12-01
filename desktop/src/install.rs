@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const NAME: &str = "study-helper-audio";
+const NAME: &str = "study-helper";
 
 #[cfg(target_os = "linux")]
 fn running_copy() -> Option<PathBuf> {
@@ -23,7 +23,7 @@ fn installed_copy() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn installed_copy() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| Path::new(&base).join("StudyHelperAudio").join(format!("{NAME}.exe")))
+    std::env::var_os("LOCALAPPDATA").map(|base| Path::new(&base).join("StudyHelper").join(format!("{NAME}.exe")))
 }
 
 #[cfg(target_os = "linux")]
@@ -42,13 +42,13 @@ fn start_with_login(installed: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn start_with_login(installed: &Path) -> std::io::Result<()> {
     let run = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?.0;
-    run.set_value("StudyHelperAudio", &format!("\"{}\"", installed.display()))
+    run.set_value("StudyHelper", &format!("\"{}\"", installed.display()))
 }
 
 #[cfg(target_os = "linux")]
 pub fn desktop_entry(installed: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=Study Helper Áudio\nComment=Grava o som do computador e o microfone para o Study Helper\nExec=env APPIMAGELAUNCHER_DISABLE=1 \"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        "[Desktop Entry]\nType=Application\nName=Study Helper\nComment=Captura áudio e sobrepõe marcações de tela para o Study Helper\nExec=env APPIMAGELAUNCHER_DISABLE=1 \"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
         installed.display()
     )
 }
@@ -76,9 +76,9 @@ mod tests {
 
     #[test]
     fn the_login_entry_runs_the_installed_copy() {
-        let entry = desktop_entry(Path::new("/home/pessoa/.local/share/study-helper-audio/study-helper-audio.AppImage"));
+        let entry = desktop_entry(Path::new("/home/pessoa/.local/share/study-helper/study-helper.AppImage"));
         assert!(entry.starts_with("[Desktop Entry]\n"));
-        assert!(entry.contains("Exec=env APPIMAGELAUNCHER_DISABLE=1 \"/home/pessoa/.local/share/study-helper-audio/study-helper-audio.AppImage\"\n"));
+        assert!(entry.contains("Exec=env APPIMAGELAUNCHER_DISABLE=1 \"/home/pessoa/.local/share/study-helper/study-helper.AppImage\"\n"));
         assert!(entry.contains("Terminal=false\n"));
     }
 }

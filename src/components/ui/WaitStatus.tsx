@@ -97,14 +97,14 @@ export function WaitStatus({ wait, onCancel, onRetry, onOpen, quiet = false }: W
       </div>
       <div className="wait-meta">
         {counted && <p className="wait-count">{counted}</p>}
-        {guess && <p className="wait-eta">{`deve terminar por volta de ${clockOf(guess.etaAt)}${guess.basis === 'history' && wait.history ? `, pelas últimas ${wait.history.label} parecidas` : ''}`}</p>}
-        {!stalled && <p className="wait-alive">{`sem travar: ${moved ? 'última parte' : 'começou'} ${agoShort(now - (moved ? wait.lastProgressAt : wait.startedAt))}`}</p>}
+        {guess && <p className="wait-eta">{`Previsão: ~${clockOf(guess.etaAt)}`}</p>}
+        {!stalled && <p className="wait-alive">{`Ativo · ${moved ? 'atualizado' : 'iniciado'} ${agoShort(now - (moved ? wait.lastProgressAt : wait.startedAt))}`}</p>}
       </div>
       {stalled && (
         <div className="wait-stalled" role="alert">
           <p>
             <Icon name="warn" />
-            <span>{`Nada andou desde ${clockOf(stalledFrom)}.${wait.normalStepMs ? ` Normal para esta etapa é até ${durationShort(wait.normalStepMs)}.` : ''}`}</span>
+            <span>{`Sem progresso desde ${clockOf(stalledFrom)}.${wait.normalStepMs ? ` Costuma levar até ${durationShort(wait.normalStepMs)}.` : ''}`}</span>
           </p>
           <div className="wait-act">
             <button className="btn" onClick={() => setSnoozedUntil(Date.now() + (wait.normalStepMs ?? SNOOZE_FALLBACK_MS))}>

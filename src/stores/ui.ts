@@ -81,8 +81,8 @@ export type Overlay =
   | { kind: 'rename'; target: 'file' | 'folder'; id: string }
   | { kind: 'move'; fileIds: string[]; folderIds: string[] }
   | { kind: 'confirm'; title: string; text: string; ok: string; danger?: boolean; onConfirm: () => void | Promise<void>; alt?: { label: string; onConfirm: () => void | Promise<void> } }
-  /** "Apagar" with the family tree when the item has descendants; `fileIds`: a whole selection, by the same choice. */
-  | { kind: 'delete-family'; fileId: string; fileIds?: string[] }
+  /** "Apagar" with the family tree when the item has descendants; `fileIds` / `folderIds`: a whole selection, by the same choice. */
+  | { kind: 'delete-family'; fileId: string; fileIds?: string[]; folderIds?: string[] }
   | { kind: 'explain'; fileId: string; excerpt: string }
   /** "Gerar a partir disto": a link or a passage selected in a note; `prefill`: the window as it was when that generation failed. */
   | { kind: 'from-selection'; fileId: string; excerpt: string; prefill?: GenerationPrefill }
@@ -99,7 +99,18 @@ export type SettingsTab = 'appearance' | 'ai' | 'transcription' | 'links' | 'sto
 
 export type SortKey = 'recent' | 'title' | 'mastery'
 export type GroupKey = 'none' | 'type' | 'folder'
+export type LibraryViewMode = 'list' | 'grid'
 export type InspectorTab = 'mine' | 'toc' | 'notes' | 'info'
+
+const LIBRARY_VIEW_KEY = 'study-helper:library-view'
+
+function readLibraryView(): LibraryViewMode {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(LIBRARY_VIEW_KEY) === 'grid' ? 'grid' : 'list'
+  } catch {
+    return 'list'
+  }
+}
 
 export interface ItemMenu {
   kind: 'file' | 'folder'
@@ -143,6 +154,7 @@ interface UiState {
   filtersCollapsed: boolean
   sort: SortKey
   group: GroupKey
+  libraryView: LibraryViewMode
   leftOpen: boolean
   rightOpen: boolean
   drawer: boolean
@@ -174,6 +186,7 @@ interface UiState {
   clearFilters(): void
   setSort(sort: SortKey): void
   setGroup(group: GroupKey): void
+  setLibraryView(view: LibraryViewMode): void
   set(patch: Partial<Pick<UiState, 'leftOpen' | 'rightOpen' | 'drawer' | 'inspectorTab' | 'peekId' | 'columnsPane' | 'columnsSheet' | 'focusPop' | 'reorder' | 'handoffFileId' | 'panelAsked' | 'drag' | 'filtersCollapsed'>>): void
 }
 
@@ -196,6 +209,7 @@ export const useUiStore = create<UiState>(set => ({
   filtersCollapsed: false,
   sort: 'recent',
   group: 'none',
+  libraryView: readLibraryView(),
   leftOpen: true,
   rightOpen: !isNarrowScreen(),
   drawer: false,
@@ -254,5 +268,13 @@ export const useUiStore = create<UiState>(set => ({
   clearFilters: () => set(state => ({ types: new Set(), lowMastery: false, tag: null, query: '', filters: withFiltersCleared(state.filters) })),
   setSort: sort => set({ sort }),
   setGroup: group => set({ group }),
+  setLibraryView: libraryView => {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(LIBRARY_VIEW_KEY, libraryView)
+    } catch {
+      /* ignore */
+    }
+    set({ libraryView })
+  },
   set: patch => set(patch),
 }))

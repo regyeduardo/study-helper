@@ -113,7 +113,7 @@ export function BlockingWindow() {
   // each piece stays whole: on a narrow phone the line breaks after a "·", never inside "1,1 GB de 3,2 GB"
   // spec 007 (FR-060): when it should end, as a clock time, and that it did not freeze
   const end = endsAt(top, now)
-  const parts = [count, size, end ? `deve terminar por volta de ${clockOf(end)}` : null].filter((part): part is string => Boolean(part))
+  const parts = [count, size, end ? `Previsão: ~${clockOf(end)}` : null].filter((part): part is string => Boolean(part))
   const movedAt = top.movedAt ?? top.startedAt
   const stalled = now - movedAt > 2 * BLOCKING_NORMAL_MS
   const described = top.failure ? 'blk-reason' : [top.phase && 'blk-phase', top.cancelling && 'blk-note'].filter(Boolean).join(' ') || undefined
@@ -186,13 +186,13 @@ export function BlockingWindow() {
                         {top.current}
                       </p>
                     )}
-                    {!stalled && now - top.startedAt >= 2000 && <p className="blk-alive">{`sem travar: ${movedAt > top.startedAt ? 'última parte' : 'começou'} ${agoShort(now - movedAt)}`}</p>}
+                    {!stalled && now - top.startedAt >= 2000 && <p className="blk-alive">{`Ativo · ${movedAt > top.startedAt ? 'atualizado' : 'iniciado'} ${agoShort(now - movedAt)}`}</p>}
                   </div>
                 )}
                 {stalled && (
                   <p className="blk-stalled" role="alert">
                     <Icon name="warn" />
-                    <span>{`Nada andou desde ${clockOf(movedAt)}. Normal para esta etapa é até ${durationShort(BLOCKING_NORMAL_MS)}.${top.cancellable ? ' Você pode esperar ou cancelar.' : ' Você pode esperar.'}`}</span>
+                    <span>{`Sem progresso desde ${clockOf(movedAt)}. Costuma levar até ${durationShort(BLOCKING_NORMAL_MS)}.${top.cancellable ? ' Você pode esperar ou cancelar.' : ''}`}</span>
                   </p>
                 )}
               </div>

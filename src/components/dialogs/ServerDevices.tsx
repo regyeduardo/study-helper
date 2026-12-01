@@ -15,7 +15,7 @@ export function ServerDevices() {
   const [devices, setDevices] = useState<ServerDevice[] | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
   const [leaving, setLeaving] = useState<string[]>([])
-  const [asking, setAsking] = useState(false)
+  const [asking, setAsking] = useState<'all' | ServerDevice | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -44,7 +44,7 @@ export function ServerDevices() {
     <div className="field acc-devices">
       <div className="acc-dev-head">
         <span className="acc-head-title">Aparelhos conectados</span>
-        <button type="button" className="btn" disabled={!others.length || leaving.length > 0} onClick={() => setAsking(true)}>
+        <button type="button" className="btn" disabled={!others.length || leaving.length > 0} onClick={() => setAsking('all')}>
           Sair de todos os outros
         </button>
       </div>
@@ -75,7 +75,7 @@ export function ServerDevices() {
                 <td className="acc-seen">{device.current ? 'agora' : agoText(device.seenAt)}</td>
                 <td className="acc-act">
                   {!device.current && (
-                    <button type="button" className="btn quiet" aria-label={`Sair de ${device.name}`} disabled={leaving.includes(device.id)} onClick={() => void signOut([device.id])}>
+                    <button type="button" className="btn quiet" aria-label={`Sair de ${device.name}`} disabled={leaving.includes(device.id)} onClick={() => setAsking(device)}>
                       {leaving.includes(device.id) ? 'Saindo…' : 'Sair'}
                     </button>
                   )}
@@ -92,11 +92,13 @@ export function ServerDevices() {
         </span>
       )}
       {asking && (
-        <SignOutOthers
-          onClose={() => setAsking(false)}
+        <SignOutConfirm
+          target={asking}
+          onClose={() => setAsking(null)}
           onConfirm={() => {
-            setAsking(false)
-            void signOut(others.map(device => device.id))
+            const ids = asking === 'all' ? others.map(device => device.id) : [asking.id]
+            setAsking(null)
+            void signOut(ids)
           }}
         />
       )}
@@ -104,11 +106,12 @@ export function ServerDevices() {
   )
 }
 
-function SignOutOthers({ onClose, onConfirm }: { onClose(): void; onConfirm(): void }) {
+function SignOutConfirm({ target, onClose, onConfirm }: { target: 'all' | ServerDevice; onClose(): void; onConfirm(): void }) {
   useNestedEscape(onClose)
+  const single = target !== 'all'
   return (
     <Dialog
-      title="Sair de todos os outros aparelhos?"
+      title={single ? `Sair de “${target.name}”?` : 'Sair de todos os outros aparelhos?'}
       size="narrow"
       role="alertdialog"
       onClose={onClose}
@@ -118,13 +121,13 @@ function SignOutOthers({ onClose, onConfirm }: { onClose(): void; onConfirm(): v
             Cancelar
           </button>
           <button type="button" className="btn danger" onClick={onConfirm}>
-            Sair de todos
+            {single ? 'Sair do aparelho' : 'Sair de todos'}
           </button>
         </>
       }
     >
       <div className="db">
-        <span className="muted">{ASK_AGAIN} Este aparelho continua conectado.</span>
+        <span className="muted">{single ? 'Este aparelho vai pedir para entrar na conta de novo.' : `${ASK_AGAIN} Este aparelho continua conectado.`}</span>
       </div>
     </Dialog>
   )

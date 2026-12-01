@@ -1,6 +1,6 @@
 [package]
-name = "study-helper-audio"
-version = "0.1.0"
+name = "study-helper"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -10,11 +10,21 @@ tungstenite = "0.24"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libpulse-binding = "2"
-x11rb = { version = "0.13", features = ["res"] }
+x11rb = { version = "0.13", features = ["res", "shape"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.19"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
 winreg = "0.55"
 
 [profile.release]

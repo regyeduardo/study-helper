@@ -57,9 +57,9 @@ function useSendingWait(pending: number, sending: boolean): Wait | null {
 }
 
 function sendingTitle(wait: Wait): string {
-  if (isStalled(wait)) return `Nada andou desde ${clockOf(wait.lastProgressAt)}.`
+  if (isStalled(wait)) return `Sem progresso desde ${clockOf(wait.lastProgressAt)}.`
   const guess = estimate(wait)
-  return `Enviando as mudanças, sem travar: ${wait.done ?? 0} de ${wait.total} já subiram${guess ? `, e deve terminar por volta de ${clockOf(guess.etaAt)}` : ''}`
+  return `Enviando ${wait.done ?? 0} de ${wait.total}${guess ? ` · previsão ~${clockOf(guess.etaAt)}` : ''}`
 }
 
 export function SyncPill() {

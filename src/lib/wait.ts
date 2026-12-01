@@ -142,15 +142,15 @@ export function clockOf(time: number): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
 
-/** "5 de 6 pedaços", "120 MB de 480 MB", or "3 páginas lidas · o total ainda não se sabe". */
+/** "5 de 6 pedaços", "120 MB de 480 MB", or "3 páginas lidas". */
 export function progressText(wait: Wait): string {
   if ((wait.totalBytes ?? 0) > 0) return `${formatBytes(wait.doneBytes ?? 0)} de ${formatBytes(wait.totalBytes)}`
   // a percentage counted from the parts (the generations report a fraction of their parts)
   if (wait.unit === '%') return wait.done === undefined ? '' : `${wait.done}%`
   const unit = wait.unit ? ` ${wait.unit}` : ''
   if (wait.total !== undefined) return `${wait.done ?? 0} de ${wait.total}${unit}`
-  if (wait.doneBytes !== undefined) return `${formatBytes(wait.doneBytes)} · o total ainda não se sabe`
-  if (wait.done !== undefined) return `${wait.done}${unit} · o total ainda não se sabe`
+  if (wait.doneBytes !== undefined) return formatBytes(wait.doneBytes)
+  if (wait.done !== undefined) return `${wait.done}${unit}`
   return ''
 }
 

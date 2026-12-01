@@ -364,11 +364,14 @@ describe('selection in the table, beyond the contract', () => {
     expect(rowNamed('Integrais')).not.toHaveAttribute('draggable', 'true')
   })
 
-  it('"Apagar" sends a checked folder to the Lixeira too', async () => {
+  it('"Apagar" sends a checked folder to the Lixeira too after confirmation', async () => {
     renderAt('/biblioteca/calc')
     fireEvent.click(box('Integrais'))
     fireEvent.click(box('Limites laterais e continuidade'))
     fireEvent.click(within(bar()).getByRole('button', { name: 'Apagar' }))
+    const overlay = useUiStore.getState().overlay
+    expect(overlay?.kind).toBe('confirm')
+    if (overlay?.kind === 'confirm') await overlay.onConfirm()
     await waitFor(() => expect(folderOf('integ').deletedAt).not.toBeNull())
     expect(fileOf('limites').deletedAt).not.toBeNull()
   })

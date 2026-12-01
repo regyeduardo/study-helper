@@ -1,4 +1,4 @@
-name: Integração de áudio
+name: Study Helper Desktop
 
 on:
   push:
@@ -29,16 +29,16 @@ jobs:
       - run: cargo build --release
       - run: |
           mkdir -p AppDir/usr/bin
-          cp target/release/study-helper-audio AppDir/usr/bin/
-          cp packaging/study-helper-audio.desktop packaging/study-helper-audio.svg AppDir/
-          ln -s usr/bin/study-helper-audio AppDir/AppRun
+          cp target/release/study-helper AppDir/usr/bin/
+          cp packaging/study-helper.desktop packaging/study-helper.svg AppDir/
+          ln -s usr/bin/study-helper AppDir/AppRun
           wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
-          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run AppDir study-helper-audio-x86_64.AppImage
+          ARCH=x86_64 ./appimagetool-x86_64.AppImage --appimage-extract-and-run AppDir study-helper-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
           name: linux
-          path: desktop/study-helper-audio-x86_64.AppImage
+          path: desktop/study-helper-x86_64.AppImage
 
   windows:
     runs-on: windows-latest
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: desktop/target/release/study-helper-audio.exe
+          path: desktop/target/release/study-helper.exe
 
   release:
     needs: [linux, windows]
@@ -67,7 +67,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh release delete desktop-latest --yes --cleanup-tag || true
-          gh release create desktop-latest study-helper-audio-x86_64.AppImage study-helper-audio.exe \
+          gh release create desktop-latest study-helper-x86_64.AppImage study-helper.exe \
             --target "$GITHUB_SHA" \
-            --title "Integração de áudio" \
-            --notes "Grava o som de uma janela ou do computador inteiro e o microfone para o Study Helper. Linux: AppImage. Windows: .exe."
+            --title "Study Helper Desktop" \
+            --notes "Captura áudio (janela ou sistema) e sobrepõe a suíte de marcações na tela compartilhada para o Study Helper. Linux: AppImage. Windows: .exe."

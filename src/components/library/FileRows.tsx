@@ -69,10 +69,11 @@ function ReorderButtons({ file, siblings }: { file: FileMeta; siblings?: FileMet
 
 function Where({ file }: { file: FileMeta }) {
   const pathName = usePathName()
+  const label = pathName(file.folderId)
   return (
-    <span className="where">
-      <Icon name="folder" /> {pathName(file.folderId)}
-    </span>
+    <Link className="where" to={paths.folder(file.folderId)} title={label} onClick={event => event.stopPropagation()}>
+      <Icon name="folder" /> {label}
+    </Link>
   )
 }
 
@@ -210,7 +211,14 @@ export function CommandsRow({ file, showWhere, inCourse, siblings }: RowProps & 
         {file.name}
         <FamilyCount file={file} />
         <small>
-          {showWhere && !inCourse ? `${pathName(file.folderId)} · ` : ''}
+          {showWhere && !inCourse && (
+            <>
+              <Link className="ex-where" to={paths.folder(file.folderId)} onClick={event => event.stopPropagation()}>
+                {pathName(file.folderId)}
+              </Link>
+              {' · '}
+            </>
+          )}
           {formatBytes(bytes)}
           {file.tags.length ? ` · ${file.tags.map(tag => `#${tag}`).join(' ')}` : ''}
         </small>
@@ -295,7 +303,7 @@ const KIND_TEXT: Record<ItemKind, string> = { video: 'Vídeo', audio: 'Áudio', 
 const NOTE_TEXT: Record<NoteKind, string> = { ata: 'Ata', aula: 'Aula', explicacao: 'Explicação', leitura: 'Leitura', nota: 'Nota · escrita direto', video: 'Vídeo', audio: 'Áudio', pdf: 'PDF', link: 'Link', texto: 'Texto', tema: 'Tema', arquivo: 'Outro arquivo' }
 const KIND_ICON: Record<ItemKind, IconName> = { video: 'monitor', audio: 'mic', pdf: 'file', link: 'link', texto: 'text', tema: 'bulb', arquivo: 'file', nota: 'note' }
 
-function kindLine(file: FileMeta): string {
+export function kindLine(file: FileMeta): string {
   const media = mediaOf(file)
   if (media !== 'text') {
     const length = mediaLength(file.origin?.durationSeconds)
@@ -305,7 +313,7 @@ function kindLine(file: FileMeta): string {
   return KIND_TEXT[kindOf(file)]
 }
 
-function kindIcon(file: FileMeta): IconName {
+export function kindIcon(file: FileMeta): IconName {
   const media = mediaOf(file)
   return media === 'video' ? 'monitor' : media === 'audio' ? 'mic' : KIND_ICON[kindOf(file)]
 }
@@ -340,7 +348,7 @@ export function DateCell({ at }: { at: string }) {
 }
 
 /** In a narrow space the dates leave the columns for one discreet line under the name (FR-040). */
-function DateLine({ at }: { at: string }) {
+export function DateLine({ at }: { at: string }) {
   const timeZone = useLibraryStore(state => state.index.settings.timezone)
   const { day, time } = dayAndTime(at, timeZone)
   return <span className="ex-dates">{`Atualizado ${day} ${time}`}</span>
@@ -387,7 +395,7 @@ export function SortHead<Column extends string>({ column, label, sort, onSort }:
   )
 }
 
-function Marked({ parts }: { parts: SnippetPart[] }) {
+export function Marked({ parts }: { parts: SnippetPart[] }) {
   return parts.map((part, index) => (part.hit ? <mark key={index}>{part.text}</mark> : <span key={index}>{part.text}</span>))
 }
 
@@ -398,7 +406,7 @@ export function foundText(hit: Pick<SearchHit, 'where' | 'at'>): string {
   return hit.at === null ? 'na transcrição' : `na transcrição · ${clockTime(hit.at)}`
 }
 
-function Snippet({ hit }: { hit: SearchHit }) {
+export function Snippet({ hit }: { hit: SearchHit }) {
   return (
     <div className="ex-snip">
       <span className="ex-at">{foundText(hit)}</span>
@@ -509,7 +517,11 @@ export const FileTableRow = memo(function FileTableRow({ file, hit, onOpen, born
         )}
         <div className="ex-sub">
           <span>{kindText ?? kindLine(file)}</span>
-          {folderName && <span className="ex-where">{folderName}</span>}
+          {folderName && (
+            <Link className="ex-where" to={paths.folder(file.folderId)} onClick={event => event.stopPropagation()}>
+              {folderName}
+            </Link>
+          )}
           {!born && <Born file={file} quiet under={grouped?.under ?? undefined} />}
           {file.mastery !== null && <span>Prova {file.mastery}%</span>}
           {file.tags.map(tag => (

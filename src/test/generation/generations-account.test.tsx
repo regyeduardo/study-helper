@@ -40,7 +40,7 @@ describe('Gerações com os trabalhos da conta', () => {
     expect(screen.getByText('Escrevendo a explicação')).toBeInTheDocument()
     expect(screen.getByText('50%')).toBeInTheDocument()
     const clock = `${String(eta.getHours()).padStart(2, '0')}:${String(eta.getMinutes()).padStart(2, '0')}`
-    expect(screen.getByText(`deve terminar por volta de ${clock}`)).toBeInTheDocument()
+    expect(screen.getByText(`Previsão: ~${clock}`)).toBeInTheDocument()
   })
 
   it('na fila: a posição; parado: o aviso do servidor', () => {
@@ -49,7 +49,7 @@ describe('Gerações com os trabalhos da conta', () => {
     const since = new Date(Date.now() - 10 * 60_000).toISOString()
     act(() => useAccountJobsStore.getState().apply(job({ stalledSince: since })))
     render(<WaitStatus wait={line()!.wait!} />)
-    expect(screen.getByRole('alert')).toHaveTextContent('Nada andou desde')
+    expect(screen.getByRole('alert')).toHaveTextContent('Sem progresso desde')
   })
 
   it('pronta abre a nota que saiu; falha e cancelada', () => {

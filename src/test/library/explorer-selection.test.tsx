@@ -191,10 +191,13 @@ describe('marcar vários na tabela (FR-036)', () => {
     expect(noBar()).toBeNull()
   })
 
-  it('"Apagar" na barra manda todas as marcadas para a Lixeira, e só elas', async () => {
+  it('"Apagar" na barra manda todas as marcadas para a Lixeira após confirmação, e só elas', async () => {
     renderAt('/biblioteca/calc')
     mark(LIMITES, DERIVADAS)
     fireEvent.click(within(bar()).getByRole('button', { name: 'Apagar' }))
+    const overlay = useUiStore.getState().overlay
+    expect(overlay?.kind).toBe('confirm')
+    if (overlay?.kind === 'confirm') await overlay.onConfirm()
     await waitFor(() => expect(shown([LIMITES, DERIVADAS, MONITORIA, CADEIA]).sort()).toEqual([MONITORIA, CADEIA].sort()))
     expect(fileOf('limites').deletedAt).not.toBeNull()
     expect(fileOf('derivadas').deletedAt).not.toBeNull()

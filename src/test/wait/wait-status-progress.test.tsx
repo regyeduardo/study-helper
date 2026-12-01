@@ -25,10 +25,10 @@ describe('WaitStatus (spec 009 — progresso real sem travar)', () => {
     }
     render(<WaitStatus wait={wait} />)
     expect(screen.getByRole('progressbar', { name: 'Escrevendo a nota' })).toBeInTheDocument()
-    expect(screen.getByText(/sem travar: última parte/)).toBeInTheDocument()
+    expect(screen.getByText(/Ativo · atualizado/)).toBeInTheDocument()
   })
 
-  it('mostra "começou" quando lastProgressAt ainda é igual a startedAt', () => {
+  it('mostra "iniciado" quando lastProgressAt ainda é igual a startedAt', () => {
     const startedAt = Date.parse('2026-11-29T15:00:20Z')
     const wait: Wait = {
       what: 'Na fila da conta',
@@ -38,6 +38,6 @@ describe('WaitStatus (spec 009 — progresso real sem travar)', () => {
       normalStepMs: 60_000,
     }
     render(<WaitStatus wait={wait} />)
-    expect(screen.getByText(/sem travar: começou/)).toBeInTheDocument()
+    expect(screen.getByText(/Ativo · iniciado/)).toBeInTheDocument()
   })
 })

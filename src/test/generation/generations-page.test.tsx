@@ -122,7 +122,7 @@ describe('a página', () => {
     expect(tab('Gerando')).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('Gerando: a nota (abre a nota), o que está sendo feito e o andamento; "Cancelar" para a geração', () => {
+  it('Gerando: a nota (abre a nota), o que está sendo feito e o andamento; "Cancelar" pede confirmação antes de parar', async () => {
     const cancel = vi.fn()
     useJobsStore.setState({ cancel })
     setJobs([RUNNING, TRANSCRIBING])
@@ -135,6 +135,10 @@ describe('a página', () => {
     expect(rowOf('Gerando', 'Monitoria de limites')).toHaveTextContent('Transcrição')
     expect(rowOf('Gerando', 'Monitoria de limites')).toHaveTextContent('Transcrevendo a gravação')
     fireEvent.click(within(row).getByRole('button', { name: 'Cancelar' }))
+    expect(cancel).not.toHaveBeenCalled()
+    const confirmOverlay = useUiStore.getState().overlay
+    expect(confirmOverlay?.kind).toBe('confirm')
+    if (confirmOverlay?.kind === 'confirm') await confirmOverlay.onConfirm()
     expect(cancel).toHaveBeenCalledWith('run-aula')
     fireEvent.click(within(row).getByRole('link', { name: /Limites laterais e continuidade/ }))
     expect(where()).toBe(paths.file('limites'))
@@ -160,7 +164,8 @@ describe('a página', () => {
     expect(useUiStore.getState().overlay).toEqual(RETRY)
     expect(useGenerationsStore.getState().items).toEqual([expect.objectContaining({ id: 'fail-exp', state: 'dismissed', error: 'O modelo não respondeu' })])
     expect(useJobsStore.getState().jobs).toEqual([])
-    expect(tab('Falharam')).toHaveTextContent('Falharam0')
+    expect(tab('Falharam')).toHaveTextContent('Falharam1')
+    expect(screen.queryByText('Nenhuma falha')).toBeNull()
     expect(rowOf('Dispensadas', 'Derivadas pela definição')).toHaveTextContent('O modelo não respondeu')
   })
 
@@ -185,7 +190,8 @@ describe('a página', () => {
     fireEvent.click(tab('Falharam'))
     fireEvent.click(within(rowOf('Falharam', 'Derivadas pela definição')).getByRole('button', { name: 'Dispensar' }))
     expect(screen.queryByRole('table', { name: 'Falharam' })).toBeNull()
-    expect(tab('Falharam')).toHaveTextContent('Falharam0')
+    expect(tab('Falharam')).toHaveTextContent('Falharam1')
+    expect(screen.queryByText('Nenhuma falha')).toBeNull()
     const row = rowOf('Dispensadas', 'Derivadas pela definição')
     expect(row).toHaveTextContent('Explicação')
     expect(row).toHaveTextContent('O modelo não respondeu')
@@ -223,7 +229,7 @@ describe('a página', () => {
     expect(where()).toBe(paths.file('derivadas-video'))
   })
 
-  it('um mapa sendo feito: a nota, "Mapa", o andamento e "Cancelar"', () => {
+  it('um mapa sendo feito: a nota, "Mapa", o andamento e "Cancelar" com confirmação', async () => {
     const cancel = vi.fn()
     useJobsStore.setState({ cancel })
     setJobs([MAP_RUNNING])
@@ -232,6 +238,9 @@ describe('a página', () => {
     expect(row).toHaveTextContent('Mapa')
     expect(row).toHaveTextContent('Desenhando o mapa da nota')
     fireEvent.click(within(row).getByRole('button', { name: 'Cancelar' }))
+    const confirmOverlay = useUiStore.getState().overlay
+    expect(confirmOverlay?.kind).toBe('confirm')
+    if (confirmOverlay?.kind === 'confirm') await confirmOverlay.onConfirm()
     expect(cancel).toHaveBeenCalledWith('run-map')
   })
 

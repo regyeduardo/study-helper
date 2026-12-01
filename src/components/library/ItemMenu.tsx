@@ -79,7 +79,7 @@ export function ItemMenu() {
         </button>
         <button className="mi" onClick={act(() => ui.open({ kind: 'settings', tab: 'storage', focusId: folder.id }))}>
           <Icon name="cloud" />
-          Onde fica…
+          Armazenamento…
         </button>
         <button className="mi" onClick={act(() => library.updateFolder(folder.id, { favorite: !folder.favorite }))}>
           <Icon name="star" />
@@ -122,10 +122,19 @@ export function ItemMenu() {
         <div className="sep" />
         <button
           className="mi danger"
-          onClick={act(async () => {
-            await library.trashFolder(folder.id)
-            ui.toast(`"${folder.name}" foi para a lixeira`)
-          })}
+          onClick={act(() =>
+            ui.open({
+              kind: 'confirm',
+              title: `Mandar “${folder.name}” para a lixeira?`,
+              text: 'A pasta e tudo o que estiver dentro dela vão para a Lixeira. Você pode restaurar depois.',
+              ok: 'Mandar para a lixeira',
+              danger: true,
+              onConfirm: async () => {
+                await library.trashFolder(folder.id)
+                ui.toast(`"${folder.name}" foi para a lixeira`)
+              },
+            }),
+          )}
         >
           <Icon name="trash" />
           Mandar para a lixeira
@@ -198,7 +207,7 @@ export function ItemMenu() {
       </button>
       <button className="mi" onClick={act(() => ui.open({ kind: 'settings', tab: 'storage', focusId: file.id }))}>
         <Icon name="cloud" />
-        Onde fica…
+        Armazenamento…
       </button>
       <button className="mi" onClick={act(() => ui.open({ kind: 'rename', target: 'file', id: file.id }))}>
         <Icon name="pen" />
@@ -237,7 +246,16 @@ export function ItemMenu() {
             if (!media) return void unheld(`Apagando "${file.name}"…`, () => library.trashFiles([file.id], { media }), { done, failed: `Não deu para apagar "${file.name}"` })
             if (await working(`Apagando "${file.name}"…`, () => library.trashFiles([file.id], { media }), { message: 'Apagando a nota e a mídia' })) ui.toast(done)
           }
-          if (!library.hasMedia(file.id)) return trash(false)
+          if (!library.hasMedia(file.id)) {
+            return ui.open({
+              kind: 'confirm',
+              title: `Mandar “${file.name}” para a lixeira?`,
+              text: 'Você pode restaurar este item depois na Lixeira.',
+              ok: 'Mandar para a lixeira',
+              danger: true,
+              onConfirm: () => trash(false),
+            })
+          }
           ui.open(mediaChoice(file, trash))
         })}
       >

@@ -17,8 +17,8 @@ describe('integration download', () => {
     expect(integrationOsOf(WINDOWS)).toBe('windows')
     expect(integrationOsOf(MAC)).toBeNull()
     expect(integrationOsOf(ANDROID)).toBeNull()
-    expect(INTEGRATION_DOWNLOADS.linux).toMatch(/releases\/download\/desktop-latest\/study-helper-audio-x86_64\.AppImage$/)
-    expect(INTEGRATION_DOWNLOADS.windows).toMatch(/releases\/download\/desktop-latest\/study-helper-audio\.exe$/)
+    expect(INTEGRATION_DOWNLOADS.linux).toMatch(/releases\/download\/desktop-latest\/study-helper-x86_64\.AppImage$/)
+    expect(INTEGRATION_DOWNLOADS.windows).toMatch(/releases\/download\/desktop-latest\/study-helper\.exe$/)
   })
 })
 

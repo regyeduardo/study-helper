@@ -1,6 +1,6 @@
 // Início: só as últimas coisas feitas, em uma lista por dia (Hoje, Ontem, Esta semana, Antes).
 import { useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 
 import type { FileMeta } from '@/types/domain'
 import { Icon, type IconName } from '@/components/ui/Icon'
@@ -70,8 +70,8 @@ export function HomeRecent() {
                   const place = pathName(file.folderId)
                   const at = doneAt(file)
                   return (
-                    <li key={file.id}>
-                      <button className="hr-row" onClick={() => (isNote(file) ? openFile(file) : navigate(paths.entry(file.id)))}>
+                    <li key={file.id} className="hr-row">
+                      <button type="button" className="hr-open" onClick={() => (isNote(file) ? openFile(file) : navigate(paths.entry(file.id)))}>
                         <span className={`hr-ic ${kind.tone}`}>
                           <Icon name={kind.icon} />
                         </span>
@@ -82,9 +82,6 @@ export function HomeRecent() {
                           </span>
                           <span className="hr-sub">
                             <span>{kind.label}</span>
-                            <span className="hr-where" title={place}>
-                              {place}
-                            </span>
                             {from && (
                               <span className="hr-from" title={from.name}>
                                 {`de: ${from.name}`}
@@ -92,10 +89,14 @@ export function HomeRecent() {
                             )}
                           </span>
                         </span>
-                        <time className="hr-time" dateTime={new Date(at).toISOString()}>
-                          {whenLabel(at, now, timeZone)}
-                        </time>
                       </button>
+                      <Link className="hr-where" to={paths.folder(file.folderId)} title={place}>
+                        <Icon name="folder" />
+                        <span>{place}</span>
+                      </Link>
+                      <time className="hr-time" dateTime={new Date(at).toISOString()}>
+                        {whenLabel(at, now, timeZone)}
+                      </time>
                     </li>
                   )
                 })}

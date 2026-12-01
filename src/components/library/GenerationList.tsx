@@ -110,7 +110,19 @@ function Actions({ item, file }: { item: Generation; file: FileMeta | undefined 
   if (item.state === 'running') {
     // a plain task of the app (saving, moving) has nothing to cancel
     return item.kind === 'sync' ? null : (
-      <button className="btn quiet danger" onClick={() => cancel(item.id)}>
+      <button
+        className="btn quiet danger"
+        onClick={() =>
+          useUiStore.getState().open({
+            kind: 'confirm',
+            title: 'Cancelar esta geração?',
+            text: `O andamento de “${file?.name ?? item.title}” será interrompido.`,
+            ok: 'Cancelar geração',
+            danger: true,
+            onConfirm: () => cancel(item.id),
+          })
+        }
+      >
         Cancelar
       </button>
     )
@@ -252,14 +264,21 @@ export function GenerationList() {
       </div>
       <div className="libbody gen">
         <div className="seg gen-tabs" role="group" aria-label="Gerações">
-          {TABS.map(([state, label, address]) => (
-            <button key={state} aria-pressed={tab === state} onClick={() => setParams(state === 'running' ? {} : { aba: address }, { replace: true })}>
-              {label}
-              <b>{items.filter(item => item.state === state).length}</b>
-            </button>
-          ))}
+          {TABS.map(([state, label, address]) => {
+            const total = state === 'failed' ? failed.length + dismissed.length : items.filter(item => item.state === state).length
+            return (
+              <button key={state} aria-pressed={tab === state} onClick={() => setParams(state === 'running' ? {} : { aba: address }, { replace: true })}>
+                {label}
+                <b>{total}</b>
+              </button>
+            )
+          })}
         </div>
-        {shown.length ? <Table state={tab} label={TABS.find(([state]) => state === tab)![1]} items={shown} /> : <Empty state={tab} />}
+        {shown.length > 0 ? (
+          <Table state={tab} label={TABS.find(([state]) => state === tab)![1]} items={shown} />
+        ) : (
+          !(tab === 'failed' && dismissed.length > 0) && <Empty state={tab} />
+        )}
         {/* as in the chosen drawing: what failed stays in sight under what is generating */}
         {tab === 'running' && failed.length > 0 && (
           <section className="gen-failed">

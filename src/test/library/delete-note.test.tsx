@@ -33,6 +33,7 @@ function memoryRepository() {
       if (content !== undefined) contents.set(sidecar.meta.id, content)
       return sidecar
     },
+    saveFolder: async () => undefined,
     saveIndex: async () => undefined,
     fileSizes: async () => ({}),
     removeSource,
@@ -167,9 +168,11 @@ describe('deleting a note that has media', () => {
 })
 
 describe('deleting a note without media', () => {
-  it('goes straight to the trash, with no question', async () => {
+  it('asks confirmation before sending to trash', async () => {
     const id = await note('Pauta')
     renderMenu(id)
+    const dialog = await screen.findByRole('alertdialog', { name: 'Mandar “Pauta” para a lixeira?' })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Mandar para a lixeira' }))
     await waitFor(() => expect(fileOf(id).deletedAt).toBeTruthy())
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
     expect(useUiStore.getState().overlay).toBeNull()
@@ -178,11 +181,21 @@ describe('deleting a note without media', () => {
 })
 
 describe('deleting the note that is open', () => {
-  it('without media, leaves the deleted note and goes to the library', async () => {
+  it('without media, leaves the deleted note and goes to the library when at root', async () => {
     const id = await note('Pauta')
     renderMenu(id, paths.file(id), true)
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Mandar para a lixeira' }))
     await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent(paths.library))
     expect(fileOf(id).deletedAt).toBeTruthy()
+  })
+
+  it('returns to the note folder instead of Biblioteca when the deleted note was inside a folder', async () => {
+    const pasta = await useLibraryStore.getState().createFolder({ name: 'Direito' })
+    const created = await useLibraryStore.getState().createFile({ name: 'Aula 1', type: 'reading', folderId: pasta.id }, 'texto')
+    renderMenu(created.id, paths.file(created.id), true)
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Mandar para a lixeira' }))
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent(paths.folder(pasta.id)))
+    expect(fileOf(created.id).deletedAt).toBeTruthy()
   })
 
   it('with media, after the choice, goes to the library', async () => {
