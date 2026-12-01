@@ -42,7 +42,52 @@ var (
 	plotQPT        = regexp.MustCompile(`(?i)^\s*(?:o\s+que|quem|por\s+que|como|onde|quando)\s+(?:ele|ela|eles|elas|a\s+pessoa|o\s+casal|o\s+homem|a\s+mulher|o\s+menino|a\s+menina)\b`)
 	plotQEN        = regexp.MustCompile(`(?i)^\s*(?:what|who|why|how|where|when)\s+(?:does|did|is|was|do|were|will|would|can|could)\s+(?:he|she|they|the\s+person|the\s+man|the\s+woman)\b`)
 	bareGapQ       = regexp.MustCompile(`(?i)^(?:complete(?:\s+(?:a\s+frase|o\s+espa[çc]o|a\s+lacuna|the\s+sentence|the\s+blank))?|preencha(?:\s+(?:a\s+lacuna|o\s+espa[çc]o))?|fill\s+in(?:\s+the\s+blank)?|escolha(?:\s+a\s+palavra\s+certa)?)[:.\s]*$`)
+	quotedExtract  = regexp.MustCompile(`"([^"]+)"|“([^”]+)”|‘([^’]+)’|(?:^|[\s(\[—–:,;])'([^']+)'`)
+	meaningAskRe   = regexp.MustCompile(`(?i)\b(?:mean|means|meaning|definition|significa|quer\s+dizer|sentido|quiere\s+decir|signifie|bedeutet)\b`)
 )
+
+func quotedPhrases(s string) []string {
+	matches := quotedExtract.FindAllStringSubmatch(s, -1)
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		for _, g := range m[1:] {
+			if g != "" {
+				out = append(out, g)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// TautologicalTargetOptions returns true when an "mc" card's right option in optsEn
+// literally repeats the quoted word/phrase being asked about in qEn
+// (e.g. qEn: "What does 'both of us' mean?" with optsEn[a] = "both of us").
+func TautologicalTargetOptions(card Card) bool {
+	if card.Type != "mc" || len(card.OptsEn) == 0 || strings.TrimSpace(card.QEn) == "" {
+		return false
+	}
+	a, ok := index(card.A)
+	if !ok || a < 0 || a >= len(card.OptsEn) {
+		return false
+	}
+	right := Clean(card.OptsEn[a])
+	if right == "" {
+		return false
+	}
+	for _, q := range quotedPhrases(card.QEn) {
+		if Clean(q) == right {
+			return true
+		}
+	}
+	if meaningAskRe.MatchString(card.QEn) {
+		qClean := " " + Clean(card.QEn) + " "
+		if strings.Contains(qClean, " "+right+" ") && len(strings.Fields(right)) >= 2 {
+			return true
+		}
+	}
+	return false
+}
 
 // GapAmbiguityProblem flags short "gap" cards (<= 4 words) that give only a bare prompt
 // ("Complete:" or "Complete: ___ is talking.") with no Portuguese meaning or disambiguating context.
@@ -359,6 +404,9 @@ func checkCard(card Card, groups [][]string) []string {
 		if len(card.OptsEn) > 0 && len(card.OptsEn) != len(card.Opts) {
 			bad("optsEn must have one option per opts")
 		}
+		if TautologicalTargetOptions(card) {
+			bad("optsEn right option repeats the exact term asked in qEn (use a target-language paraphrase/definition in optsEn, or omit optsEn)")
+		}
 		if a, ok := index(card.A); !ok || a < 0 || a >= len(card.Opts) {
 			bad("a must be the index of the right option (0 to %d)", len(card.Opts)-1)
 		}
@@ -577,15 +625,24 @@ func Repair(c *Content, base map[string][]string) []string {
 		it := c.Items.ByID[id]
 		for n := range it.Test {
 			fixBlanks(&it.Test[n])
+			if TautologicalTargetOptions(it.Test[n]) {
+				it.Test[n].OptsEn = nil
+			}
 			it.Test[n].ID = fmt.Sprintf("%s__%d", id, n+1)
 		}
 		c.Items.ByID[id] = it
 	}
 	for n := range c.Practice {
 		fixBlanks(&c.Practice[n])
+		if TautologicalTargetOptions(c.Practice[n]) {
+			c.Practice[n].OptsEn = nil
+		}
 	}
 	for n := range c.Context {
 		fixBlanks(&c.Context[n])
+		if TautologicalTargetOptions(c.Context[n]) {
+			c.Context[n].OptsEn = nil
+		}
 	}
 	// If the AI placed a Day & Park comprehension card inside practice, move it to context (stage 4).
 	if len(c.Practice) > 0 {

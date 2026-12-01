@@ -55,6 +55,9 @@ func TextOut(db *sql.DB, user, code, id string) (Text, Status, error) {
 		if err := json.Unmarshal([]byte(data), &card); err != nil {
 			return out, Status{}, err
 		}
+		if TautologicalTargetOptions(card) {
+			card.OptsEn = nil
+		}
 		if part == "context" {
 			card.Stage = StageContext
 		} else if TextContextProblem(card) != "" {

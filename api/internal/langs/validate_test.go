@@ -354,3 +354,42 @@ func TestValidateAndRepairRejectAmbiguousShortBareGapAndDedupeHeading(t *testing
 		t.Fatalf("expected duplicate gap text stripped from q, got %q", dup.Q)
 	}
 }
+
+func TestValidateAndRepairRejectTautologicalOptsEn(t *testing.T) {
+	// Exact bug reported by user: "In the phrase 'Baby, when both of us are losing', what does 'both of us' mean?" -> right option in optsEn is literally "both of us".
+	taut := Card{
+		ID:     "taut_mc",
+		Type:   "mc",
+		Skill:  "read",
+		Q:      "Na frase 'Baby, when both of us are losing', o que significa 'both of us'?",
+		QEn:    "In the phrase 'Baby, when both of us are losing', what does 'both of us' mean?",
+		Opts:   []string{"todos nós", "cada um", "nenhum de nós", "um de nós", "nós dois"},
+		OptsEn: []string{"all of us", "each one", "none of us", "one of us", "both of us"},
+		A:      json.RawMessage("4"),
+		Covers: []string{"walk"},
+	}
+	if !TautologicalTargetOptions(taut) {
+		t.Fatal("expected TautologicalTargetOptions to catch 'both of us' repeating term in qEn")
+	}
+	c := loadOK(t)
+	c.Practice = append(c.Practice, taut)
+	if problems := Validate(c, nil); !strings.Contains(strings.Join(problems, "\n"), "taut_mc") {
+		t.Fatalf("expected Validate to flag tautological optsEn, got %v", problems)
+	}
+	// Repair strips the broken optsEn while preserving the valid Portuguese card.
+	Repair(&c, nil)
+	if problems := Validate(c, nil); len(problems) != 0 {
+		t.Fatalf("expected valid after Repair stripped tautological optsEn: %v", problems)
+	}
+	fixed := card(&c, "taut_mc")
+	if fixed == nil || len(fixed.OptsEn) != 0 {
+		t.Fatalf("expected taut_mc kept with optsEn stripped, got %+v", fixed)
+	}
+
+	// Genuine paraphrase in optsEn MUST pass.
+	good := taut
+	good.OptsEn = []string{"every single person here", "each person separately", "neither of the two", "only one person", "the two of us together"}
+	if TautologicalTargetOptions(good) {
+		t.Fatal("genuine paraphrase in optsEn should not be flagged as tautological")
+	}
+}

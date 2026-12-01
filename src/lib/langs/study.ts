@@ -1,6 +1,6 @@
 import type { Card, Item, LanguageText } from '@/controllers/langs.controller'
 import { isDue, type Schedule } from '@/lib/langs/fsrs'
-import { textContextProblem } from '@/lib/langs/generate/validate'
+import { tautologicalTargetOptions, textContextProblem } from '@/lib/langs/generate/validate'
 import { newSlot, type Slot } from '@/lib/langs/listen'
 import { cardStage, itemStage, type StageSlug, stageSlug } from '@/lib/langs/stage'
 
@@ -300,7 +300,7 @@ export function currentOf(state: StudyState, text: LanguageText): Current {
  * - Silently drops back to Portuguese after 2 consecutive target-language errors until 2 right.
  */
 export function langOf(card: Card, state: StudyState, knowledge: Knowledge, ownerItemId?: string): PromptLang {
-  if (!card.qEn || state.ptMode) return 'native'
+  if (!card.qEn || state.ptMode || tautologicalTargetOptions(card)) return 'native'
   const needs = card.needs ?? []
   if (needs.length > 0) {
     return needs.every(id => proven(state, knowledge, id)) ? 'target' : 'native'

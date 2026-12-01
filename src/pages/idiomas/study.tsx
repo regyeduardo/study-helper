@@ -73,7 +73,8 @@ const AREA: Record<string, string> = {
 
 function kicker(now: Extract<Current, { kind: 'card' }>, text: LanguageText, lang: 'native' | 'target'): string {
   const part = STAGE_META[now.stage].label
-  const area = now.card.covers?.length ? AREA[(text.items[now.card.covers[0]] ?? text.needed?.[now.card.covers[0]])?.area ?? ''] : undefined
+  const rawArea = now.card.covers?.length ? AREA[(text.items[now.card.covers[0]] ?? text.needed?.[now.card.covers[0]])?.area ?? ''] : undefined
+  const area = rawArea && rawArea !== part ? rawArea : undefined
   const extra = now.review ? 'revisão' : now.again ? 'de novo' : undefined
   return [part, extra, SKILL[now.card.skill] ?? 'Ler', area, now.leech ? 'revisão reforçada' : undefined, lang === 'target' ? text.language.toUpperCase() : undefined]
     .filter(Boolean)

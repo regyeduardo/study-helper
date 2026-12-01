@@ -1,4 +1,5 @@
 import type { Card, LanguageText } from '@/controllers/langs.controller'
+import { tautologicalTargetOptions } from '@/lib/langs/generate/validate'
 import { diff, type DiffWord, exact, same } from '@/lib/langs/grade'
 
 /**
@@ -66,9 +67,9 @@ export function spoken(card: Card, slot: Slot): string[] {
   return ([] as string[]).concat(card.say ?? []).filter(Boolean)
 }
 
-/** The options of a choice card in the language of the question (FR-024): target-language options when active. */
+/** The options of a choice card in the language of the question (FR-024): target-language options when active and non-tautological. */
 function optionsOf(card: Card, lang: 'native' | 'target'): string[] {
-  return lang === 'target' && card.optsEn?.length === card.opts?.length ? card.optsEn! : (card.opts ?? [])
+  return lang === 'target' && card.optsEn?.length === card.opts?.length && !tautologicalTargetOptions(card) ? card.optsEn! : (card.opts ?? [])
 }
 
 const TRUE_FALSE = { native: ['Verdadeiro', 'Falso'], target: ['True', 'False'] }

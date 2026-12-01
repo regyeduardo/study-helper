@@ -48,6 +48,37 @@ const PLOT_Q_PT = /^\s*(?:o\s+que|quem|por\s+que|como|onde|quando)\s+(?:ele|ela|
 const PLOT_Q_EN = /^\s*(?:what|who|why|how|where|when)\s+(?:does|did|is|was|do|were|will|would|can|could)\s+(?:he|she|they|the\s+person|the\s+man|the\s+woman)\b/i
 const BARE_GAP_Q =
   /^(?:complete(?:\s+(?:a\s+frase|o\s+espa[çc]o|a\s+lacuna|the\s+sentence|the\s+blank))?|preencha(?:\s+(?:a\s+lacuna|o\s+espa[çc]o))?|fill\s+in(?:\s+the\s+blank)?|escolha(?:\s+a\s+palavra\s+certa)?)[:.\s]*$/i
+const QUOTED_EXTRACT = /"([^"]+)"|“([^”]+)”|‘([^’]+)’|(?:^|[\s(\[—–:,;])'([^']+)'/g
+const MEANING_ASK = /\b(?:mean|means|meaning|definition|significa|quer\s+dizer|sentido|quiere\s+decir|signifie|bedeutet)\b/i
+
+function quotedPhrases(s: string): string[] {
+  const out: string[] = []
+  for (const m of s.matchAll(QUOTED_EXTRACT)) {
+    const picked = m[1] || m[2] || m[3] || m[4]
+    if (picked) out.push(picked)
+  }
+  return out
+}
+
+/**
+ * True when an "mc" card's right option in optsEn literally repeats the term being asked about in qEn
+ * (e.g. qEn: "What does 'both of us' mean?" with optsEn[a] = "both of us").
+ */
+export function tautologicalTargetOptions(card: Pick<Card, 'type' | 'qEn' | 'optsEn' | 'a'>): boolean {
+  if (card.type !== 'mc' || !card.optsEn?.length || !(card.qEn ?? '').trim()) return false
+  const a = index(card.a)
+  if (a === null || a < 0 || a >= card.optsEn.length) return false
+  const right = clean(card.optsEn[a] ?? '')
+  if (!right) return false
+  for (const quoted of quotedPhrases(card.qEn!)) {
+    if (clean(quoted) === right) return true
+  }
+  if (MEANING_ASK.test(card.qEn!)) {
+    const qClean = ` ${clean(card.qEn!)} `
+    if (qClean.includes(` ${right} `) && right.split(' ').length >= 2) return true
+  }
+  return false
+}
 
 export function stripDuplicateGapText(q: string, text: string): string {
   const cleanQ = (q ?? '').trim()
@@ -205,6 +236,7 @@ export function checkCard(card: Card, groups: string[][]): string[] {
     const opts = card.opts ?? []
     if (opts.length !== OPTIONS) bad(`${OPTIONS} options needed in ${card.type} (it has ${opts.length})`)
     if (card.optsEn?.length && card.optsEn.length !== opts.length) bad('optsEn must have one option per opts')
+    if (tautologicalTargetOptions(card)) bad('optsEn right option repeats the exact term asked in qEn (use a target-language paraphrase/definition in optsEn, or omit optsEn)')
     const a = index(card.a)
     if (a === null || a < 0 || a >= opts.length) bad(`a must be the index of the right option (0 to ${opts.length - 1})`)
     for (let i = 0; i < opts.length; i++) {
@@ -498,10 +530,14 @@ export function repair(c: Content, base: Base = {}): string[] {
     item.test = item.test ?? []
     item.test.forEach((card, n) => {
       fixBlanks(card)
+      if (tautologicalTargetOptions(card)) delete card.optsEn
       card.id = `${id}__${n + 1}`
     })
   }
-  for (const card of [...c.practice, ...c.context]) fixBlanks(card)
+  for (const card of [...c.practice, ...c.context]) {
+    fixBlanks(card)
+    if (tautologicalTargetOptions(card)) delete card.optsEn
+  }
   if (c.practice.length) {
     const keptPractice: Card[] = []
     for (const card of c.practice) {

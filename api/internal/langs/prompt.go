@@ -29,12 +29,12 @@ STRICT TARGET LANGUAGE LOCK:
 - The studied language is %s (code "%s"). Every target-language field ("label", "say", "text", "answer", "tokens", "target", "accept", "word", "pair", "qEn", "optsEn", and the target side of "ex"/"match") MUST be strictly in %s — NEVER in English (unless %s IS English) and NEVER in Portuguese.
 - Note: "qEn" and "optsEn" are legacy JSON key names that ALWAYS mean the studied language (%s), NOT English!
 - All explanations, meanings and Portuguese questions ("q", "meaning", "expl", "facets", "opts" when translating to PT) are in Brazilian Portuguese.
-- ALWAYS include "qEn" (the same question written naturally in %s) and, when options are in Portuguese or target-language equivalents make sense, include "optsEn" (same 5 options in %s, same answer index "a") so the app can progressively challenge the learner in %s across reading, listening, writing and speaking!
+- ALWAYS include "qEn" (the same question written naturally in %s). Include "optsEn" (same 5 options in %s, same answer index "a") ONLY when the target-language options are real definitions/paraphrases or distinct expressions — NEVER translate Portuguese meaning options back into the exact word/phrase asked in "qEn" (e.g. NEVER "What does 'both of us' mean?" with answer "both of us"!). For meaning questions, write paraphrases in "optsEn" without repeating the asked term (e.g. "the two of us together"), OR omit "optsEn".
 
 THE PIECE:
 %s
 
-`, languageName, code, n, of, languageName, languageName, code, languageName, languageName, languageName, languageName, languageName, languageName, strings.Join(piece, "\n"))
+`, languageName, code, n, of, languageName, languageName, code, languageName, languageName, languageName, languageName, languageName, strings.Join(piece, "\n"))
 	if len(ready) > 0 {
 		b.WriteString("READY ITEMS (already written and shared; id | label | kind). When this piece uses one, put its id in \"reuse\" and do NOT write it in \"items\"; \"needs\" and \"covers\" may point to it:\n")
 		for _, item := range ready {
@@ -135,6 +135,7 @@ RULES:
 - Cover EVERYTHING worth learning in the piece (Stage 1 vocabulary, Stage 2 grammar/structures/phonology/register, Stage 3 phrasal verbs/collocations/idioms/senses/pragmatics) without skipping important terms.
 - In "gap" and "dictation_gap", the sentence with the blank goes ONLY in "text" with exactly "___" for each blank — NEVER repeat the blanked sentence inside "q" or "qEn".
 - UNIQUE ANSWER RULE FOR "gap" (CRITICAL): Every "gap" card MUST have ONLY ONE grammatically AND semantically valid option among the 5 choices. NEVER write a bare "q": "Complete:" with a vague sentence where multiple options fit (e.g. NEVER text: "___ is talking." with Everybody / Nobody / Somebody — 3 options would all be right!). ALWAYS either: (a) state the intended Portuguese meaning/constraint in "q" (e.g. q: "Complete \"Ninguém está falando\":", qEn: "Complete to mean zero people are talking:") OR (b) write a self-contained sentence in "text" whose own semantic context forces ONLY ONE option (e.g. text: "The room is completely silent — ___ is talking."). For "dictation_gap", "q" asks "Ouça e complete:".
+- NO TAUTOLOGICAL OPTIONS: In "mc" cards, NEVER let the right option in "optsEn" (or "opts") repeat verbatim the word or phrase whose meaning is being asked in "qEn" (or "q") — e.g. NEVER ask "What does 'both of us' mean?" with "both of us" as an option. Use genuine target-language paraphrases/definitions in "optsEn", or omit "optsEn".
 - Every choice card (mc, gap, listen_mc, odd) has exactly 5 options, with HARD distractors: same class and same field of meaning, near synonyms that do not fit that context, false cognates, look-alike forms (want/won't, used to/get used to, quit/quite/quiet), typical mistakes of Brazilians and, in translations, almost-right translations that change the meaning. Never an absurd option. Vary the right index "a".
 - Options never bring two equivalent forms ("won't" and "will not"), unless the form itself is the subject: then the question says which form it wants and the card has "formIsTopic": true.
 - Teach the language, never analyse the text as a work: never ask about rhyme, verse, chorus, stanza, meter, the author's intention, literary figures or the structure of the song or poem.

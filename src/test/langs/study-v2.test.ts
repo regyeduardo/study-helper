@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { Card, LanguageText } from '@/controllers/langs.controller'
-import { fixBlanks, gapAmbiguityProblem, stripDuplicateGapText, textContextProblem } from '@/lib/langs/generate/validate'
+import { fixBlanks, gapAmbiguityProblem, stripDuplicateGapText, tautologicalTargetOptions, textContextProblem } from '@/lib/langs/generate/validate'
 import { answer, currentOf, goTo, type Knowledge, langOf, partLeft, PARTS, prune, SHOWN, startStudy, type StudyState, taught } from '@/lib/langs/study'
 import { cardStage, stageOf, stageSlug } from '@/lib/langs/stage'
 
@@ -190,5 +190,34 @@ describe('Idiomas v2 — 4 etapas, speak habilitado e idioma-alvo progressivo', 
     const dup: Card = { ...clear, q: 'Complete "Ninguém está falando": ___ is talking.' }
     fixBlanks(dup)
     expect(dup.q).toBe('Complete "Ninguém está falando":')
+  })
+
+  it('bloqueia optsEn tautológico (ex.: perguntar o que "both of us" significa e responder "both of us") e recua para português', () => {
+    const tautCard: Card = {
+      id: 'taut_both',
+      type: 'mc',
+      skill: 'read',
+      q: "O que significa 'both of us'?",
+      qEn: "In the phrase 'Baby, when both of us are losing', what does 'both of us' mean?",
+      opts: ['todos nós', 'cada um', 'nenhum de nós', 'um de nós', 'nós dois'],
+      optsEn: ['all of us', 'each one', 'none of us', 'one of us', 'both of us'],
+      a: 4,
+      covers: ['rain'],
+    }
+    expect(tautologicalTargetOptions(tautCard)).toBe(true)
+
+    const t = makeText()
+    const state = startStudy(t, {}, NOW, none)
+    const knownBase: Knowledge = { rain: { recognize: 'learning', due: false } }
+    // Even with mastery, langOf refuses target mode on a tautological card so it displays the valid PT options.
+    expect(langOf(tautCard, state, knownBase)).toBe('native')
+
+    // Paraphrase in optsEn is accepted and activates target mode normally.
+    const goodCard: Card = {
+      ...tautCard,
+      optsEn: ['every single person', 'each person alone', 'neither of the two', 'only one person', 'the two of us together'],
+    }
+    expect(tautologicalTargetOptions(goodCard)).toBe(false)
+    expect(langOf(goodCard, state, knownBase)).toBe('target')
   })
 })
