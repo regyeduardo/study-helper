@@ -20,23 +20,36 @@ type Frame struct {
 	Text  string  `json:"text"`
 }
 
+// ScreenSummaryItem is one deduplicated screen-reading entry persisted on a media note
+// (produced by local OCR and/or batched vision) and reused across Transcrição, Chat, and Notas filhas.
+type ScreenSummaryItem struct {
+	At     float64 `json:"at"`
+	End    float64 `json:"end"`
+	Tela   string  `json:"tela,omitempty"`
+	Resumo string  `json:"resumo,omitempty"`
+	Text   string  `json:"text"`
+	Source string  `json:"source,omitempty"` // "ocr" | "vision"
+}
+
 // Recording is the transcription as the note keeps it (`recording` in the part `transcript`).
 type Recording struct {
-	Blocks      []Block         `json:"blocks"`
-	Speakers    []Speaker       `json:"speakers"`
-	Marks       json.RawMessage `json:"marks,omitempty"`
-	Warning     string          `json:"warning,omitempty"`
-	Frames      []Frame         `json:"frames,omitempty"`
-	ScreenTerms []string        `json:"screenTerms,omitempty"`
-	ScreenIndex json.RawMessage `json:"screenIndex,omitempty"`
-	Heard       json.RawMessage `json:"heard,omitempty"`
+	Blocks        []Block             `json:"blocks"`
+	Speakers      []Speaker           `json:"speakers"`
+	Marks         json.RawMessage     `json:"marks,omitempty"`
+	Warning       string              `json:"warning,omitempty"`
+	Frames        []Frame             `json:"frames,omitempty"`
+	ScreenTerms   []string            `json:"screenTerms,omitempty"`
+	ScreenSummary []ScreenSummaryItem `json:"screenSummary,omitempty"`
+	ScreenVision  bool                `json:"screenVision,omitempty"`
+	ScreenIndex   json.RawMessage     `json:"screenIndex,omitempty"`
+	Heard         json.RawMessage     `json:"heard,omitempty"`
 }
 
 // Chat asks the AI once (the "Título" model of the account): what the person sees, and the instruction.
 type Chat func(ctx context.Context, user, system string) (string, error)
 
 const (
-	chunkChars      = 12000
+	chunkChars      = 24000
 	pieceChars      = 4000
 	titleMax        = 80
 	heardWordsMax   = 6

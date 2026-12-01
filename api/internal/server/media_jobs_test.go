@@ -83,8 +83,9 @@ func heardWriter(t *testing.T, answers map[string]string) (*httptest.Server, *he
 			calls.mu.Lock()
 			calls.texts = append(calls.texts, system)
 			calls.mu.Unlock()
+			userText, _ := user.(string)
 			for piece, reply := range answers {
-				if strings.Contains(system, piece) {
+				if strings.Contains(system, piece) || strings.Contains(userText, piece) {
 					answer(reply)
 					return
 				}
@@ -419,9 +420,8 @@ func TestTheAtaOfTranscricaoMaisVideoIsTranscribedFirstInGo(t *testing.T) {
 func TestTheAtaWithoutAChoiceOfAWriterThatDoesNotHearIsWrittenFromTheTranscriptionInGo(t *testing.T) {
 	h := newHarness(t)
 	ana, anaID, calls, chromium := heardAccount(t, h, "or::surdo", map[string]string{
-		"Você prepara o CONTEXTO de uma reunião":          `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`,
-		"Você monta a LINHA DO TEMPO INTERNA":             `{"assuntos": [{"assunto": "Orçamento", "estado_final": "fecha na sexta"}]}`,
-		"Você escreve, em português do Brasil, uma parte": "# Orçamento da sexta\n\n- O orçamento fecha na sexta [▸ 00:03]",
+		"ETAPA 1 — CONTEXTO, GLOSSÁRIO E ESTADO FINAL": `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": [], "assuntos": [{"assunto": "Orçamento", "estado_final": "fecha na sexta"}]}`,
+		"ETAPA 2 — REDAÇÃO DA ATA":                     "# Orçamento da sexta\n\n- O orçamento fecha na sexta [▸ 00:03]",
 	})
 	heardVideoNote(t, h, anaID, true, "Fica para sexta.")
 	job := heardJob(t, h, ana, "generateAta", "v1", []string{"resumo"}, nil, map[string]any{}, "home", "")

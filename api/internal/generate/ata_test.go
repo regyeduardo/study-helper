@@ -67,10 +67,10 @@ func meeting() transcribe.Recording {
 func TestTheAtaIsWrittenByPartsWithTheTasksProvedBySpeech(t *testing.T) {
 	ai := &fakeAta{asked: map[string]string{}, answer: func(system, user string) string {
 		switch {
-		case strings.HasPrefix(system, AtaPrompt("ENTENDER")[:40]):
-			return `{"assunto": "Orçamento", "contexto": "Revisão do orçamento.", "pessoas": [{"nome": "Natália", "papel": "financeiro"}], "glossario": []}`
-		case strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:40]):
-			return `{"assuntos": [{"assunto": "Planilha", "estado_final": "Natália atualiza até sexta", "importancia": "alta"}]}`
+		case system == ataSharedSystem && strings.Contains(user, "ETAPA 1"):
+			return `{"assunto": "Orçamento", "contexto": "Revisão do orçamento.", "pessoas": [{"nome": "Natália", "papel": "financeiro"}], "glossario": [], "assuntos": [{"assunto": "Planilha", "estado_final": "Natália atualiza até sexta", "importancia": "alta"}]}`
+		case system == ataSharedSystem && strings.Contains(user, "ETAPA 2"):
+			return "# Orçamento\n\n## Pontos\n\n- Natalia atualiza a planilha [▸ 0:15]"
 		case strings.HasPrefix(system, AtaPrompt("CANDIDATAS")[:40]):
 			return `{"tarefas": [{"minuto": "00:10", "o_que": "Atualizar a planilha", "pedida_por": "Participante 1", "dono": "Natália", "prazo": "sexta", "situacao": "aceita", "citacao": "atualiza a planilha do orçamento até sexta"}]}`
 		case strings.HasPrefix(system, AtaPrompt("JUNTAR")[:40]):
@@ -85,8 +85,6 @@ func TestTheAtaIsWrittenByPartsWithTheTasksProvedBySpeech(t *testing.T) {
 			return `{"titulo": "Orçamento do trimestre", "contexto": ["Revisão do orçamento."], "glossario": []}`
 		case strings.HasPrefix(system, AtaPrompt("PENDENCIAS")[:40]):
 			return `{"sem_dono": []}`
-		case strings.HasPrefix(system, AtaPrompt("BASE")[:40]):
-			return "# Orçamento\n\n## Pontos\n\n- Natalia atualiza a planilha [▸ 0:15]"
 		}
 		return "{}"
 	}}
@@ -121,9 +119,9 @@ func TestAnAtaModelIsOneDocumentInItsSkeleton(t *testing.T) {
 	}
 	ai := &fakeAta{asked: map[string]string{}, answer: func(system, user string) string {
 		switch {
-		case strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:40]):
-			return `{"assuntos": []}`
-		case strings.HasPrefix(system, AtaPrompt("ABERTURA_MODELO")[:40]):
+		case system == ataSharedSystem && strings.Contains(user, "ETAPA 1"):
+			return `{"assunto": "Orçamento", "assuntos": []}`
+		case system == ataSharedSystem && strings.Contains(user, "ETAPA 2"):
 			return "<think>x</think>```markdown\n# Reunião do orçamento\n\n- Planilha [▸ 00:15](#t=15)\n```"
 		}
 		return "{}"
@@ -256,18 +254,14 @@ func TestCitedMinuteCapturesThreeDigitTimestamps(t *testing.T) {
 func TestUnderstandMeetingEstadoFinalReliable(t *testing.T) {
 	m := MeetingMaterial(meeting(), time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC), nil, "")
 
-	t.Run("uses JSON true, low temperature, SharedPrefix and accepts partial keys", func(t *testing.T) {
+	t.Run("uses 1 unified call with JSON true, low temperature, medium reasoning, SharedPrefix and accepts partial keys", func(t *testing.T) {
 		var finalOpts TextOptions
 		finalCalls := 0
 		ai := &fakeAta{answerE: func(pass, system, user string, opts TextOptions) (string, error) {
-			if strings.HasPrefix(system, AtaPrompt("ENTENDER")[:40]) {
-				return `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`, nil
-			}
-			if strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:40]) {
+			if pass == "context" && system == ataSharedSystem {
 				finalCalls++
 				finalOpts = opts
-				// Only prazos key present (no assuntos or compromissos)
-				return `{"prazos": [{"o_que": "Planilha", "prazo_dito": "sexta", "minuto": "00:10", "vale_no_fim": false, "mudou": "adiado para terça"}]}`, nil
+				return `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": [], "prazos": [{"o_que": "Planilha", "prazo_dito": "sexta", "minuto": "00:10", "vale_no_fim": false, "mudou": "adiado para terça"}]}`, nil
 			}
 			return "{}", nil
 		}}
@@ -276,16 +270,19 @@ func TestUnderstandMeetingEstadoFinalReliable(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if finalCalls != 1 {
-			t.Fatalf("expected 1 ESTADO_FINAL call, got %d", finalCalls)
+			t.Fatalf("expected 1 unified CONTEXTO+ESTADO_FINAL call, got %d", finalCalls)
 		}
 		if !finalOpts.JSON {
-			t.Fatalf("expected ESTADO_FINAL to set JSON: true")
+			t.Fatalf("expected unified pass to set JSON: true")
 		}
 		if finalOpts.Temperature == nil || *finalOpts.Temperature > 0.2 {
-			t.Fatalf("expected low temperature (~0.15) on ESTADO_FINAL, got %v", finalOpts.Temperature)
+			t.Fatalf("expected low temperature (~0.15), got %v", finalOpts.Temperature)
 		}
 		if finalOpts.SharedPrefix == "" || !finalOpts.CacheSystem {
-			t.Fatalf("expected SharedPrefix and CacheSystem on ESTADO_FINAL, got %+v", finalOpts)
+			t.Fatalf("expected SharedPrefix and CacheSystem, got %+v", finalOpts)
+		}
+		if finalOpts.ReasoningEffort != "medium" {
+			t.Fatalf("expected ReasoningEffort=medium on unified context pass, got %q", finalOpts.ReasoningEffort)
 		}
 		if !strings.Contains(c.ContextoGeral, "Prazos que NÃO valem mais") {
 			t.Fatalf("expected partial prazos key to be accepted into ContextoGeral:\n%s", c.ContextoGeral)
@@ -295,10 +292,7 @@ func TestUnderstandMeetingEstadoFinalReliable(t *testing.T) {
 	t.Run("performs one corrective retry when first attempt is invalid JSON", func(t *testing.T) {
 		finalCalls := 0
 		ai := &fakeAta{answerE: func(pass, system, user string, opts TextOptions) (string, error) {
-			if strings.HasPrefix(system, AtaPrompt("ENTENDER")[:40]) {
-				return `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`, nil
-			}
-			if strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:40]) {
+			if pass == "context" {
 				finalCalls++
 				if finalCalls == 1 {
 					return "não consegui formatar", nil
@@ -312,7 +306,7 @@ func TestUnderstandMeetingEstadoFinalReliable(t *testing.T) {
 			t.Fatalf("expected corrective retry to succeed, got %v", err)
 		}
 		if finalCalls != 2 {
-			t.Fatalf("expected 2 ESTADO_FINAL calls (1 + 1 corrective retry), got %d", finalCalls)
+			t.Fatalf("expected 2 calls (1 + 1 corrective retry), got %d", finalCalls)
 		}
 		if !strings.Contains(c.ContextoGeral, "Escopo do relatório") {
 			t.Fatalf("expected retry output in ContextoGeral:\n%s", c.ContextoGeral)
@@ -322,10 +316,7 @@ func TestUnderstandMeetingEstadoFinalReliable(t *testing.T) {
 	t.Run("returns explicit error instead of silently swallowing nil timeline", func(t *testing.T) {
 		finalCalls := 0
 		ai := &fakeAta{answerE: func(pass, system, user string, opts TextOptions) (string, error) {
-			if strings.HasPrefix(system, AtaPrompt("ENTENDER")[:40]) {
-				return `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`, nil
-			}
-			if strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:40]) {
+			if pass == "context" {
 				finalCalls++
 				return "{}", nil // missing all structural keys
 			}
@@ -333,19 +324,16 @@ func TestUnderstandMeetingEstadoFinalReliable(t *testing.T) {
 		}}
 		_, err := UnderstandMeeting(context.Background(), m, ai)
 		if err == nil {
-			t.Fatal("expected error when ESTADO_FINAL fails after retry, got nil")
+			t.Fatal("expected error when unified pass fails after retry, got nil")
 		}
 		if finalCalls != 2 {
 			t.Fatalf("expected 2 attempts before failing, got %d", finalCalls)
 		}
 	})
 
-	t.Run("propagates AI error on ESTADO_FINAL instead of swallowing", func(t *testing.T) {
+	t.Run("propagates AI error instead of swallowing", func(t *testing.T) {
 		ai := &fakeAta{answerE: func(pass, system, user string, opts TextOptions) (string, error) {
-			if strings.HasPrefix(system, AtaPrompt("ENTENDER")[:40]) {
-				return `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`, nil
-			}
-			if strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:40]) {
+			if pass == "context" {
 				return "", errors.New("provider 503")
 			}
 			return "{}", nil
@@ -539,10 +527,10 @@ func TestTaskReviewSingleDeterministicPassAndConditionalTieBreak(t *testing.T) {
 func TestAtaPassesShareIdenticalCacheablePrefix(t *testing.T) {
 	ai := &fakeAta{asked: map[string]string{}, answer: func(system, user string) string {
 		switch {
-		case strings.HasPrefix(system, AtaPrompt("ENTENDER")[:40]):
-			return `{"assunto": "Orçamento", "contexto": "Revisão do orçamento.", "pessoas": [{"nome": "Natália", "papel": "financeiro"}], "glossario": []}`
-		case strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:40]):
-			return `{"assuntos": [{"assunto": "Planilha", "estado_final": "Natália atualiza até sexta", "importancia": "1"}]}`
+		case system == ataSharedSystem && strings.Contains(user, "ETAPA 1"):
+			return `{"assunto": "Orçamento", "contexto": "Revisão do orçamento.", "pessoas": [{"nome": "Natália", "papel": "financeiro"}], "glossario": [], "assuntos": [{"assunto": "Planilha", "estado_final": "Natália atualiza até sexta", "importancia": "1"}]}`
+		case system == ataSharedSystem && strings.Contains(user, "ETAPA 2"):
+			return "# Orçamento\n\n## Pontos\n\n- Natália atualiza a planilha [▸ 00:15]"
 		case strings.HasPrefix(system, AtaPrompt("CANDIDATAS")[:40]):
 			return `{"tarefas": [{"minuto": "00:10", "o_que": "Atualizar a planilha", "pedida_por": "Participante 1", "dono": "Natália", "prazo": "sexta", "situacao": "aceita", "citacao": "atualiza a planilha do orçamento até sexta"}]}`
 		case strings.HasPrefix(system, AtaPrompt("JUNTAR")[:40]):
@@ -557,8 +545,6 @@ func TestAtaPassesShareIdenticalCacheablePrefix(t *testing.T) {
 			return `{"titulo": "Orçamento do trimestre", "contexto": ["Revisão do orçamento."], "glossario": []}`
 		case strings.HasPrefix(system, AtaPrompt("PENDENCIAS")[:40]):
 			return `{"sem_dono": []}`
-		case strings.HasPrefix(system, AtaPrompt("BASE")[:40]):
-			return "# Orçamento\n\n## Pontos\n\n- Natália atualiza a planilha [▸ 00:15]"
 		}
 		return "{}"
 	}}
@@ -572,30 +558,40 @@ func TestAtaPassesShareIdenticalCacheablePrefix(t *testing.T) {
 	}
 
 	prefixes := map[string]string{}
+	systems := map[string]string{}
+	efforts := map[string]string{}
 	for _, call := range ai.calls {
 		switch {
-		case strings.HasPrefix(call.system, AtaPrompt("ENTENDER")[:40]):
-			prefixes["ENTENDER"] = call.opts.SharedPrefix
-		case strings.HasPrefix(call.system, AtaPrompt("ESTADO_FINAL")[:40]):
-			prefixes["ESTADO_FINAL"] = call.opts.SharedPrefix
+		case call.system == ataSharedSystem && strings.Contains(call.user, "ETAPA 1"):
+			prefixes["UNIFIED_CONTEXT"] = call.opts.SharedPrefix
+			systems["UNIFIED_CONTEXT"] = call.system
+			efforts["UNIFIED_CONTEXT"] = call.opts.ReasoningEffort
+		case call.system == ataSharedSystem && strings.Contains(call.user, "Modelo RESUMO"):
+			prefixes["RESUMO"] = call.opts.SharedPrefix
+			systems["RESUMO"] = call.system
+			efforts["RESUMO"] = call.opts.ReasoningEffort
+		case call.system == ataSharedSystem && strings.Contains(call.user, "Modelo PERGUNTAS"):
+			prefixes["PERGUNTAS"] = call.opts.SharedPrefix
+			systems["PERGUNTAS"] = call.system
+			efforts["PERGUNTAS"] = call.opts.ReasoningEffort
 		case strings.HasPrefix(call.system, AtaPrompt("PENDENCIAS")[:40]):
 			prefixes["PENDENCIAS"] = call.opts.SharedPrefix
-		case strings.HasPrefix(call.system, AtaPrompt("BASE")[:40]):
-			if strings.Contains(call.system, "Modelo RESUMO") {
-				prefixes["RESUMO"] = call.opts.SharedPrefix
-			} else if strings.Contains(call.system, "Modelo PERGUNTAS") {
-				prefixes["PERGUNTAS"] = call.opts.SharedPrefix
-			}
 		}
 	}
-	wantPasses := []string{"ENTENDER", "ESTADO_FINAL", "RESUMO", "PERGUNTAS", "PENDENCIAS"}
-	basePrefix := prefixes["ENTENDER"]
+	wantPasses := []string{"UNIFIED_CONTEXT", "RESUMO", "PERGUNTAS", "PENDENCIAS"}
+	basePrefix := prefixes["UNIFIED_CONTEXT"]
 	if basePrefix == "" || !strings.Contains(basePrefix, "DADOS DA REUNIÃO:") || !strings.Contains(basePrefix, "FALAS:") || !strings.Contains(basePrefix, "LEITURA DA TELA:") {
-		t.Fatalf("expected full shared prefix in ENTENDER, got %q", basePrefix)
+		t.Fatalf("expected full shared prefix in UNIFIED_CONTEXT, got %q", basePrefix)
 	}
 	for _, name := range wantPasses {
 		if prefixes[name] != basePrefix {
-			t.Fatalf("pass %s SharedPrefix differs from ENTENDER:\ngot:  %q\nwant: %q", name, prefixes[name], basePrefix)
+			t.Fatalf("pass %s SharedPrefix differs from UNIFIED_CONTEXT:\ngot:  %q\nwant: %q", name, prefixes[name], basePrefix)
 		}
+	}
+	if systems["UNIFIED_CONTEXT"] != ataSharedSystem || systems["RESUMO"] != ataSharedSystem || systems["PERGUNTAS"] != ataSharedSystem {
+		t.Fatalf("expected identical ataSharedSystem across Pass 1 and Pass 2 for automatic prefix caching, got %+v", systems)
+	}
+	if efforts["UNIFIED_CONTEXT"] != "medium" || efforts["RESUMO"] != "low" || efforts["PERGUNTAS"] != "low" {
+		t.Fatalf("expected medium effort on Pass 1 and low effort on Pass 2, got %+v", efforts)
 	}
 }

@@ -386,8 +386,37 @@ func ReadScreen(ctx context.Context, rec Recording, screens Screens, chat Chat, 
 			starts = append(starts, m.from)
 		}
 	}
-	asking := &asking{ctx: ctx, see: see, slots: make(chan struct{}, seeAtOnce)}
+	if see == nil {
+		for _, start := range starts {
+			times := []float64{}
+			for _, m := range moments {
+				if m.kind == "tela" && m.from == start {
+					times = append(times, m.at)
+				}
+			}
+			taken, err := screens.Shots(ctx, times)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				read.last = err
+				continue
+			}
+			for _, at := range times {
+				if shot, ok := taken[at]; ok {
+					frame := grabbed{at: at, shot: shot, texts: shot.Texts, signature: shot.Signature}
+					read.frames = append(read.frames, frame)
+				}
+			}
+		}
+		return read, nil
+	}
+	type pendingLook struct {
+		at   float64
+		shot grabbed
+	}
 	looked := []grabbed{}
+	pending := []pendingLook{}
 	for _, start := range starts {
 		times := []float64{}
 		for _, m := range moments {
@@ -398,7 +427,6 @@ func ReadScreen(ctx context.Context, rec Recording, screens Screens, chat Chat, 
 		taken, err := screens.Shots(ctx, times)
 		if err != nil {
 			if ctx.Err() != nil {
-				asking.wg.Wait()
 				return nil, ctx.Err()
 			}
 			read.last = err
@@ -411,9 +439,6 @@ func ReadScreen(ctx context.Context, rec Recording, screens Screens, chat Chat, 
 				candidates = append(candidates, frame)
 				read.frames = append(read.frames, frame)
 			}
-		}
-		if see == nil {
-			continue
 		}
 		fresh := []grabbed{}
 		for _, shot := range distinctFrames(candidates) {
@@ -431,11 +456,47 @@ func ReadScreen(ctx context.Context, rec Recording, screens Screens, chat Chat, 
 			continue
 		}
 		looked = append(looked, fresh...)
-		at, last := start, fresh[len(fresh)-1]
-		asking.ask(fresh, prompts.Text("SCREEN_TEXT_PROMPT"), func(answer string) {
-			if text := field(answer, "texto"); text != "" {
-				read.found = append(read.found, grabbed{at: at, shot: last.shot})
-				read.texts = append(read.texts, text)
+		// Keep the clearest representative frame (last distinct frame of the moment) for budgeted batch vision.
+		pending = append(pending, pendingLook{at: start, shot: fresh[len(fresh)-1]})
+	}
+	// Cap vision frames proportionally to duration (4 frames / 30 min, hard cap 12).
+	duration := 0.0
+	for _, b := range rec.Blocks {
+		duration = math.Max(duration, b.End)
+	}
+	budget := VisionFrameBudget(duration)
+	if len(pending) > budget {
+		spread := make([]pendingLook, budget)
+		for k := range spread {
+			spread[k] = pending[k*len(pending)/budget]
+		}
+		pending = spread
+	}
+	asking := &asking{ctx: ctx, see: see, slots: make(chan struct{}, seeAtOnce)}
+	for startIdx := 0; startIdx < len(pending); startIdx += visionBatchSize {
+		batch := pending[startIdx:min(len(pending), startIdx+visionBatchSize)]
+		shots := make([]grabbed, len(batch))
+		for i, item := range batch {
+			shots[i] = item.shot
+		}
+		if len(batch) == 1 {
+			item := batch[0]
+			asking.ask(shots, prompts.Text("SCREEN_TEXT_PROMPT"), func(answer string) {
+				if text := field(answer, "texto"); text != "" {
+					read.found = append(read.found, grabbed{at: item.at, shot: item.shot.shot})
+					read.texts = append(read.texts, text)
+				}
+			})
+			continue
+		}
+		batchCopy := append([]pendingLook(nil), batch...)
+		asking.ask(shots, batchScreenTextPrompt(len(batchCopy)), func(answer string) {
+			parsed := parseBatchScreenTexts(answer, len(batchCopy))
+			for i, text := range parsed {
+				if text != "" {
+					read.found = append(read.found, grabbed{at: batchCopy[i].at, shot: batchCopy[i].shot.shot})
+					read.texts = append(read.texts, text)
+				}
 			}
 		})
 	}
@@ -445,6 +506,74 @@ func ReadScreen(ctx context.Context, rec Recording, screens Screens, chat Chat, 
 	}
 	read.asks, read.failures = asking.asks, asking.failures
 	return read, nil
+}
+
+func batchScreenTextPrompt(n int) string {
+	return fmt.Sprintf("Você recebeu %d quadros numerados de 1 a %d (na ordem das imagens) de uma gravação de tela. Para cada quadro, extraia de forma concisa o sistema/tela, termos exatos, números e o que a imagem mostra. Devolva SOMENTE JSON no formato {\"quadros\":[{\"indice\":1,\"texto\":\"...\"}]}. Se um quadro não tiver conteúdo útil, deixe \"texto\":\"\".", n, n)
+}
+
+func parseBatchScreenTexts(answer string, n int) []string {
+	out := make([]string, n)
+	obj := ExtractJSON(answer)
+	if items, ok := obj["quadros"].([]any); ok && len(items) > 0 {
+		for pos, raw := range items {
+			row, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			idx := pos
+			if v, ok := row["indice"].(float64); ok && int(v) >= 1 && int(v) <= n {
+				idx = int(v) - 1
+			}
+			if idx >= 0 && idx < n {
+				if t, _ := row["texto"].(string); strings.TrimSpace(t) != "" {
+					out[idx] = strings.TrimSpace(t)
+				}
+			}
+		}
+		return out
+	}
+	if single := field(answer, "texto"); single != "" && n > 0 {
+		out[0] = single
+	}
+	return out
+}
+
+func batchSpeakerNamePrompt(labels []string) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Você recebeu %d quadros numerados de 1 a %d (na ordem das imagens) de uma chamada de vídeo. Em cada quadro, identifique o nome do participante cujo quadro de vídeo está destacado/falando:\n", len(labels), len(labels))
+	for i, lbl := range labels {
+		fmt.Fprintf(&sb, "%d. %s\n", i+1, lbl)
+	}
+	sb.WriteString("Devolva SOMENTE JSON no formato {\"falantes\":[{\"indice\":1,\"nome\":\"Nome exato ou ''\"}]}.")
+	return sb.String()
+}
+
+func parseBatchSpeakerNames(answer string, n int) []string {
+	out := make([]string, n)
+	obj := ExtractJSON(answer)
+	if items, ok := obj["falantes"].([]any); ok && len(items) > 0 {
+		for pos, raw := range items {
+			row, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			idx := pos
+			if v, ok := row["indice"].(float64); ok && int(v) >= 1 && int(v) <= n {
+				idx = int(v) - 1
+			}
+			if idx >= 0 && idx < n {
+				if name, _ := row["nome"].(string); strings.TrimSpace(name) != "" {
+					out[idx] = strings.TrimSpace(name)
+				}
+			}
+		}
+		return out
+	}
+	if single := field(answer, "nome"); single != "" && n > 0 {
+		out[0] = single
+	}
+	return out
 }
 
 // Finish ends the reading with the voices known: each voice looked at by its first speech (named by its lit tile), the terms voted over
@@ -513,10 +642,30 @@ func (r *ScreenRead) Finish(ctx context.Context, rec Recording, screens Screens,
 	}
 	asking := &asking{ctx: ctx, see: see, slots: make(chan struct{}, seeAtOnce)}
 	names := make([]string, len(faces))
-	for k, f := range faces {
-		k := k
-		asking.ask([]grabbed{f.shot}, strings.ReplaceAll(prompts.Text("SCREEN_NAME_PROMPT"), "{nome}", speakers[f.index].Name), func(answer string) {
-			names[k] = field(answer, "nome")
+	for startIdx := 0; startIdx < len(faces); startIdx += visionBatchSize {
+		batch := faces[startIdx:min(len(faces), startIdx+visionBatchSize)]
+		if len(batch) == 1 {
+			k := startIdx
+			f := batch[0]
+			asking.ask([]grabbed{f.shot}, strings.ReplaceAll(prompts.Text("SCREEN_NAME_PROMPT"), "{nome}", speakers[f.index].Name), func(answer string) {
+				names[k] = field(answer, "nome")
+			})
+			continue
+		}
+		shots := make([]grabbed, len(batch))
+		labels := make([]string, len(batch))
+		for i, f := range batch {
+			shots[i] = f.shot
+			labels[i] = speakers[f.index].Name
+		}
+		offset := startIdx
+		batchLen := len(batch)
+		asking.ask(shots, batchSpeakerNamePrompt(labels), func(answer string) {
+			for i, name := range parseBatchSpeakerNames(answer, batchLen) {
+				if name != "" {
+					names[offset+i] = name
+				}
+			}
 		})
 	}
 	asking.wg.Wait()
@@ -528,12 +677,19 @@ func (r *ScreenRead) Finish(ctx context.Context, rec Recording, screens Screens,
 		return r.unread(rec, strict, failures[0].Error())
 	}
 	found := []Frame{}
+	summary := []ScreenSummaryItem{}
 	for k, look := range r.found {
 		image, err := look.photo()
 		if err != nil {
 			continue
 		}
 		found = append(found, Frame{At: look.at, Image: image, Text: r.texts[k]})
+		summary = append(summary, ScreenSummaryItem{
+			At:     look.at,
+			End:    look.at + 5,
+			Text:   r.texts[k],
+			Source: "vision",
+		})
 	}
 	for k, f := range faces {
 		if names[k] != "" {
@@ -541,9 +697,16 @@ func (r *ScreenRead) Finish(ctx context.Context, rec Recording, screens Screens,
 		}
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].At < found[j].At })
+	sort.Slice(summary, func(i, j int) bool { return summary[i].At < summary[j].At })
 	rec.Speakers = distinctNames(rec.Speakers, speakers)
 	if len(found) > 0 {
 		rec.Frames = found
+	}
+	if len(summary) > 0 {
+		rec.ScreenSummary = summary
+	}
+	if asks > len(failures) {
+		rec.ScreenVision = true
 	}
 	if terms := voteTerms(reading).Exact; len(terms) > 0 {
 		rec.ScreenTerms = terms

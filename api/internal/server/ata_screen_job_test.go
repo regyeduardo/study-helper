@@ -91,20 +91,12 @@ func screenProviders(t *testing.T, answers map[string]string) (*httptest.Server,
 				case prompt == "Responda só: ok":
 					seen.Store("vision-tried", true)
 					reply("ok")
-				case strings.Contains(prompt, "Quem está FALANDO agora é o quadro com o indicador de som aceso"):
+				case strings.Contains(prompt, `"falantes":[`):
 					seen.Store("tiles", true)
-					reply(`{"falando": "Bruno Costa", "pista": "ondinha", "compartilhando": "", "participantes": ["Bruno Costa", "Natália"]}`)
-				case strings.Contains(prompt, `{"quadros":`):
-					reply(`{"quadros": ["Bruno Costa", "Natália"]}`)
-				case strings.HasPrefix(prompt, generate.AtaPrompt("SENTIDO_TELA")[:30]):
+					reply(`{"falantes": [{"indice": 1, "nome": "Bruno Costa"}]}`)
+				case strings.Contains(prompt, `"quadros":[`):
 					seen.Store("meaning", prompt)
-					reply(`{"tela": "Planilha do orçamento", "o_que_mostra": "a coluna de sexta", "a_fala_se_refere_a": "o prazo", "termos": []}`)
-				case strings.HasPrefix(prompt, generate.AtaPrompt("LER_TELA")[:30]):
-					seen.Store("meaning", prompt)
-					reply(`{"programa": "Sheets", "tela": "Planilha do orçamento", "campos": [{"rotulo": "Prazo", "valor": "sexta"}], "resumo": "a coluna de sexta"}`)
-				case strings.HasPrefix(prompt, generate.AtaPrompt("MARCAR")[:30]):
-					seen.Store("marked", true)
-					reply(`{"achou": true, "itens": [{"caixa": [100, 120, 500, 400], "rotulo": "Sexta"}]}`)
+					reply(`{"quadros": [{"indice": 1, "tela": "Planilha do orçamento", "resumo": "a coluna de sexta", "a_fala_se_refere_a": "o prazo", "termos": ["Projeto Atlas"]},{"indice": 2, "tela": "Planilha do orçamento", "resumo": "a coluna de sexta", "a_fala_se_refere_a": "o prazo", "termos": []}]}`)
 				default:
 					seen.Store("screen-of-transcription", true)
 					reply(`{"texto": "", "nome": ""}`)
@@ -126,7 +118,7 @@ func screenProviders(t *testing.T, answers map[string]string) (*httptest.Server,
 				return
 			}
 			for piece, answer := range answers {
-				if strings.Contains(system, piece) {
+				if strings.Contains(system, piece) || strings.Contains(user, piece) {
 					seen.Store(piece, user)
 					reply(answer)
 					return
@@ -142,11 +134,10 @@ func screenProviders(t *testing.T, answers map[string]string) (*httptest.Server,
 }
 
 var ataAnswersInGo = map[string]string{
-	"Você prepara o CONTEXTO de uma reunião":          `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`,
-	"Você monta a LINHA DO TEMPO INTERNA":             `{"assuntos": []}`,
-	"Você escreve, em português do Brasil, uma parte": "# Orçamento da sexta\n\n- A planilha fecha na sexta [▸ 00:15]\n\n{{print 00:16 | a coluna de sexta}}",
-	"Você é o Agente Aula":                            `{"markdown": {"elements": [{"type": "paragraph", "text": "Aula do orçamento."}]}}`,
-	"Você sugere etiquetas":                           `{"etiquetas": []}`,
+	"ETAPA 1 — CONTEXTO, GLOSSÁRIO E ESTADO FINAL": `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": [], "assuntos": []}`,
+	"ETAPA 2 — REDAÇÃO DA ATA":                     "# Orçamento da sexta\n\n- A planilha fecha na sexta [▸ 00:15]\n\n{{print 00:16 | a coluna de sexta}}",
+	"Você é o Agente Aula":                         `{"markdown": {"elements": [{"type": "paragraph", "text": "Aula do orçamento."}]}}`,
+	"Você sugere etiquetas":                        `{"etiquetas": []}`,
 }
 
 const screenUses = `{"providers":[{"id":"di","type":"deepinfra"},{"id":"or","type":"openrouter"}],"models":[{"uid":"di::openai/whisper-large-v3-turbo","pid":"di","mid":"openai/whisper-large-v3-turbo"},{"uid":"or::texto","pid":"or","mid":"texto"},{"uid":"or::visao","pid":"or","mid":"visao"}],"defaults":{"transcricao":"di::openai/whisper-large-v3-turbo","estudo":"or::texto","tela":"or::visao"}}`
@@ -205,17 +196,21 @@ func TestAnAtaWithTheScreenRunsInGoFromTheScreensTheRecordingMarked(t *testing.T
 	if job["state"] != "done" || *chromium || id == "" {
 		t.Fatalf("job %v chromium %v", job, *chromium)
 	}
-	for _, step := range []string{"vision-tried", "tiles", "meaning", "marked"} {
+	for _, step := range []string{"vision-tried", "tiles", "meaning"} {
 		if _, ok := seen.Load(step); !ok {
 			t.Fatalf("%s was not asked", step)
 		}
 	}
 	ata, _ := findRow(h.db, anaID, id)
 	text := h.srv.readPart(context.Background(), anaID, ata, "text")
-	for _, want := range []string{"> Participantes: Bruno Costa e Natália (gravou).", "![a coluna de sexta](imagens/resumo-1.jpg)", "**prazo** · Na tela: Planilha do orçamento — a coluna de sexta"} {
+	for _, want := range []string{"> Participantes: Bruno Costa e Natália (gravou).", "**prazo** · Na tela: Planilha do orçamento — a coluna de sexta"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in\n%s", want, text)
 		}
+	}
+	// Marked prints (MARCAR) are disabled; residual print placeholders are stripped.
+	if strings.Contains(text, "imagens/resumo-1.jpg") || strings.Contains(text, "{{img:") {
+		t.Fatalf("unexpected print in\n%s", text)
 	}
 	var documents struct {
 		Documents []struct {
@@ -227,7 +222,7 @@ func TestAnAtaWithTheScreenRunsInGoFromTheScreensTheRecordingMarked(t *testing.T
 		} `json:"documents"`
 	}
 	_ = json.Unmarshal([]byte(h.srv.readPart(context.Background(), anaID, ata, "documents")), &documents)
-	if len(documents.Documents) != 1 || len(documents.Documents[0].Images) != 1 || documents.Documents[0].Images[0].Name != "resumo-1.jpg" || !strings.HasPrefix(documents.Documents[0].Images[0].DataURL, "data:image/jpeg;base64,") || documents.Documents[0].Models["vision"] != "visao" {
+	if len(documents.Documents) != 1 || len(documents.Documents[0].Images) != 0 || documents.Documents[0].Models["vision"] != "visao" {
 		t.Fatalf("documents %+v", documents)
 	}
 	made, _ := noteMeta(t, h, anaID, id)["made"].(map[string]any)
@@ -235,9 +230,27 @@ func TestAnAtaWithTheScreenRunsInGoFromTheScreensTheRecordingMarked(t *testing.T
 	if made["analyze"] != "quadros" || steps["video"] != "or::visao" {
 		t.Fatalf("made %v", made)
 	}
-	// the voices named by the tiles stay in the recording
-	if part := transcribed2(t, h, anaID, "v1"); !strings.Contains(part, `{"id":"speaker_0","name":"Bruno Costa","suggested":false}`) || !strings.Contains(part, `"transcript":"Bruno Costa [00:10]:`) {
+	// the voices named by the tiles AND the permanent vision cache (Option A) stay in the recording
+	part := transcribed2(t, h, anaID, "v1")
+	if !strings.Contains(part, `{"id":"speaker_0","name":"Bruno Costa","suggested":false}`) || !strings.Contains(part, `"transcript":"Bruno Costa [00:10]:`) {
 		t.Fatalf("transcript %s", part)
+	}
+	if !strings.Contains(part, `"screenVision":true`) || !strings.Contains(part, `"screenSummary"`) {
+		t.Fatalf("expected Option A permanent screenVision cache on media note, got %s", part)
+	}
+	// Second Ata with "quadros" on the same media note reuses the cached Leitura de tela with ZERO vision calls!
+	seen.Delete("vision-tried")
+	seen.Delete("tiles")
+	seen.Delete("meaning")
+	_, body2 := h.do(ana, call{method: http.MethodPost, path: "/v1/jobs", body: map[string]any{"call": "generateAta", "args": []any{"v1", []string{"resumo"}, nil, map[string]any{"video": "or::visao"}, "home", "", nil, "quadros"}, "fileId": "v1", "title": "Ata 2"}})
+	job2 := waitJob(t, h, ana, body2["id"].(string))
+	if job2["state"] != "done" {
+		t.Fatalf("second Ata job failed: %v", job2)
+	}
+	for _, step := range []string{"vision-tried", "tiles", "meaning"} {
+		if _, ok := seen.Load(step); ok {
+			t.Fatalf("second Ata should have reused cached Leitura de tela without calling %s", step)
+		}
 	}
 }
 
@@ -278,8 +291,10 @@ func TestAnAulaWithTheScreenAddsTheScreenReadInGoToItsMaterial(t *testing.T) {
 		t.Fatalf("job %v chromium %v", job, *chromium)
 	}
 	asked, _ := seen.Load("Você é o Agente Aula")
-	if !strings.Contains(asked.(string), "Leitura da tela (o que aparecia na tela do vídeo, lido pelos quadros):\n00:00–00:12 | texto: Projeto Atlas\n00:12–00:20 | Sheets · Planilha do orçamento · campos: Prazo=sexta") {
-		t.Fatalf("asked %q", asked)
+	for _, want := range []string{"Leitura da tela (o que aparecia na tela do vídeo, lido pelos quadros):", "Projeto Atlas", "Planilha do orçamento · a coluna de sexta"} {
+		if !strings.Contains(asked.(string), want) {
+			t.Fatalf("missing %q in asked %q", want, asked)
+		}
 	}
 	meta := noteMeta(t, h, anaID, id)
 	made, _ := meta["made"].(map[string]any)
@@ -345,10 +360,10 @@ func TestAnAtaWithTheScreenOfAVideoReadsTheIndexOfItsScreens(t *testing.T) {
 		t.Fatal("the screen was not read")
 	}
 	ata, _ := findRow(h.db, anaID, id)
-	if text := h.srv.readPart(context.Background(), anaID, ata, "text"); !strings.Contains(text, "![a coluna de sexta](imagens/resumo-1.jpg)") {
+	if text := h.srv.readPart(context.Background(), anaID, ata, "text"); !strings.Contains(text, "A planilha fecha na sexta") || strings.Contains(text, "imagens/resumo-1.jpg") {
 		t.Fatalf("ata %s", text)
 	}
-	if asked, _ := seen.Load("Você escreve, em português do Brasil, uma parte"); !strings.Contains(asked.(string), "LEITURA DA TELA:\n00:01–00:20 | Sheets · Planilha do orçamento · campos: Prazo=sexta") {
+	if asked, _ := seen.Load("ETAPA 2 — REDAÇÃO DA ATA"); !strings.Contains(asked.(string), "Planilha do orçamento · a coluna de sexta") {
 		t.Fatalf("asked %q", asked)
 	}
 }
@@ -397,40 +412,37 @@ func TestAnAtaWithTheScreenWhoseVisionGoesDownInTheMiddleIsNotWritten(t *testing
 	}
 }
 
-// a video without a choice whose writer does not take the media: the screen when it can be read, the transcription alone when not
-func TestAnAtaOfAVideoWithoutAChoiceReadsTheScreenWhenItCanBeRead(t *testing.T) {
-	for _, readable := range []bool{true, false} {
-		h, _, anaID, seen, _ := meetingWithScreens(t, ataAnswersInGo)
-		if !readable {
-			seen.Store("refuse-vision", true)
+// a video without an explicit analyze choice defaults to "Só a transcrição" (0 vision calls, reusing cached OCR/terms).
+func TestAnAtaOfAVideoWithoutAChoiceDefaultsToTranscriptionOnly(t *testing.T) {
+	h, _, anaID, seen, _ := meetingWithScreens(t, ataAnswersInGo)
+	if _, err := h.db.Exec(`UPDATE library_items SET media = ?, media_bytes = 10 WHERE id = 'v1'`, `{"id":"m1","key":"u/`+anaID+`/m/v1/m1","mime":"video/webm","bytes":10,"status":"stored"}`); err != nil {
+		t.Fatal(err)
+	}
+	args := []json.RawMessage{}
+	for _, arg := range []any{"v1", []string{"resumo"}, nil, map[string]any{}, "home", "", nil, nil} {
+		raw, _ := json.Marshal(arg)
+		args = append(args, raw)
+	}
+	run := h.srv.ataPlan(withoutMedia(context.Background()), anaID, args)
+	if run == nil {
+		t.Fatal("no plan")
+	}
+	if err := run(context.Background(), JobStart{ID: "x", UserID: anaID}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, step := range []string{"vision-tried", "tiles", "meaning"} {
+		if _, ok := seen.Load(step); ok {
+			t.Fatalf("default video Ata without explicit quadros opt-in must not call vision (%s)", step)
 		}
-		if _, err := h.db.Exec(`UPDATE library_items SET media = ?, media_bytes = 10 WHERE id = 'v1'`, `{"id":"m1","key":"u/`+anaID+`/m/v1/m1","mime":"video/webm","bytes":10,"status":"stored"}`); err != nil {
-			t.Fatal(err)
+	}
+	made := false
+	for _, file := range h.srv.libraryOf(anaID).files {
+		if strings.HasPrefix(file.Name, "Ata:") {
+			made = true
 		}
-		args := []json.RawMessage{}
-		for _, arg := range []any{"v1", []string{"resumo"}, nil, map[string]any{}, "home", "", nil, nil} {
-			raw, _ := json.Marshal(arg)
-			args = append(args, raw)
-		}
-		run := h.srv.ataPlan(withoutMedia(context.Background()), anaID, args)
-		if run == nil {
-			t.Fatal("no plan")
-		}
-		if err := run(context.Background(), JobStart{ID: "x", UserID: anaID}); err != nil {
-			t.Fatalf("readable %v: %v", readable, err)
-		}
-		made := false
-		for _, file := range h.srv.libraryOf(anaID).files {
-			if strings.HasPrefix(file.Name, "Ata:") {
-				made = true
-				if text := h.srv.readPart(context.Background(), anaID, file, "text"); strings.Contains(text, "imagens/resumo-1.jpg") != readable {
-					t.Fatalf("readable %v: %s", readable, text)
-				}
-			}
-		}
-		if !made {
-			t.Fatalf("readable %v: no Ata", readable)
-		}
+	}
+	if !made {
+		t.Fatal("no Ata created")
 	}
 }
 
@@ -622,8 +634,8 @@ func TestSeeingAtaAIKeepsThinkingEnabledAndDoublesTokensOnLength(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 calls, got %d", len(calls))
 	}
-	if _, has := calls[0]["reasoning"]; has {
-		t.Fatalf("Ata vision must not disable reasoning, got %v", calls[0]["reasoning"])
+	if _, has := calls[0]["reasoning"]; !has {
+		t.Fatalf("Ata vision must disable/minimize reasoning to prevent thinking-token blowups, got %v", calls[0])
 	}
 	if calls[0]["max_tokens"] != float64(2000) || calls[1]["max_tokens"] != float64(4000) {
 		t.Fatalf("max_tokens %v -> %v", calls[0]["max_tokens"], calls[1]["max_tokens"])

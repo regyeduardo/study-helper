@@ -482,6 +482,18 @@ func (srv *Server) writeNote(ctx context.Context, start JobStart, userID, fileID
 		if seen != "" {
 			content += "\n\n" + seen
 		}
+	} else if recording != nil && len(recording.ScreenSummary) > 0 {
+		// Unified Leitura de tela: automatically reuse cached OCR/vision screen summary at $0 / 0s.
+		var sb strings.Builder
+		sb.WriteString(screenReadHead)
+		for _, item := range recording.ScreenSummary {
+			if strings.TrimSpace(item.Text) != "" {
+				fmt.Fprintf(&sb, "%02d:%02d | %s\n", int(item.At)/60, int(item.At)%60, item.Text)
+			}
+		}
+		if s := strings.TrimSpace(sb.String()); s != strings.TrimSpace(screenReadHead) {
+			content += "\n\n" + s
+		}
 	}
 	writingAt := time.Now()
 	markdown, name := "", ""

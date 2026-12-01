@@ -1527,20 +1527,454 @@ func usedImages(markdown string, requests []PrintRequest, images map[string]AtaI
 
 // --- the screen in the Ata (buildAta) and in a note (readVideoScreen) ---
 
-// ataScreenRead is what buildAta has of the screen once it was read: the AI watched, the voices named, the reading, the crops for the
-// tasks and the prints.
+// ataScreenRead is what buildAta has of the screen once it was read: the AI watched, the voices named, the reading, and cached summaries.
 type ataScreenRead struct {
-	ai        AtaAI
-	recording transcribe.Recording
-	renamed   bool
-	reading   screenReading
-	look      LookFn
+	ai         AtaAI
+	recording  transcribe.Recording
+	renamed    bool
+	reading    screenReading
+	look       LookFn
+	summary    []transcribe.ScreenSummaryItem
+	visionDone bool
 }
 
-// readAtaScreen is the start of buildAta with frames: pointAt, speakersFromTiles, and findWorkArea run in parallel;
-// LER_TELA starts immediately once findWorkArea and pointAt complete without waiting for speakersFromTiles,
-// while SENTIDO_TELA and final assembly synchronize with speakersFromTiles for speaker names.
+const (
+	ataVisionBatchSize  = 4
+	ataBatchVisionToks  = 2400
+	ataBatchSpeakerToks = 800
+)
+
+func cachedGroupsOf(rec transcribe.Recording) []ScreenGroup {
+	if len(rec.ScreenSummary) > 0 {
+		out := make([]ScreenGroup, 0, len(rec.ScreenSummary))
+		for _, item := range rec.ScreenSummary {
+			out = append(out, ScreenGroup{
+				At:     item.At,
+				End:    max(item.End, item.At),
+				Ats:    []float64{item.At},
+				Tela:   item.Tela,
+				Resumo: item.Resumo,
+				Text:   item.Text,
+			})
+		}
+		return out
+	}
+	if len(rec.Frames) > 0 {
+		out := make([]ScreenGroup, 0, len(rec.Frames))
+		for _, f := range rec.Frames {
+			out = append(out, ScreenGroup{
+				At:   f.At,
+				End:  f.At + 5,
+				Ats:  []float64{f.At},
+				Text: f.Text,
+			})
+		}
+		return out
+	}
+	return nil
+}
+
+func summariesFromGroups(groups []ScreenGroup, source string) []transcribe.ScreenSummaryItem {
+	out := make([]transcribe.ScreenSummaryItem, 0, len(groups))
+	for _, g := range groups {
+		if strings.TrimSpace(g.Text) == "" {
+			continue
+		}
+		out = append(out, transcribe.ScreenSummaryItem{
+			At:     g.At,
+			End:    g.End,
+			Tela:   g.Tela,
+			Resumo: g.Resumo,
+			Text:   g.Text,
+			Source: source,
+		})
+	}
+	return out
+}
+
+// speakersFromTilesBatched names ONLY unnamed speakers ("Falante N" / "Quem gravou") using at most 1 frame per
+// unnamed speaker, packed in batches of up to 4 images per vision call (1–2 calls max instead of 7xN).
+func speakersFromTilesBatched(ctx context.Context, rec transcribe.Recording, frames Frames, ai AtaAI) (transcribe.Recording, bool, error) {
+	if len(rec.Blocks) == 0 || !ai.HasVision() {
+		return rec, false, nil
+	}
+	type target struct {
+		idx   int
+		id    string
+		label string
+		at    float64
+	}
+	targets := []target{}
+	for i, s := range rec.Speakers {
+		if validName(s.Name) != "" && s.Name != recorderVoice {
+			continue
+		}
+		// Pick the single longest block for this unnamed speaker.
+		bestIdx := -1
+		bestDur := -1.0
+		for bi, b := range rec.Blocks {
+			if b.Speaker == s.ID && b.End-b.Start > bestDur {
+				bestDur = b.End - b.Start
+				bestIdx = bi
+			}
+		}
+		if bestIdx < 0 {
+			continue
+		}
+		b := rec.Blocks[bestIdx]
+		targets = append(targets, target{idx: i, id: s.ID, label: s.Name, at: (b.Start + b.End) / 2})
+	}
+	if len(targets) == 0 {
+		return rec, false, nil
+	}
+	type batch struct {
+		items []target
+	}
+	batches := []batch{}
+	for start := 0; start < len(targets); start += ataVisionBatchSize {
+		batches = append(batches, batch{items: targets[start:min(len(targets), start+ataVisionBatchSize)]})
+	}
+	foundNames := make([]string, len(targets))
+	var mu sync.Mutex
+	_, err := pool(batches, 3, func(b batch, batchIdx int) (struct{}, error) {
+		images := make([]string, 0, len(b.items))
+		validIdx := make([]int, 0, len(b.items))
+		var sb strings.Builder
+		sb.WriteString("Você recebeu quadros de uma chamada de vídeo numerados na ordem das imagens. Para cada quadro, identifique o nome exato do participante cujo quadro está destacado/falando (não invente nomes).\n")
+		for localIdx, item := range b.items {
+			img, err := frames.Full(ctx, item.at)
+			if err != nil {
+				if ctx.Err() != nil {
+					return struct{}{}, ctx.Err()
+				}
+				continue
+			}
+			images = append(images, img)
+			validIdx = append(validIdx, batchIdx*ataVisionBatchSize+localIdx)
+			fmt.Fprintf(&sb, "%d. %s (minuto %s)\n", len(images), item.label, mmss(item.at))
+		}
+		if len(images) == 0 {
+			return struct{}{}, nil
+		}
+		sb.WriteString(`Devolva SOMENTE JSON no formato {"falantes":[{"indice":1,"nome":"Nome exato ou ''"}]}.`)
+		answer, err := ai.See(ctx, images, sb.String(), ataBatchSpeakerToks)
+		if err != nil {
+			if cancelled(ctx, err) {
+				return struct{}{}, err
+			}
+			return struct{}{}, nil
+		}
+		obj := JSONIn(answer)
+		mu.Lock()
+		defer mu.Unlock()
+		if list, ok := obj["falantes"].([]any); ok {
+			for pos, raw := range list {
+				row, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				idx := pos
+				if v, ok := row["indice"].(float64); ok && int(v) >= 1 && int(v) <= len(validIdx) {
+					idx = int(v) - 1
+				}
+				if idx >= 0 && idx < len(validIdx) {
+					if name := validName(row["nome"]); name != "" {
+						foundNames[validIdx[idx]] = name
+					}
+				}
+			}
+		} else if len(validIdx) == 1 {
+			if name := validName(coalesce(obj["falando"], obj["nome"])); name != "" {
+				foundNames[validIdx[0]] = name
+			}
+		}
+		return struct{}{}, nil
+	})
+	if err != nil {
+		return rec, false, err
+	}
+	speakers := append([]transcribe.Speaker(nil), rec.Speakers...)
+	taken := map[string]bool{}
+	for _, s := range speakers {
+		if validName(s.Name) != "" && s.Name != recorderVoice {
+			taken[nameKey(s.Name)] = true
+		}
+	}
+	renamed := false
+	for k, item := range targets {
+		name := foundNames[k]
+		if name == "" || taken[nameKey(name)] {
+			continue
+		}
+		taken[nameKey(name)] = true
+		speakers[item.idx].Name = name
+		renamed = true
+	}
+	if !renamed {
+		return rec, false, nil
+	}
+	rec.Speakers = speakers
+	return rec, true, nil
+}
+
+// readIndexedBatched runs the unified, budgeted, batched vision pass (up to 4 frames per 30 min, cap 12;
+// 4 images per API call = 1–3 parallel calls total) merged with local OCR texts.
+func readIndexedBatched(ctx context.Context, screen AtaScreen, ai AtaAI, asked *pointing, marks []MarkedMoment, speechProvider func() (func(a, z float64) string, error), progress func(string)) (screenReading, error) {
+	screens := screen.Index.Screens
+	box := screen.area()
+	if len(screens) == 0 {
+		return screenReading{area: box, marked: map[string]string{}}, nil
+	}
+	showing := func(at float64) int {
+		found := 0
+		for index, s := range screens {
+			if s.At <= at {
+				found = index
+			}
+		}
+		return found
+	}
+	allOCR := make([][]transcribe.OcrText, len(screens))
+	ocrTextLen := make([]int, len(screens))
+	for i, s := range screens {
+		allOCR[i] = s.Texts
+		for _, item := range s.Texts {
+			ocrTextLen[i] += len([]rune(strings.TrimSpace(item.Text)))
+		}
+	}
+	terms := transcribe.VoteTerms(allOCR)
+
+	durationSec := screens[len(screens)-1].End
+	budget := transcribe.VisionFrameBudget(durationSec)
+
+	type visionTarget struct {
+		index int
+		at    float64
+		mark  *MarkedMoment
+	}
+	selected := []visionTarget{}
+	seenIdx := map[int]bool{}
+	addTarget := func(index int, at float64, mark *MarkedMoment) {
+		if index < 0 || index >= len(screens) || seenIdx[index] || len(selected) >= budget {
+			return
+		}
+		seenIdx[index] = true
+		selected = append(selected, visionTarget{index: index, at: at, mark: mark})
+	}
+
+	if ai.HasVision() {
+		// 1. User-marked moments first.
+		for i := range marks {
+			m := marks[i]
+			addTarget(showing(m.At), m.At, &m)
+		}
+		// 2. Speech-pointed moments (if available).
+		if asked != nil {
+			for _, at := range asked.wait() {
+				addTarget(showing(at), at, nil)
+			}
+		}
+		// 3. Remaining budget filled with evenly spread distinct screens (preferring those with sparse OCR).
+		if room := budget - len(selected); room > 0 {
+			sparse := []int{}
+			dense := []int{}
+			for i := range screens {
+				if seenIdx[i] {
+					continue
+				}
+				if ocrTextLen[i] < 40 {
+					sparse = append(sparse, i)
+				} else {
+					dense = append(dense, i)
+				}
+			}
+			poolIdx := append(sparse, dense...)
+			for _, idx := range spreadOf(poolIdx, room) {
+				addTarget(idx, screens[idx].At, nil)
+			}
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].index < selected[j].index })
+
+	visionByIdx := map[int]Json{}
+	seenAtMark := map[string]string{}
+	confirmed := []string{}
+
+	if ai.HasVision() && len(selected) > 0 {
+		speech, err := speechProvider()
+		if err != nil {
+			return screenReading{}, err
+		}
+		type batch struct {
+			items []visionTarget
+		}
+		batches := []batch{}
+		for start := 0; start < len(selected); start += ataVisionBatchSize {
+			batches = append(batches, batch{items: selected[start:min(len(selected), start+ataVisionBatchSize)]})
+		}
+		progress(fmt.Sprintf("Lendo %d quadros-chave da tela em %d lote(s)", len(selected), len(batches)))
+		var mu sync.Mutex
+		_, err = pool(batches, 3, func(b batch, _ int) (struct{}, error) {
+			images := make([]string, 0, len(b.items))
+			keptItems := make([]visionTarget, 0, len(b.items))
+			var sb strings.Builder
+			sb.WriteString("Você recebeu quadros numerados de uma reunião gravada (na ordem das imagens). Para cada quadro, identifique o sistema/tela, o que mostra (valores, gráficos, cartões, abas, campos), a que a fala se refere e termos exatos visíveis (sem inventar).\n\n")
+			for _, item := range b.items {
+				img, err := screen.Frames.Crop(ctx, item.at, box)
+				if err != nil {
+					if ctx.Err() != nil {
+						return struct{}{}, ctx.Err()
+					}
+					continue
+				}
+				images = append(images, img)
+				keptItems = append(keptItems, item)
+				falas := ""
+				if speech != nil {
+					r := []rune(speech(item.at-5, item.at+15))
+					falas = string(r[:min(len(r), 400)])
+				}
+				ocrHint := short(strings.Join(ocrLines(screens[item.index].Texts, true), " · "), 240)
+				fmt.Fprintf(&sb, "Quadro %d (minuto %s):\n", len(images), mmss(item.at))
+				if ocrHint != "" {
+					fmt.Fprintf(&sb, "- OCR já lido: %s\n", ocrHint)
+				}
+				if falas != "" {
+					fmt.Fprintf(&sb, "- Falas: %s\n", falas)
+				}
+				if item.mark != nil && strings.TrimSpace(item.mark.Text) != "" {
+					fmt.Fprintf(&sb, "- Marcação do usuário: %s\n", oneLine(item.mark.Text))
+				}
+			}
+			if len(images) == 0 {
+				return struct{}{}, nil
+			}
+			sb.WriteString("\nDevolva SOMENTE JSON no formato:\n{\"quadros\":[{\"indice\":1,\"tela\":\"programa/tela em até 8 palavras\",\"resumo\":\"1 frase objetiva com valores/estados visíveis\",\"a_fala_se_refere_a\":\"o que a fala aponta ou ''\",\"termos\":[\"termos exatos visíveis\"]}]}")
+			answer, err := ai.See(ctx, images, sb.String(), ataBatchVisionToks)
+			if err != nil {
+				if cancelled(ctx, err) {
+					return struct{}{}, err
+				}
+				return struct{}{}, nil
+			}
+			obj := JSONIn(answer)
+			mu.Lock()
+			defer mu.Unlock()
+			if list, ok := obj["quadros"].([]any); ok && len(list) > 0 {
+				for pos, raw := range list {
+					row, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					idx := pos
+					if v, ok := row["indice"].(float64); ok && int(v) >= 1 && int(v) <= len(keptItems) {
+						idx = int(v) - 1
+					}
+					if idx < 0 || idx >= len(keptItems) {
+						continue
+					}
+					target := keptItems[idx]
+					visionByIdx[target.index] = row
+					for _, t := range stringsIn(row["termos"]) {
+						if strings.TrimSpace(t) != "" {
+							confirmed = append(confirmed, strings.TrimSpace(t))
+						}
+					}
+					if target.mark != nil {
+						desc := strings.TrimSpace(oneLine(row["tela"]) + " — " + oneLine(row["resumo"]))
+						if desc != "—" && desc != "" {
+							seenAtMark[target.mark.ID] = desc
+						}
+					}
+				}
+			} else if len(keptItems) == 1 && obj != nil {
+				target := keptItems[0]
+				visionByIdx[target.index] = obj
+				for _, t := range stringsIn(obj["termos"]) {
+					if strings.TrimSpace(t) != "" {
+						confirmed = append(confirmed, strings.TrimSpace(t))
+					}
+				}
+			}
+			return struct{}{}, nil
+		})
+		if err != nil {
+			return screenReading{}, err
+		}
+	}
+
+	// Build unified deduplicated groups combining batched vision insights + local OCR texts.
+	groups := []ScreenGroup{}
+	times := make([]float64, 0, len(screens))
+	prevOCR := ""
+	for i, s := range screens {
+		times = append(times, s.At)
+		got := visionByIdx[i]
+		sure := ocrLines(s.Texts, true)
+		ocrJoined := short(strings.Join(sure, " · "), 320)
+		parts := []string{}
+		tela := ""
+		resumo := ""
+		if got != nil {
+			tela = oneLine(coalesce(got["tela"], got["programa"]))
+			resumo = oneLine(coalesce(got["resumo"], got["o_que_mostra"]))
+			if tela != "" {
+				parts = append(parts, tela)
+			}
+			if resumo != "" {
+				parts = append(parts, resumo)
+			}
+			if ref := oneLine(got["a_fala_se_refere_a"]); ref != "" {
+				parts = append(parts, "a fala aponta: "+ref)
+			}
+		}
+		if ocrJoined != "" && (got != nil || ocrJoined != prevOCR) {
+			parts = append(parts, "texto: "+ocrJoined)
+			prevOCR = ocrJoined
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		if tela == "" && len(sure) > 0 {
+			tela = sure[0]
+		}
+		groups = append(groups, ScreenGroup{
+			At:     s.At,
+			End:    s.End,
+			Ats:    []float64{s.At},
+			Tela:   short(tela, 60),
+			Resumo: short(resumo, 140),
+			Text:   strings.Join(parts, " · "),
+		})
+	}
+	return screenReading{
+		area:   box,
+		times:  times,
+		groups: groups,
+		exact:  uniqueStrings(append(append([]string{}, terms.Exact...), confirmed...)),
+		marked: seenAtMark,
+	}, nil
+}
+
+// readAtaScreen reuses the cached unified Leitura de tela when already performed on the media note (0 vision calls);
+// otherwise runs the budgeted batched vision pass (1–3 calls, thinking OFF, 1 frame per unnamed speaker, no AREA/MARCAR).
 func readAtaScreen(ctx context.Context, request AtaRequest, ai AtaAI, progress func(string), run func(string, func() error) error) (ataScreenRead, error) {
+	// Unified cache hit: if Layer 2 vision was already completed on this media note, reuse with 0 API calls.
+	if request.Recording.ScreenVision && (len(request.Recording.ScreenSummary) > 0 || len(request.Recording.Frames) > 0) {
+		progress("Reaproveitando leitura de tela já salva na nota")
+		groups := cachedGroupsOf(request.Recording)
+		return ataScreenRead{
+			ai:        ai,
+			recording: request.Recording,
+			reading: screenReading{
+				groups: groups,
+				exact:  uniqueStrings(append([]string{}, request.ExactTerms...)),
+				marked: map[string]string{},
+			},
+			summary:    request.Recording.ScreenSummary,
+			visionDone: false,
+		}, nil
+	}
 	screen := *request.Screen
 	var watch *watchedAI
 	if screen.Strict {
@@ -1564,36 +1998,12 @@ func readAtaScreen(ctx context.Context, request AtaRequest, ai AtaAI, progress f
 		tilesErr     error
 	)
 	if looks {
-		progress("Vendo quem fala pelos quadros da chamada")
 		go func() {
 			defer close(tilesDone)
-			var named transcribe.Recording
-			var votes []TileVote
-			var tiles []string
 			tilesRunErr = run("Quem fala (quadros da chamada)", func() error {
-				named, votes, tiles, tilesErr = speakersFromTiles(ctx, request.Recording, screen.Frames, ai)
+				tilesRec, tilesRenamed, tilesErr = speakersFromTilesBatched(ctx, request.Recording, screen.Frames, ai)
 				return nil
 			})
-			if tilesRunErr != nil || (tilesErr != nil && ctx.Err() != nil) {
-				return
-			}
-			if tilesErr == nil && len(named.Blocks) > 0 {
-				tilesRec = named
-				for i := range named.Speakers {
-					if i >= len(request.Recording.Speakers) || named.Speakers[i] != request.Recording.Speakers[i] {
-						tilesRenamed = true
-					}
-				}
-				said := []string{}
-				for _, vote := range votes {
-					name := vote.Name
-					if name == "" {
-						name = "?"
-					}
-					said = append(said, fmt.Sprintf("%s → %s (%d/%d)", vote.ID, name, vote.Votes, vote.Total))
-				}
-				progress("Quem fala: " + strings.Join(said, ", ") + "; quadros: " + strings.Join(tiles, ", "))
-			}
 		}()
 	} else {
 		close(tilesDone)
@@ -1612,7 +2022,7 @@ func readAtaScreen(ctx context.Context, request AtaRequest, ai AtaAI, progress f
 	}
 
 	readErr := run("Ler a tela compartilhada", func() (err error) {
-		out.reading, err = readScreenWithSpeech(ctx, screen, request.Recording.Frames, ai, asked, request.Marks, waitSpeech, progress)
+		out.reading, err = readIndexedBatched(ctx, screen, ai, asked, request.Marks, waitSpeech, progress)
 		return
 	})
 	<-tilesDone
@@ -1635,23 +2045,35 @@ func readAtaScreen(ctx context.Context, request AtaRequest, ai AtaAI, progress f
 			return out, err
 		}
 	}
-	// the exact terms the transcription kept count too: the server has no OCR for the screens left without text
 	out.reading.exact = uniqueStrings(append(out.reading.exact, request.ExactTerms...))
 	if looks {
-		area := out.reading.area
-		out.look = func(ctx context.Context, at float64) string {
-			image, _ := screen.Frames.Crop(ctx, at, area)
-			return image
-		}
+		out.summary = summariesFromGroups(out.reading.groups, "vision")
+		out.visionDone = true
+	} else {
+		out.summary = summariesFromGroups(out.reading.groups, "ocr")
 	}
+	// Extra per-task vision crops (VER_TAREFA) and marked prints (MARCAR) are intentionally disabled to stay fast & budgeted.
+	out.look = nil
 	return out, nil
 }
 
-// ReadVideoScreen is the screen of a video read the way the Ata reads it, as text for an Aula or an Explicação written from the
-// transcription (readVideoScreen): "" when nothing could be read; strict, the vision or the Contexto AI going down fails it saying why.
+// ReadVideoScreen reads the screen of a video using the unified cached/batched pipeline for Aula or Explicação.
 func ReadVideoScreen(ctx context.Context, rec transcribe.Recording, screen AtaScreen, ai AtaAI, progress func(string), startedAt time.Time) (string, error) {
+	text, _, _, err := ReadVideoScreenCached(ctx, rec, screen, ai, progress, startedAt)
+	return text, err
+}
+
+// ReadVideoScreenCached is ReadVideoScreen that also returns the structured summary and exact terms so the caller
+// can persist them permanently on the media note (Option A on-demand cache).
+func ReadVideoScreenCached(ctx context.Context, rec transcribe.Recording, screen AtaScreen, ai AtaAI, progress func(string), startedAt time.Time) (string, []transcribe.ScreenSummaryItem, []string, error) {
 	if progress == nil {
 		progress = func(string) {}
+	}
+	names := documentNames(rec)
+	if rec.ScreenVision && (len(rec.ScreenSummary) > 0 || len(rec.Frames) > 0) {
+		progress("Reaproveitando leitura de tela já salva na nota")
+		groups := cachedGroupsOf(rec)
+		return strings.TrimSpace(MeetingMaterial(names, startedAt, groups, "").Tela), rec.ScreenSummary, rec.ScreenTerms, nil
 	}
 	var watch *watchedAI
 	if screen.Strict {
@@ -1666,20 +2088,26 @@ func ReadVideoScreen(ctx context.Context, rec transcribe.Recording, screen AtaSc
 	}
 	var marks []MarkedMoment
 	_ = json.Unmarshal(rec.Marks, &marks)
-	names := documentNames(rec)
 	spoken := MeetingMaterial(names, startedAt, nil, "")
 	progress("Lendo a tela do vídeo pelos quadros")
-	read, err := readScreen(ctx, screen, rec.Frames, ai, asked, marks, spoken.FalasEntre, progress)
+	read, err := readIndexedBatched(ctx, screen, ai, asked, marks, func() (func(a, z float64) string, error) {
+		return spoken.FalasEntre, nil
+	}, progress)
 	if err != nil {
-		return "", err
+		return "", nil, nil, err
 	}
 	if screen.Strict {
 		if err := asked.check(); err != nil {
-			return "", err
+			return "", nil, nil, err
 		}
 		if err := watch.check(); err != nil {
-			return "", err
+			return "", nil, nil, err
 		}
 	}
-	return strings.TrimSpace(MeetingMaterial(names, startedAt, read.groups, "").Tela), nil
+	source := "ocr"
+	if ai.HasVision() {
+		source = "vision"
+	}
+	summary := summariesFromGroups(read.groups, source)
+	return strings.TrimSpace(MeetingMaterial(names, startedAt, read.groups, "").Tela), summary, read.exact, nil
 }

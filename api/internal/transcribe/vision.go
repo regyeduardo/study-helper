@@ -45,10 +45,10 @@ func (c Config) SeeWith(provider, model string, maxTokens int, limit time.Durati
 	}, nil
 }
 
-// SeeFull is SeeWith for high-quality Ata vision calls (AREA, LER_TELA, SENTIDO_TELA, VER_TAREFA, MARCAR, speakersFromTiles):
-// it does NOT forcibly disable model reasoning and also returns finish_reason so the caller can double max_tokens on truncation.
+// SeeFull is SeeWith for Ata/unified screen vision calls: disables thinking (or requests minimal effort)
+// to prevent reasoning-token blowups on vision frames, resizes images to <= 1280px JPEG, and returns finish_reason.
 func (c Config) SeeFull(provider, model string, maxTokens int, limit time.Duration, spend func(float64)) (func(ctx context.Context, images []string, prompt string) (string, string, error), error) {
-	return c.seeWith(provider, model, maxTokens, limit, true, spend)
+	return c.seeWith(provider, model, maxTokens, limit, false, spend)
 }
 
 func (c Config) seeWith(provider, model string, maxTokens int, limit time.Duration, keepThinking bool, spend func(float64)) (func(ctx context.Context, images []string, prompt string) (string, string, error), error) {
@@ -63,13 +63,17 @@ func (c Config) seeWith(provider, model string, maxTokens int, limit time.Durati
 	c = c.withDefaults()
 	if provider == "anthropic" {
 		return func(ctx context.Context, images []string, prompt string) (string, string, error) {
-			return c.seeAnthropic(ctx, model, maxTokens, limit, images, prompt, spend)
+			resized := make([]string, len(images))
+			for i, img := range images {
+				resized[i] = ResizeJPEGDataURL(img, visionMaxWidth, visionJPEGQuality)
+			}
+			return c.seeAnthropic(ctx, model, maxTokens, limit, resized, prompt, spend)
 		}, nil
 	}
 	return func(ctx context.Context, images []string, prompt string) (string, string, error) {
 		content := make([]map[string]any, 0, len(images)+1)
 		for _, image := range images {
-			content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": image}})
+			content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": ResizeJPEGDataURL(image, visionMaxWidth, visionJPEGQuality)}})
 		}
 		content = append(content, map[string]any{"type": "text", "text": prompt})
 		body := map[string]any{"model": model, "max_tokens": maxTokens, "messages": []map[string]any{{"role": "user", "content": content}}}

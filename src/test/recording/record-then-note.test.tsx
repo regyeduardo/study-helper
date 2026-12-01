@@ -319,29 +319,29 @@ describe('Gravação pronta: vídeo', () => {
     expect(sentOf(saveRecording)).toMatchObject({ writes: [{ agent: 'lesson', analyze: 'transcricao' }] })
   })
 
-  it('a Ata de um vídeo vai passo a passo, sem abrir nada, e "Mais opções" diz qual', async () => {
+  it('a Ata de um vídeo vai por padrão com "Só a transcrição", e "Mais opções" permite escolher quadros', async () => {
     const saveRecording = spyOnSave()
     open()
     toggle('Ata')
     moreOptions()
     const analysis = within(dialog()).getByRole('radiogroup', { name: 'O que a IA analisa' })
-    expect(within(analysis).getByRole('radio', { name: /Transcrição \+ quadros do vídeo/ })).toHaveAttribute('aria-checked', 'true')
+    expect(within(analysis).getByRole('radio', { name: /Só a transcrição/ })).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(within(analysis).getByRole('radio', { name: /Transcrição \+ quadros do vídeo/ }))
     save()
     await waitFor(() => expect(saveRecording).toHaveBeenCalled())
     expect(sentOf(saveRecording)).toMatchObject({ writes: [{ agent: 'meeting', analyze: 'quadros' }] })
   })
 
-  // T177 (o dono escolheu B em 25/11): a Ata, a Aula e a Explicação de um vídeo têm as mesmas três escolhas
-  it.each(['Ata', 'Aula'])('na %s de um vídeo vêm as mesmas três escolhas, e sem abrir nada vai o passo a passo', async name => {
+  it.each(['Ata', 'Aula'])('na %s de um vídeo vêm as mesmas três escolhas, e sem abrir nada vai "Só a transcrição"', async name => {
     const saveRecording = spyOnSave()
     open()
     toggle(name)
     moreOptions()
     const analysis = within(dialog()).getByRole('radiogroup', { name: 'O que a IA analisa' })
-    expect(within(analysis).getAllByRole('radio').map(radio => radio.textContent)).toEqual(['Transcrição + quadros do vídeo', 'Só a transcrição', 'Tudo numa chamada'])
+    expect(within(analysis).getAllByRole('radio').map(radio => radio.textContent)).toEqual(['Só a transcrição', 'Transcrição + quadros do vídeo', 'Tudo numa chamada'])
     save()
     await waitFor(() => expect(saveRecording).toHaveBeenCalled())
-    expect(sentOf(saveRecording)).toMatchObject({ writes: [{ agent: name === 'Ata' ? 'meeting' : 'lesson', analyze: 'quadros' }] })
+    expect(sentOf(saveRecording)).toMatchObject({ writes: [{ agent: name === 'Ata' ? 'meeting' : 'lesson', analyze: 'transcricao' }] })
   })
 
   it('a Ata com "Só a transcrição" vai sem ler a tela', async () => {

@@ -56,7 +56,7 @@ describe('the model selector at generation time', () => {
     expect(make).toBeEnabled()
   })
 
-  it('for a recording, the Ata dialog no longer has the box "o modelo de vídeo também escreve o documento": each step has its own model (FR-072)', async () => {
+  it('for a recording, the Ata dialog defaults to "Só a transcrição" and shows "Modelos por passo" when opting into "Transcrição + quadros do vídeo"', async () => {
     const generateAta = vi.fn(async () => undefined)
     studyLibrary()
     useJobsStore.setState({ generateAta })
@@ -65,9 +65,9 @@ describe('the model selector at generation time', () => {
     render(<AtaPartsDialog fileId={meta.id} />)
     expect(screen.getByLabelText('Modelo da IA')).toHaveValue(A.uid)
     expect(screen.queryByLabelText(/também escreve o documento/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: /Transcrição \+ quadros do vídeo/ }))
     expect(screen.getByRole('group', { name: 'Modelos por passo' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Gerar' }))
-    // T177: the step by step is "quadros" now ("transcricao" is "Só a transcrição")
     expect(generateAta).toHaveBeenCalledWith(meta.id, ['resumo'], undefined, { model: A.uid }, 'home', '', undefined, 'quadros')
   })
 

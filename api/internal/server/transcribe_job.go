@@ -596,6 +596,49 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 			}()
 		}
 	}
+	// Layer 1 (free local OCR): for videos without opt-in LLM vision, sample keyframes and run local tesseract-ocr
+	// in parallel with Whisper so exact screen terms and summaries feed Polish and Notas filhas at $0 and ~0s extra.
+	type localOCROutcome struct {
+		screens []transcribe.MarkedScreen
+		terms   []string
+	}
+	var localOCRDone chan localOCROutcome
+	ocrCtx, stopOCR := context.WithCancel(ctx)
+	defer stopOCR()
+	if !reading && strings.HasPrefix(row.Media.Mime, "video/") {
+		localOCRDone = make(chan localOCROutcome, 1)
+		go func() {
+			// Reuse browser OCR or already-indexed server OCR if present; otherwise run fast I-frame local OCR.
+			if before.Recording != nil && len(before.Recording.ScreenIndex) > 0 {
+				var own struct {
+					Screens []transcribe.MarkedScreen `json:"screens"`
+				}
+				if json.Unmarshal(before.Recording.ScreenIndex, &own) == nil && hasTexts(own.Screens) {
+					all := make([][]transcribe.OcrText, 0, len(own.Screens))
+					for _, s := range own.Screens {
+						if len(s.Texts) > 0 {
+							all = append(all, s.Texts)
+						}
+					}
+					localOCRDone <- localOCROutcome{screens: own.Screens, terms: transcribe.VoteTerms(all).Exact}
+					return
+				}
+			}
+			if kept := srv.keptIndexOf(ocrCtx, plan.userID, row); kept != nil && hasTexts(kept.Screens) {
+				all := make([][]transcribe.OcrText, 0, len(kept.Screens))
+				for _, s := range kept.Screens {
+					if len(s.Texts) > 0 {
+						all = append(all, s.Texts)
+					}
+				}
+				localOCRDone <- localOCROutcome{screens: kept.Screens, terms: transcribe.VoteTerms(all).Exact}
+				return
+			}
+			ocrScreens, ocrTerms, _ := transcribe.FastLocalOCR(ocrCtx, srv.ffmpegPath(), media, workdir)
+			localOCRDone <- localOCROutcome{screens: ocrScreens, terms: ocrTerms}
+		}()
+	}
+
 	startedAt := srv.now()
 	result, err := hearWith(ctx, plan, cfg, media, volumes, workdir)
 	_, audioProvider := plan.engineName()
@@ -681,11 +724,48 @@ func (srv *Server) transcribeInGo(ctx context.Context, start JobStart, plan *goT
 		recording.Warning = strings.TrimSpace(recording.Warning + " A tela não foi lida: " + skipped)
 	}
 
+	// Collect free local OCR results (ran in parallel with Whisper) and persist unified screen reading.
+	if localOCRDone != nil {
+		var ocr localOCROutcome
+		select {
+		case ocr = <-localOCRDone:
+		case <-time.After(15 * time.Second):
+			stopOCR()
+		case <-ctx.Done():
+			stopOCR()
+		}
+		if len(ocr.terms) > 0 {
+			seenTerm := map[string]bool{}
+			merged := make([]string, 0, len(recording.ScreenTerms)+len(ocr.terms))
+			for _, t := range append(append([]string{}, recording.ScreenTerms...), ocr.terms...) {
+				if t != "" && !seenTerm[t] {
+					seenTerm[t] = true
+					merged = append(merged, t)
+				}
+			}
+			recording.ScreenTerms = merged
+		}
+		if len(ocr.screens) > 0 && len(recording.ScreenSummary) == 0 {
+			recording.ScreenSummary = transcribe.BuildOCRScreenSummaries(ocr.screens)
+		}
+	}
+
+	// Feed exact screen terms (from local OCR and/or vision) into Polish so names/acronyms/URLs are fixed in the transcript itself.
+	polishTerms := terms
+	if len(recording.ScreenTerms) > 0 {
+		extra := strings.Join(recording.ScreenTerms, ", ")
+		if strings.TrimSpace(polishTerms) == "" {
+			polishTerms = extra
+		} else {
+			polishTerms = polishTerms + ", " + extra
+		}
+	}
+
 	say("Dando título, nomes e revisando a transcrição", nil)
 	polishedAt := time.Now()
 	title := ""
 	if chat != nil {
-		recording, title = transcribe.Polish(ctx, recording, chat, terms, plan.instruction)
+		recording, title = transcribe.Polish(ctx, recording, chat, polishTerms, plan.instruction)
 	}
 	stages = append(stages, transcribe.Stage{Name: "Acabamento: título, nomes e revisão", MS: time.Since(polishedAt).Milliseconds()})
 	heard := map[string]any{"screen": looked}

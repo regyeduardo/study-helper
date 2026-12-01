@@ -34,7 +34,7 @@ func fakeWriter(t *testing.T, answers map[string]string) (*httptest.Server, *syn
 			}
 		}
 		for piece, answer := range answers {
-			if strings.Contains(system, piece) {
+			if strings.Contains(system, piece) || strings.Contains(user, piece) {
 				seen.Store(piece, user)
 				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]any{"content": answer}}}, "usage": map[string]any{"cost": 0.0001}})
 				return
@@ -385,9 +385,8 @@ func TestAnAtaFromATranscribedRecordingIsWrittenInGoInTheNotesFolder(t *testing.
 func TestTheAtaByStepsIsWrittenInGoFromTheTranscription(t *testing.T) {
 	h := newHarness(t)
 	ana, anaID, _, chromium := writerAccount(t, h, map[string]string{
-		"Você prepara o CONTEXTO de uma reunião":          `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`,
-		"Você monta a LINHA DO TEMPO INTERNA":             `{"assuntos": [{"assunto": "Planilha", "estado_final": "fica para sexta"}]}`,
-		"Você escreve, em português do Brasil, uma parte": "# Orçamento do trimestre\n\n- A planilha fica para sexta [▸ 00:05]",
+		"ETAPA 1 — CONTEXTO, GLOSSÁRIO E ESTADO FINAL": `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": [], "assuntos": [{"assunto": "Planilha", "estado_final": "fica para sexta"}]}`,
+		"ETAPA 2 — REDAÇÃO DA ATA":                     "# Orçamento do trimestre\n\n- A planilha fica para sexta [▸ 00:05]",
 	})
 	noteIn(t, h, anaID, "g1", "Reunião 28-11-2026, 14-05-00", `{"id":"g1","name":"Reunião 28-11-2026, 14-05-00","type":"audio","origin":{"input":"recording","name":"Reunião 28-11-2026, 14-05-00.webm","mime":"audio/webm"}}`, "")
 	transcript := `{"recording":{"blocks":[{"speaker":"speaker_0","start":5,"end":9,"text":"A planilha fica para sexta."}],"speakers":[{"id":"speaker_0","name":"Ana"}],"marks":[]},"transcript":null}`

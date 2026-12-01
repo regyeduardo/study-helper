@@ -49,7 +49,7 @@ func TestAVisionModelTheServerCannotAskSaysWhy(t *testing.T) {
 	}
 }
 
-func TestSeeFullKeepsThinkingEnabledAndReportsFinishReason(t *testing.T) {
+func TestSeeFullDisablesThinkingAndReportsFinishReason(t *testing.T) {
 	var asked map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&asked)
@@ -69,7 +69,7 @@ func TestSeeFullKeepsThinkingEnabledAndReportsFinishReason(t *testing.T) {
 	if err != nil || answer != `{"tela": "Jira"}` || finish != "stop" || spent != 0.001 {
 		t.Fatalf("%q %q %v %v", answer, finish, err, spent)
 	}
-	if _, disabled := asked["reasoning"]; disabled {
-		t.Fatalf("SeeFull must not disable reasoning, got %v", asked["reasoning"])
+	if _, hasReasoning := asked["reasoning"]; !hasReasoning {
+		t.Fatalf("SeeFull must disable or minimize reasoning to prevent thinking-token blowups, got %v", asked)
 	}
 }

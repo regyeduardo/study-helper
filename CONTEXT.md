@@ -22,6 +22,10 @@ _Avoid_: entrada gravada, captura
 O texto falado de uma mídia, com quem falou e quando. Faz parte da **Nota de mídia**, não é **Nota** própria, e continua lá se a mídia for apagada.
 _Avoid_: nota de transcrição
 
+**Leitura de tela**:
+O registro visual único extraído dos quadros de um vídeo (telas relevantes, nomes de participantes e contexto visual). Pertence à **Nota de mídia**, é produzido uma única vez e reaproveitado pela **Transcrição**, pelo Chat e por todas as **Notas filhas**.
+_Avoid_: visão da ata, leitura de quadros separada, OCR separado
+
 **Nota filha**:
 Uma **Nota** feita a partir de outra **Nota**, de qualquer tipo (ex.: uma Ata gerada de uma **Nota de mídia**, uma Explicação gerada de uma Aula); uma nota tem zero ou várias notas filhas.
 _Avoid_: nota derivada, sub-nota
@@ -46,6 +50,7 @@ _Avoid_: simulado, quiz, banco de questões
 
 - Uma **Nota** tem zero ou várias **Notas filhas** (as notas feitas dela), e cada nota filha tem uma única nota mãe; a família pode ter vários níveis (filhas, netas).
 - Toda **Gravação** é uma **Nota de mídia**; nem toda **Nota de mídia** é **Gravação**.
+- Uma **Nota de mídia** de vídeo tem no máximo uma **Leitura de tela**, compartilhada com a sua **Transcrição** e todas as suas **Notas filhas**.
 - Uma **Nota** tem zero ou vários **Artefatos**; um artefato pertence a uma única nota.
 - Um **Artefato** tem zero ou vários **Subartefatos** (um mapa mental tem a sua conversa); a conversa do Tutor é artefato da nota, não de um mapa.
 

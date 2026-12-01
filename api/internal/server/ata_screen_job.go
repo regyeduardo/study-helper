@@ -298,38 +298,41 @@ func (srv *Server) screenToRead(ctx context.Context, userID, fileID string, rec 
 	return screen, &seeingAtaAI{serverAtaAI: ai, provider: provider, model: model}, nil
 }
 
-// screenOfAta is the screen the Ata reads, and the AI that writes and sees it (generateAta): "Transcrição + quadros do vídeo", checked
-// before anything is asked (the error is why it cannot be read); a kept video without a choice, the screen when it can be read, as the
-// app opens its frames, and the transcription alone when not; anything else, no screen.
+// screenOfAta returns the screen to read for an Ata: ONLY when the user explicitly opted into "quadros"
+// ("Transcrição + quadros do vídeo"). Standard ("transcricao" or unset) uses cached local OCR at $0 / 0 vision calls.
+// If Layer 2 vision was already cached on the media note (rec.ScreenVision), it skips the vision probe completely.
 func (srv *Server) screenOfAta(ctx context.Context, userID, fileID, kind, asked string, rec transcribe.Recording, ai *serverAtaAI, say func(string)) (*generate.AtaScreen, generate.AtaAI, error) {
-	if kind != "video" || (asked != "quadros" && asked != "") {
+	if kind != "video" || asked != "quadros" {
 		return nil, ai, nil
 	}
 	if why := ai.cannotWrite("context", "write"); why != "" {
 		return nil, nil, errors.New(why)
 	}
-	if asked == "" {
-		if row, err := findRow(srv.db, userID, fileID); err != nil || row == nil || row.Media == nil || row.Media.Status != "stored" {
-			return nil, ai, nil
-		}
+	if rec.ScreenVision && (len(rec.ScreenSummary) > 0 || len(rec.Frames) > 0) {
+		return &generate.AtaScreen{Strict: false}, ai, nil
 	}
 	screen, seeing, err := srv.screenToRead(ctx, userID, fileID, rec, ai, say)
 	if err != nil {
-		if asked == "" && ctx.Err() == nil {
-			return nil, ai, nil
-		}
 		return nil, nil, err
 	}
-	screen.Strict = asked == "quadros"
+	screen.Strict = true
 	return screen, seeing, nil
 }
 
-// lookAtVideo is the screen of a video read step by step for an Aula or an Explicação (lookAtVideo), added to what it is written from. A note
-// whose transcription has no moments (an old one, only text) says so: the screen chosen is never left out without a word.
+// lookAtVideo is the screen of a video read step by step for an Aula or an Explicação (lookAtVideo), added to what it is written from.
+// Reuses permanently cached Leitura de tela when available (0 vision calls), and caches on-demand vision upgrades back onto the media note.
 func (srv *Server) lookAtVideo(userID, fileID string, rec *transcribe.Recording, chosen ataModels, startedAt time.Time) func(ctx context.Context, say func(string)) (string, error) {
 	return func(ctx context.Context, say func(string)) (string, error) {
 		if rec == nil || len(rec.Blocks) == 0 {
 			return "", unreadScreen(noMoments)
+		}
+		if rec.ScreenVision && (len(rec.ScreenSummary) > 0 || len(rec.Frames) > 0) {
+			say("Reaproveitando leitura de tela já salva na nota")
+			read, _, _, err := generate.ReadVideoScreenCached(ctx, *rec, generate.AtaScreen{}, &serverAtaAI{srv: srv, chosen: chosen, used: map[string]string{}}, say, startedAt)
+			if err != nil || read == "" {
+				return "", err
+			}
+			return screenReadHead + read, nil
 		}
 		ai := &serverAtaAI{srv: srv, chosen: chosen, used: map[string]string{}}
 		if why := ai.cannotWrite("context"); why != "" {
@@ -339,12 +342,17 @@ func (srv *Server) lookAtVideo(userID, fileID string, rec *transcribe.Recording,
 		if err != nil {
 			return "", err
 		}
-		read, err := generate.ReadVideoScreen(ctx, *rec, *screen, seeing, say, startedAt)
+		read, summary, exact, err := generate.ReadVideoScreenCached(ctx, *rec, *screen, seeing, say, startedAt)
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
 			return "", unreadScreen(err.Error())
+		}
+		if seeing.HasVision() {
+			if cErr := srv.keepScreenReading(ctx, userID, fileID, summary, exact, true); cErr != nil {
+				srv.logf("telas: %s: cache de leitura de tela não salvo: %v", fileID, cErr)
+			}
 		}
 		if cost := ai.Cost(); cost != nil {
 			srv.logf("telas: %s: a tela lida para a nota, US$ %.4f", fileID, *cost)
@@ -526,6 +534,61 @@ func (srv *Server) keepTileNames(ctx context.Context, userID, fileID string, spe
 		meta["words"], meta["readingMinutes"], meta["updated"] = wordCount(said), readingMinutes(said), srv.stamp()
 		return row.Name, true
 	})
+}
+
+// keepScreenReading permanently caches the unified Leitura de tela (screenSummary, screenTerms, screenVision)
+// inside the media note's `transcript` part so all future Notas filhas and Chat reuse it at $0 / 0s (Option A).
+func (srv *Server) keepScreenReading(ctx context.Context, userID, fileID string, summary []transcribe.ScreenSummaryItem, terms []string, visionDone bool) error {
+	row, err := findRow(srv.db, userID, fileID)
+	if err != nil || row == nil || row.RemovedAt != nil {
+		return errors.New("a nota não está mais lá")
+	}
+	raw := srv.readPartBytes(ctx, userID, row, "transcript")
+	if len(raw) == 0 {
+		return errors.New("a gravação não abriu")
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return errors.New("a gravação não abriu")
+	}
+	var recMap map[string]json.RawMessage
+	if err := json.Unmarshal(doc["recording"], &recMap); err != nil || recMap == nil {
+		return errors.New("a gravação não abriu")
+	}
+	if len(summary) > 0 {
+		if b, err := json.Marshal(summary); err == nil {
+			recMap["screenSummary"] = b
+		}
+	}
+	if len(terms) > 0 {
+		var prev []string
+		_ = json.Unmarshal(recMap["screenTerms"], &prev)
+		seen := map[string]bool{}
+		merged := make([]string, 0, len(prev)+len(terms))
+		for _, t := range append(prev, terms...) {
+			if t != "" && !seen[t] {
+				seen[t] = true
+				merged = append(merged, t)
+			}
+		}
+		if b, err := json.Marshal(merged); err == nil {
+			recMap["screenTerms"] = b
+		}
+	}
+	if visionDone {
+		recMap["screenVision"] = json.RawMessage(`true`)
+	}
+	recBytes, err := json.Marshal(recMap)
+	if err != nil {
+		return err
+	}
+	doc["recording"] = recBytes
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	_, err = srv.writePart(ctx, userID, fileID, "transcript", body)
+	return err
 }
 
 // readsAsTranscript: a Leitura, or a note of media (file-types.ts, readsAsTranscript): its text is its transcription.

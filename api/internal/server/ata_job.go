@@ -94,12 +94,13 @@ func (a *serverAtaAI) Text(ctx context.Context, pass, system, user string, o gen
 		temperature = *o.Temperature
 	}
 	opts := transcribe.AskOptions{
-		MaxTokens:    maxTokens,
-		Temperature:  &temperature,
-		JSONMode:     o.JSON,
-		JSONSchema:   o.JSONSchema,
-		CacheSystem:  o.CacheSystem || o.SharedPrefix != "",
-		SharedPrefix: o.SharedPrefix,
+		MaxTokens:       maxTokens,
+		Temperature:     &temperature,
+		JSONMode:        o.JSON,
+		JSONSchema:      o.JSONSchema,
+		CacheSystem:     o.CacheSystem || o.SharedPrefix != "",
+		SharedPrefix:    o.SharedPrefix,
+		ReasoningEffort: o.ReasoningEffort,
 	}
 	validate := func(text string, _ transcribe.Usage) error {
 		if o.JSON && generate.JSONIn(text) == nil {
@@ -142,12 +143,13 @@ func (a *serverAtaAI) StreamText(ctx context.Context, pass, system, user string,
 		temperature = *o.Temperature
 	}
 	opts := transcribe.AskOptions{
-		MaxTokens:    maxTokens,
-		Temperature:  &temperature,
-		JSONMode:     o.JSON,
-		JSONSchema:   o.JSONSchema,
-		CacheSystem:  o.CacheSystem || o.SharedPrefix != "",
-		SharedPrefix: o.SharedPrefix,
+		MaxTokens:       maxTokens,
+		Temperature:     &temperature,
+		JSONMode:        o.JSON,
+		JSONSchema:      o.JSONSchema,
+		CacheSystem:     o.CacheSystem || o.SharedPrefix != "",
+		SharedPrefix:    o.SharedPrefix,
+		ReasoningEffort: o.ReasoningEffort,
 	}
 	text, usage, _, err := a.srv.StreamWithFallback(withStage(ctx, "ata_"+pass), use, pick, user, system, opts, onDelta, nil)
 	if err != nil {
@@ -396,6 +398,11 @@ func (srv *Server) ataPlan(ctx context.Context, userID string, args []json.RawMe
 		if done.Renamed {
 			if err := srv.keepTileNames(ctx, userID, fileID, done.Recording.Speakers); err != nil {
 				return fail("Os nomes de quem fala não foram guardados na gravação: " + err.Error() + ".")
+			}
+		}
+		if done.ScreenVisionDone {
+			if err := srv.keepScreenReading(ctx, userID, fileID, done.ScreenSummary, done.ScreenTerms, true); err != nil {
+				srv.logf("telas: %s: cache de leitura de tela não salvo: %v", fileID, err)
 			}
 		}
 		srv.jobSays(start.ID, userID, "Salvando", nil)

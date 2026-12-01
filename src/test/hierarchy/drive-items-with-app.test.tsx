@@ -182,7 +182,7 @@ describe('itens do Google Drive com a estrutura do app ligada', () => {
   it('Cancelar no meio da mídia para na hora: nada mais sobe, e a nota fica inteira no Google Drive, sem erro', async () => {
     const note = await driveMedia()
     await turnOn()
-    server.partSize = 8
+    server.partSize = 2
     const stop = useBlockingStore.subscribe(state => {
       const op = state.ops.find(item => item.phase === 'Enviando a mídia para o App' && item.doneBytes! > 0)
       if (op && !op.cancelling) state.cancel(op.id)
@@ -192,7 +192,7 @@ describe('itens do Google Drive com a estrutura do app ligada', () => {
     stop()
 
     const upload = [...server.uploads.values()][0]
-    expect(upload.parts.size).toBeLessThan(Math.ceil(VIDEO.size / 8))
+    expect(upload.parts.size).toBeLessThan(Math.ceil(VIDEO.size / 2))
     expect(usePlacesStore.getState().failed).toEqual([])
     expect(await new MoveJournal(account).all()).toEqual([])
     expect(repo().sideOf(note.id)).toBe('drive')

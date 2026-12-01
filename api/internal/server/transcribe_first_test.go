@@ -52,7 +52,7 @@ func transcribingWriter(t *testing.T, answers map[string]string) (*httptest.Serv
 				}
 			}
 			for piece, answer := range answers {
-				if strings.Contains(system, piece) {
+				if strings.Contains(system, piece) || strings.Contains(user, piece) {
 					seen.Store(piece, user)
 					_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]any{"content": answer}}}, "usage": map[string]any{"cost": 0.0001}})
 					return
@@ -103,9 +103,8 @@ func transcribed(t *testing.T, h *harness, userID string) string {
 func TestAnAtaOfARecordingNotYetTranscribedIsTranscribedInGoFirst(t *testing.T) {
 	h := newHarness(t)
 	ana, anaID, seen, chromium := untranscribedRecording(t, h, map[string]string{
-		"Você prepara o CONTEXTO de uma reunião":          `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": []}`,
-		"Você monta a LINHA DO TEMPO INTERNA":             `{"assuntos": [{"assunto": "Orçamento", "estado_final": "fecha na sexta"}]}`,
-		"Você escreve, em português do Brasil, uma parte": "# Orçamento da sexta\n\n- O orçamento fecha na sexta [▸ 00:00]",
+		"ETAPA 1 — CONTEXTO, GLOSSÁRIO E ESTADO FINAL": `{"assunto": "Orçamento", "contexto": "Revisão.", "pessoas": [], "glossario": [], "assuntos": [{"assunto": "Orçamento", "estado_final": "fecha na sexta"}]}`,
+		"ETAPA 2 — REDAÇÃO DA ATA":                     "# Orçamento da sexta\n\n- O orçamento fecha na sexta [▸ 00:00]",
 	})
 	_, body := h.do(ana, call{method: http.MethodPost, path: "/v1/jobs", body: map[string]any{"call": "generateAta", "args": []any{"g1", []string{"resumo"}, nil, map[string]any{}, "home", ""}, "fileId": "g1", "title": "Ata"}})
 	job := waitJob(t, h, ana, body["id"].(string))
@@ -126,7 +125,7 @@ func TestAnAtaOfARecordingNotYetTranscribedIsTranscribedInGoFirst(t *testing.T) 
 	if text := h.srv.readPart(context.Background(), anaID, ata, "text"); !strings.Contains(text, "# Orçamento da sexta") || !strings.Contains(text, "## Resumo") {
 		t.Fatalf("ata %q", text)
 	}
-	if asked, _ := seen.Load("Você escreve, em português do Brasil, uma parte"); !strings.Contains(asked.(string), "O orçamento fecha na sexta.") {
+	if asked, _ := seen.Load("ETAPA 2 — REDAÇÃO DA ATA"); !strings.Contains(asked.(string), "O orçamento fecha na sexta.") {
 		t.Fatalf("asked %q", asked)
 	}
 }

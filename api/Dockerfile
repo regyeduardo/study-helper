@@ -14,8 +14,9 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/estudo-juntar-nome
 
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg \
+ && apt-get install -y --no-install-recommends ca-certificates curl ffmpeg tesseract-ocr tesseract-ocr-por tesseract-ocr-eng \
  && apt-get clean \
+ && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data estudo \
  && mkdir -p /data && chown estudo /data
 COPY --from=build /out/estudo /usr/local/bin/estudo

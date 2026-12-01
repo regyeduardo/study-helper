@@ -10,7 +10,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/regyeduardo/study-helper/api/internal/generate"
 	"github.com/regyeduardo/study-helper/api/internal/transcribe"
 )
 
@@ -26,10 +25,12 @@ func streamingFakeWriter(t *testing.T, answers map[string]string) *httptest.Serv
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		system := ""
+		system, user := "", ""
 		for _, m := range body.Messages {
 			if m.Role == "system" {
 				system = m.Content
+			} else {
+				user = m.Content
 			}
 		}
 		matched := ""
@@ -37,7 +38,7 @@ func streamingFakeWriter(t *testing.T, answers map[string]string) *httptest.Serv
 			if piece == "*" {
 				continue
 			}
-			if strings.Contains(system, piece) {
+			if strings.Contains(system, piece) || strings.Contains(user, piece) {
 				matched = answer
 				break
 			}
@@ -113,11 +114,10 @@ func TestAtaStreamsProgressivelyAndCreatesGeneratingNoteImmediately(t *testing.T
 		t.Fatal(err)
 	}
 
-	// Override fake AI with JSON for ENTENDER/ESTADO_FINAL and Markdown for write
+	// Override fake AI with unified JSON for ETAPA 1 and Markdown for ETAPA 2 write
 	ai := streamingFakeWriter(t, map[string]string{
-		generate.AtaPrompt("ENTENDER")[:30]:     `{"assunto":"Planejamento Q1","contexto":"Alinhamento.","pessoas":[{"nome":"Ana","papel":"Líder","participou":true,"prova":"00:05"}],"telas":[],"cartoes":[],"glossario":[],"erros_de_leitura_da_tela":[]}`,
-		generate.AtaPrompt("ESTADO_FINAL")[:30]: `{"assuntos":[{"assunto":"Entrega","importancia":"1","passos":["00:05 · decidido · Ana envia sexta"],"estado_final":"Ana envia sexta","descartado":[]}],"prazos":[],"compromissos":[{"quem":"Ana","o_que":"Enviar relatório","prazo":"sexta","minuto":"00:05","vale_no_fim":true,"mudou":""}],"pedidos_sem_aceite":[],"nao_ficou_claro":[],"conflitos_com_a_tela":[]}`,
-		"*":                                     "# Planejamento Q1\n\n## Decisões\n- Ana envia relatório sexta [▸ 00:05]\n",
+		"ETAPA 1 — CONTEXTO, GLOSSÁRIO E ESTADO FINAL": `{"assunto":"Planejamento Q1","contexto":"Alinhamento.","pessoas":[{"nome":"Ana","papel":"Líder","participou":true,"prova":"00:05"}],"telas":[],"cartoes":[],"glossario":[],"erros_de_leitura_da_tela":[],"assuntos":[{"assunto":"Entrega","importancia":"1","passos":["00:05 · decidido · Ana envia sexta"],"estado_final":"Ana envia sexta","descartado":[]}],"prazos":[],"compromissos":[{"quem":"Ana","o_que":"Enviar relatório","prazo":"sexta","minuto":"00:05","vale_no_fim":true,"mudou":""}],"pedidos_sem_aceite":[],"nao_ficou_claro":[],"conflitos_com_a_tela":[]}`,
+		"*": "# Planejamento Q1\n\n## Decisões\n- Ana envia relatório sexta [▸ 00:05]\n",
 	})
 	h.srv.cfg.AI = AIConfig{Keys: map[string]string{"openrouter": "or"}, Origins: map[string]string{"openrouter": ai.URL}}
 

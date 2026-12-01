@@ -407,6 +407,9 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 				return row.Name, true
 			})
 			srv.live.endStreamWithReason(userID, fileID, start.ID, "done", "")
+			if req.UploadID != "" {
+				srv.cleanupTempUpload(context.Background(), userID, req.UploadID)
+			}
 			result, _ := json.Marshal(map[string]any{"fileId": fileID, "title": title, "noteType": noteType, "place": "app"})
 			srv.completeJob(start.ID, userID, result)
 			return nil
@@ -419,6 +422,9 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 
 	// If this job was requested for a Local note, return the generated note inline (FR-027) without persisting in App library.
 	if srv.isLocalJob(start.ID) {
+		if req.UploadID != "" {
+			srv.cleanupTempUpload(context.Background(), userID, req.UploadID)
+		}
 		result, _ := json.Marshal(map[string]any{
 			"title":    title,
 			"noteType": noteType,
@@ -434,6 +440,9 @@ func (srv *Server) runStartNewContent(ctx context.Context, start JobStart, userI
 	})
 	if err != nil {
 		return srv.jobFailed(start, userID, "Não deu para salvar a nota: "+err.Error())
+	}
+	if req.UploadID != "" {
+		srv.cleanupTempUpload(context.Background(), userID, req.UploadID)
 	}
 	result, _ := json.Marshal(map[string]any{"fileId": fileID, "title": title, "noteType": noteType, "place": "app"})
 	srv.completeJob(start.ID, userID, result)

@@ -885,10 +885,18 @@ func (c Config) askMeasured(ctx context.Context, provider, model, user, system s
 	sendMaxTokens := true
 	var degradations []string
 
+	openRouterExplicitCache := func() bool {
+		if provider != "openrouter" {
+			return false
+		}
+		low := strings.ToLower(model)
+		return strings.Contains(low, "claude") || strings.Contains(low, "gemini")
+	}
+
 	buildMessages := func() []map[string]any {
 		msgs := make([]map[string]any, 0, 2)
 		if system != "" {
-			if (o.CacheSystem || o.SharedPrefix != "") && provider == "openrouter" && strings.Contains(strings.ToLower(model), "claude") {
+			if (o.CacheSystem || o.SharedPrefix != "") && openRouterExplicitCache() {
 				msgs = append(msgs, map[string]any{
 					"role": "system",
 					"content": []map[string]any{{
@@ -902,7 +910,7 @@ func (c Config) askMeasured(ctx context.Context, provider, model, user, system s
 			}
 		}
 		if strings.TrimSpace(o.SharedPrefix) != "" {
-			if provider == "openrouter" && strings.Contains(strings.ToLower(model), "claude") {
+			if openRouterExplicitCache() {
 				msgs = append(msgs, map[string]any{
 					"role": "user",
 					"content": []map[string]any{

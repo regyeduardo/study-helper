@@ -107,15 +107,17 @@ func writePart(ctx context.Context, part string, m Material, c Context, ai AtaAI
 	if n := len(m.Recording.Blocks); n > 0 {
 		dur = m.Recording.Blocks[n-1].End
 	}
-	system := ataPartSystemFor(part, dur)
-	user := c.ContextoGeral
-	if strings.TrimSpace(user) == "" {
-		user = "Escreva esta parte da ata conforme as instruções."
+	sys := ataPartSystemFor(part, dur)
+	contexto := strings.TrimSpace(c.ContextoGeral)
+	if contexto == "" {
+		contexto = "Escreva esta parte da ata conforme as instruções."
 	}
-	raw, err := ai.Text(ctx, "write", system, user, TextOptions{
-		Max:          6000,
-		SharedPrefix: m.SharedContext(),
-		CacheSystem:  true,
+	user := "ETAPA 2 — REDAÇÃO DA ATA.\n\n" + sys + "\n\n--- CONTEXTO E ESTADO FINAL RESOLVIDO ---\n" + contexto
+	raw, err := ai.Text(ctx, "write", ataSharedSystem, user, TextOptions{
+		Max:             6000,
+		SharedPrefix:    m.SharedContext(),
+		CacheSystem:     true,
+		ReasoningEffort: "low",
 	})
 	if err != nil {
 		return "", "", nil, err
@@ -193,10 +195,13 @@ type AtaResult struct {
 	Markdown string
 	Title    string
 	Stages   []transcribe.Stage
-	// With the screen: the prints the Ata points at, and the recording with the voices named by the call's tiles (Renamed: changed).
-	Images    []AtaImage
-	Recording transcribe.Recording
-	Renamed   bool
+	// With the screen: the recording with newly named voices, plus unified screen summaries to cache on the media note.
+	Images           []AtaImage
+	Recording        transcribe.Recording
+	Renamed          bool
+	ScreenSummary    []transcribe.ScreenSummaryItem
+	ScreenTerms      []string
+	ScreenVisionDone bool
 }
 
 type partResult struct {
@@ -271,27 +276,29 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 			return AtaResult{}, fmt.Errorf("modelo da ata desconhecido: %s", request.Model)
 		}
 		progress("Escrevendo a ata no modelo " + name)
-		user := c.ContextoGeral
-		if strings.TrimSpace(user) == "" {
-			user = "Escreva a ata completa conforme as instruções."
+		contexto := strings.TrimSpace(c.ContextoGeral)
+		if contexto == "" {
+			contexto = "Escreva a ata completa conforme as instruções."
 		}
 		var raw string
 		if err := run("Modelo: "+name, func() (err error) {
 			sys := ataModelSystemFor(prompt, durationSec)
+			user := "ETAPA 2 — REDAÇÃO DA ATA.\n\n" + sys + "\n\n--- CONTEXTO E ESTADO FINAL RESOLVIDO ---\n" + contexto
 			opts := TextOptions{
-				Max:          8000,
-				SharedPrefix: material.SharedContext(),
-				CacheSystem:  true,
+				Max:             8000,
+				SharedPrefix:    material.SharedContext(),
+				CacheSystem:     true,
+				ReasoningEffort: "low",
 			}
 			if streamer, ok := ai.(StreamingAtaAI); ok && request.OnStream != nil {
 				var acc strings.Builder
-				raw, err = streamer.StreamText(ctx, "write", sys, user, opts, func(delta string) {
+				raw, err = streamer.StreamText(ctx, "write", ataSharedSystem, user, opts, func(delta string) {
 					acc.WriteString(delta)
 					request.OnStream("writing", modelDocument(acc.String()), 0, 1)
 				})
 				return
 			}
-			raw, err = ai.Text(ctx, "write", sys, user, opts)
+			raw, err = ai.Text(ctx, "write", ataSharedSystem, user, opts)
 			return
 		}); err != nil {
 			return AtaResult{}, err
@@ -325,7 +332,17 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 		if title == "" {
 			title = "Reunião"
 		}
-		return AtaResult{Markdown: markdown, Title: title, Stages: stages, Images: []AtaImage{}, Recording: seen.recording, Renamed: seen.renamed}, nil
+		return AtaResult{
+			Markdown:         markdown,
+			Title:            title,
+			Stages:           stages,
+			Images:           []AtaImage{},
+			Recording:        seen.recording,
+			Renamed:          seen.renamed,
+			ScreenSummary:    seen.summary,
+			ScreenTerms:      seen.reading.exact,
+			ScreenVisionDone: seen.visionDone,
+		}, nil
 	}
 	written := map[string]partResult{}
 	var mu sync.Mutex
@@ -421,26 +438,27 @@ func BuildAta(ctx context.Context, request AtaRequest, ai AtaAI) (AtaResult, err
 	if marked != "" {
 		out = append(out, marked)
 	}
-	// the prints asked, made from the screen (ata_screen.go); without the screen, their marks go away
+	// Automatic marked prints (MARCAR) are disabled to keep Ata fast and budgeted; strip any residual print markers.
 	requests := []PrintRequest{}
 	for _, part := range parts {
 		requests = append(requests, written[part].prints...)
 	}
 	images := map[string]AtaImage{}
-	if request.Screen != nil && len(requests) > 0 && ai.HasVision() {
-		progress(fmt.Sprintf("Fazendo os prints marcados (%d)", len(requests)))
-		if err := run("Prints marcados", func() (err error) {
-			images, err = makePrints(ctx, requests, *request.Screen, ai, seen.reading.area, seen.reading.times)
-			return
-		}); err != nil {
-			return AtaResult{}, err
-		}
-	}
 	markdown := threeLines.ReplaceAllString(placePrints(strings.Join(out, "\n"), requests, images), "\n\n")
 	markdown = FilterClosedBulletsInMarkdown(markdown, ExtractClosedItems(c.Timeline))
 	markdown = VerifyAtaCitations(markdown, voices)
 	markdown = AccentNames(LinkMoments(markdown), names)
-	return AtaResult{Markdown: strings.TrimSpace(markdown) + "\n", Title: title, Stages: stages, Images: usedImages(markdown, requests, images), Recording: seen.recording, Renamed: seen.renamed}, nil
+	return AtaResult{
+		Markdown:         strings.TrimSpace(markdown) + "\n",
+		Title:            title,
+		Stages:           stages,
+		Images:           []AtaImage{},
+		Recording:        seen.recording,
+		Renamed:          seen.renamed,
+		ScreenSummary:    seen.summary,
+		ScreenTerms:      seen.reading.exact,
+		ScreenVisionDone: seen.visionDone,
+	}, nil
 }
 
 func termsForGlossary(exact []string, speech string) string {

@@ -25,10 +25,8 @@ func (f *streamingFakeAtaAI) Cost() *float64            { return nil }
 
 func (f *streamingFakeAtaAI) Text(_ context.Context, pass, system, _ string, _ TextOptions) (string, error) {
 	switch {
-	case strings.HasPrefix(system, AtaPrompt("ENTENDER")[:30]):
-		return `{"assunto":"Planejamento Q1","contexto":"Reunião de alinhamento.","pessoas":[{"nome":"Ana","papel":"Líder","participou":true,"prova":"00:05"}],"telas":[],"cartoes":[],"glossario":[],"erros_de_leitura_da_tela":[]}`, nil
-	case strings.HasPrefix(system, AtaPrompt("ESTADO_FINAL")[:30]):
-		return `{"assuntos":[{"assunto":"Entrega","importancia":"1","passos":["00:05 · decidido · Ana envia sexta"],"estado_final":"Ana envia sexta","descartado":[]}],"prazos":[],"compromissos":[{"quem":"Ana","o_que":"Enviar relatório","prazo":"sexta","minuto":"00:05","vale_no_fim":true,"mudou":""}],"pedidos_sem_aceite":[],"nao_ficou_claro":[],"conflitos_com_a_tela":[]}`, nil
+	case pass == "context":
+		return `{"assunto":"Planejamento Q1","contexto":"Reunião de alinhamento.","pessoas":[{"nome":"Ana","papel":"Líder","participou":true,"prova":"00:05"}],"telas":[],"cartoes":[],"glossario":[],"erros_de_leitura_da_tela":[],"assuntos":[{"assunto":"Entrega","importancia":"1","passos":["00:05 · decidido · Ana envia sexta"],"estado_final":"Ana envia sexta","descartado":[]}],"prazos":[],"compromissos":[{"quem":"Ana","o_que":"Enviar relatório","prazo":"sexta","minuto":"00:05","vale_no_fim":true,"mudou":""}],"pedidos_sem_aceite":[],"nao_ficou_claro":[],"conflitos_com_a_tela":[]}`, nil
 	case pass == "write":
 		return "# Planejamento Q1\n\n## Decisões\n- Ana envia relatório na sexta [▸ 00:05]\n", nil
 	default:

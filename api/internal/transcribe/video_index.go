@@ -435,9 +435,10 @@ func IndexVideo(ctx context.Context, ffmpeg, media, dir string, progress func(fr
 			os.Remove(path)
 		}
 	}
+	screens := OCRIndexScreens(ctx, screensAt(withPhoto, times[:read], duration), photos)
 	say(1)
 	return IndexedVideo{
-		Index:  VideoIndex{Width: width, Height: height, Area: toBox(area, width, height), MadeBy: "servidor", Screens: screensAt(withPhoto, times[:read], duration), Dark: dark},
+		Index:  VideoIndex{Width: width, Height: height, Area: toBox(area, width, height), MadeBy: "servidor", Screens: screens, Dark: dark},
 		Photos: photos,
 	}, nil
 }

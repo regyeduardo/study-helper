@@ -65,8 +65,8 @@ const checked = () =>
     .filter(item => item.getAttribute('aria-checked') === 'true')
     .map(item => item.querySelector('b')!.textContent)
 const labels = () => within(field()).getAllByRole('radio').map(item => item.querySelector('b')!.textContent)
-const VIDEO_CHOICES = ['Transcrição + quadros do vídeo', 'Só a transcrição', 'Tudo numa chamada']
-const TRANSCRIPTION_CHOICES = ['Transcrição + quadros do vídeo', 'Só a transcrição']
+const VIDEO_CHOICES = ['Só a transcrição', 'Transcrição + quadros do vídeo', 'Tudo numa chamada']
+const TRANSCRIPTION_CHOICES = ['Só a transcrição', 'Transcrição + quadros do vídeo']
 const openSteps = () => fireEvent.click(screen.getByRole('button', { name: 'Modelos por passo' }))
 const videoStep = () => screen.getByRole('combobox', { name: 'Vídeo' })
 const stepNames = () => within(screen.getByRole('group', { name: 'Modelos por passo' })).getAllByRole('group').map(group => group.getAttribute('aria-label'))
@@ -111,14 +111,13 @@ describe('"Gerar desta nota"', () => {
 
   // T177 (o dono escolheu B em 25/11): de um vídeo, a Ata, a Aula e a Explicação têm as mesmas três escolhas, na mesma ordem; o passo a
   // passo lê a tela pelos quadros do vídeo e funciona com um modelo que só lê texto; "Tudo numa chamada" manda o áudio do vídeo (T176)
-  it.each(['Ata', 'Aula', 'Explicação'])('numa %s de um vídeo vêm as mesmas três escolhas, com o passo a passo marcado e recomendado', async name => {
+  it.each(['Ata', 'Aula', 'Explicação'])('numa %s de um vídeo vêm as mesmas três escolhas, com "Só a transcrição" marcado e recomendado', async name => {
     await open(entrada(VIDEO))
     goal(name)
     expect(labels()).toEqual(VIDEO_CHOICES)
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
-    expect(radio('Transcrição + quadros do vídeo')).toHaveTextContent('passo a passo')
-    expect(radio('Transcrição + quadros do vídeo')).toHaveTextContent('recomendado')
-    expect(radio('Só a transcrição')).toHaveTextContent('Só o texto, sem ler a tela: sai mais rápido.')
+    expect(checked()).toEqual(['Só a transcrição'])
+    expect(radio('Só a transcrição')).toHaveTextContent('recomendado')
+    expect(radio('Transcrição + quadros do vídeo')).toHaveTextContent('opcional')
     expect(radio('Tudo numa chamada')).toHaveTextContent('O modelo da escrita ouve o áudio do vídeo, sem passos.')
     for (const choice of VIDEO_CHOICES) expect(radio(choice)).toHaveAttribute('aria-disabled', 'false')
   })
@@ -126,24 +125,24 @@ describe('"Gerar desta nota"', () => {
   it.each(['Ata', 'Aula', 'Explicação'])('numa %s, com um modelo que não ouve, só "Tudo numa chamada" fica desligado, dizendo por quê', async name => {
     await open(entrada(VIDEO), DEAF.uid)
     goal(name)
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
+    expect(checked()).toEqual(['Só a transcrição'])
     expect(radio('Transcrição + quadros do vídeo')).toHaveAttribute('aria-disabled', 'false')
     expect(radio('Só a transcrição')).toHaveAttribute('aria-disabled', 'false')
     expect(radio('Tudo numa chamada')).toHaveAttribute('aria-disabled', 'true')
     expect(radio('Tudo numa chamada')).toHaveTextContent('O Só texto não ouve áudio.')
     fireEvent.click(radio('Tudo numa chamada'))
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
+    expect(checked()).toEqual(['Só a transcrição'])
   })
 
-  it('trocar para um modelo que não ouve tira "Tudo numa chamada" e volta ao passo a passo', async () => {
+  it('trocar para um modelo que não ouve tira "Tudo numa chamada" e volta para "Só a transcrição"', async () => {
     await open(entrada(VIDEO))
     goal('Aula')
     fireEvent.click(radio('Tudo numa chamada'))
     expect(checked()).toEqual(['Tudo numa chamada'])
     pickModel(DEAF.uid)
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
+    expect(checked()).toEqual(['Só a transcrição'])
     go()
-    expect(generateFromNote.mock.calls[0][5]).toBe('quadros')
+    expect(generateFromNote.mock.calls[0][5]).toBe('transcricao')
   })
 
   it('sem a mídia guardada, o passo a passo e "Tudo numa chamada" ficam desligados dizendo por quê, e vai "Só a transcrição"', async () => {
@@ -163,15 +162,16 @@ describe('"Gerar desta nota"', () => {
   it('vai sempre o que a janela mostra; os modelos por passo só no passo a passo', async () => {
     await open(entrada(VIDEO))
     go()
-    expect(generateAta.mock.calls[0][7]).toBe('quadros')
-    generateAta.mockClear()
-    fireEvent.click(radio('Só a transcrição'))
-    expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
-    go()
     expect(generateAta.mock.calls[0][7]).toBe('transcricao')
     expect(generateAta.mock.calls[0][3]).toEqual({ model: HEARS.uid })
     generateAta.mockClear()
+    fireEvent.click(radio('Transcrição + quadros do vídeo'))
+    expect(screen.getByRole('group', { name: 'Modelos por passo' })).toBeInTheDocument()
+    go()
+    expect(generateAta.mock.calls[0][7]).toBe('quadros')
+    generateAta.mockClear()
     fireEvent.click(radio('Tudo numa chamada'))
+    expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
     go()
     expect(generateAta.mock.calls[0][7]).toBe('video')
     goal('Aula')
@@ -185,27 +185,26 @@ describe('"Gerar desta nota"', () => {
     expect(generateFromNote).toHaveBeenLastCalledWith('e', 'lesson', HEARS.uid, { folderId: null }, '', 'transcricao')
   })
 
-  // T187 (dono, 27/11): refazer a transcrição de um vídeo escolhe, como no criar, se a tela é lida e por qual modelo (o passo Vídeo)
-  it('ao refazer a transcrição: ler a tela pelos quadros ou só a transcrição, e o passo Vídeo', async () => {
+  // T187: refazer a transcrição de um vídeo escolhe só a transcrição (padrão com OCR local) ou quadros do vídeo (opt-in)
+  it('ao refazer a transcrição: só a transcrição por padrão, ou quadros com o passo Vídeo', async () => {
     await open(entrada(VIDEO))
     goal('Refazer a transcrição')
     expect(labels()).toEqual(TRANSCRIPTION_CHOICES)
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
-    expect(radio('Transcrição + quadros do vídeo')).toHaveTextContent('Lê a tela pelos quadros do vídeo')
-    expect(radio('Só a transcrição')).toHaveTextContent('Só a fala, sem ler a tela: sai mais rápido.')
+    expect(checked()).toEqual(['Só a transcrição'])
+    expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
+    go()
+    expect(screenSent()).toEqual({ read: false })
+    fireEvent.click(radio('Transcrição + quadros do vídeo'))
     openSteps()
     expect(stepNames()).toEqual(['Vídeo'])
     go()
     expect(screenSent()).toEqual({ read: true })
-    fireEvent.click(radio('Só a transcrição'))
-    expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
-    go()
-    expect(screenSent()).toEqual({ read: false })
   })
 
   it('ao refazer a transcrição, o modelo escolhido no passo Vídeo vai junto', async () => {
     await open(entrada(VIDEO))
     goal('Refazer a transcrição')
+    fireEvent.click(radio('Transcrição + quadros do vídeo'))
     openSteps()
     fireEvent.change(videoStep(), { target: { value: VISTA.uid } })
     go()
@@ -261,10 +260,12 @@ describe('Novo conteúdo', () => {
   const video = () => new File(['x'], 'aula.mp4', { type: 'video/mp4' })
   const start = () => fireEvent.click(screen.getByRole('button', { name: 'Gerar aula' }))
 
-  it('um vídeo pergunta as três escolhas, com o passo a passo marcado, e o pedido diz o que a janela mostra', async () => {
+  it('um vídeo pergunta as três escolhas, com "Só a transcrição" marcado por padrão, e permite optar por quadros', async () => {
     await open(video())
-    await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+    await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
     expect(labels()).toEqual(VIDEO_CHOICES)
+    expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
+    fireEvent.click(radio('Transcrição + quadros do vídeo'))
     expect(screen.getByRole('group', { name: 'Modelos por passo' })).toBeInTheDocument()
     start()
     await waitFor(() => expect(startNewContent).toHaveBeenCalled())
@@ -273,7 +274,7 @@ describe('Novo conteúdo', () => {
 
   it('o que foi marcado vai no pedido, e os modelos por passo só no passo a passo', async () => {
     await open(video())
-    await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+    await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
     fireEvent.click(radio('Tudo numa chamada'))
     expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
     start()
@@ -282,22 +283,19 @@ describe('Novo conteúdo', () => {
     expect(startNewContent.mock.calls[0][0]).not.toHaveProperty('models.steps')
   })
 
-  it('o modelo que não ouve: o passo a passo continua marcado e só "Tudo numa chamada" fica desligado, dizendo por quê', async () => {
+  it('o modelo que não ouve: "Só a transcrição" continua marcado e só "Tudo numa chamada" fica desligado, dizendo por quê', async () => {
     await open(video(), DEAF.uid)
-    await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+    await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
     expect(radio('Tudo numa chamada')).toHaveAttribute('aria-disabled', 'true')
     expect(radio('Tudo numa chamada')).toHaveTextContent('O Só texto não ouve áudio.')
   })
 
-  it('a Ata de um vídeo tem as mesmas três escolhas; "Só a transcrição" vai sem os modelos por passo', async () => {
+  it('a Ata de um vídeo tem as mesmas três escolhas; "Só a transcrição" é o padrão e vai sem os modelos por passo', async () => {
     await open(video())
-    // the file is read before the choices come (as in the test below)
-    await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+    await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
     fireEvent.click(screen.getByRole('radio', { name: /^Ata/ }))
     expect(labels()).toEqual(VIDEO_CHOICES)
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
-    expect(screen.getByRole('group', { name: 'Modelos por passo' })).toBeInTheDocument()
-    fireEvent.click(radio('Só a transcrição'))
+    expect(checked()).toEqual(['Só a transcrição'])
     expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Gerar ata' }))
     await waitFor(() => expect(startNewContent).toHaveBeenCalled())
@@ -308,7 +306,7 @@ describe('Novo conteúdo', () => {
 
   it('"Tudo numa chamada" na Ata vai no pedido e some os modelos por passo', async () => {
     await open(video())
-    await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+    await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
     fireEvent.click(screen.getByRole('radio', { name: /^Ata/ }))
     fireEvent.click(radio('Tudo numa chamada'))
     expect(screen.queryByRole('group', { name: 'Modelos por passo' })).not.toBeInTheDocument()
@@ -322,7 +320,7 @@ describe('Novo conteúdo', () => {
 
     it('numa Aula de um vídeo volta como era: marcada, o modelo de vídeo escreve e o pedido diz isso', async () => {
       await open(video(), DEAF.uid)
-      await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+      await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
       expect(radio('Tudo numa chamada')).toHaveAttribute('aria-disabled', 'true')
       expect(screen.getByLabelText('Modelo da IA')).toHaveValue(DEAF.uid)
       fireEvent.click(screen.getByLabelText(BOX))
@@ -336,8 +334,7 @@ describe('Novo conteúdo', () => {
 
     it('sem marcar, o pedido vai com o "Modelo da IA" e sem a marca', async () => {
       await open(video(), DEAF.uid)
-      // as in the test above: the box comes once the dialog has read the video and the models
-      await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+      await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
       expect(await screen.findByLabelText(BOX)).not.toBeChecked()
       fireEvent.click(screen.getByLabelText(BOX))
       fireEvent.click(screen.getByLabelText(BOX))
@@ -357,7 +354,7 @@ describe('Novo conteúdo', () => {
 
   it('"Só transcrever" e "Só guardar a mídia" não perguntam', async () => {
     await open(video())
-    await waitFor(() => expect(checked()).toEqual(['Transcrição + quadros do vídeo']))
+    await waitFor(() => expect(checked()).toEqual(['Só a transcrição']))
     fireEvent.click(screen.getByRole('radio', { name: /Só transcrever/ }))
     noField()
     fireEvent.click(screen.getByRole('radio', { name: /Só guardar a mídia/ }))
@@ -437,19 +434,19 @@ describe('"Refazer a transcrição" (a janela da aba Transcrição da entrada)',
   }
   const go = () => fireEvent.click(screen.getByRole('button', { name: 'Transcrever' }))
 
-  it('de um vídeo, as mesmas escolhas do criar: ler a tela pelos quadros (com o passo Vídeo) ou só a transcrição', async () => {
+  it('de um vídeo, as mesmas escolhas do criar: só a transcrição por padrão ou ler a tela pelos quadros (com o passo Vídeo)', async () => {
     open(entrada(VIDEO))
     await screen.findByRole('dialog', { name: 'Refazer a transcrição' })
     expect(labels()).toEqual(TRANSCRIPTION_CHOICES)
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
+    expect(checked()).toEqual(['Só a transcrição'])
+    go()
+    expect(screenSent()).toEqual({ read: false })
+    fireEvent.click(radio('Transcrição + quadros do vídeo'))
     openSteps()
     expect(stepNames()).toEqual(['Vídeo'])
     fireEvent.change(videoStep(), { target: { value: VISTA.uid } })
     go()
     expect(screenSent()).toEqual({ read: true, model: VISTA.uid })
-    fireEvent.click(radio('Só a transcrição'))
-    go()
-    expect(screenSent()).toEqual({ read: false })
   })
 
   it('vem com o que a última transcrição usou', async () => {

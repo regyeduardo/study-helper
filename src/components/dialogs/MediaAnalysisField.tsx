@@ -23,8 +23,8 @@ interface Choice {
  * transcription; or all in one call, the audio of the video straight to the writer (of a video file the model gets its audio, T176).
  */
 const VIDEO_ANALYSES: Choice[] = [
-  { id: 'quadros', label: 'Transcrição + quadros do vídeo', tag: 'passo a passo', hint: writer => `Cada passo usa o seu modelo e funciona com ${writer ? `o ${writer}` : 'um modelo que só lê texto'}.`, recommended: true },
-  { id: 'transcricao', label: 'Só a transcrição', hint: () => 'Só o texto, sem ler a tela: sai mais rápido.' },
+  { id: 'transcricao', label: 'Só a transcrição', hint: () => 'Áudio + leitura local de texto da tela: mais rápido, barato e preciso.', recommended: true },
+  { id: 'quadros', label: 'Transcrição + quadros do vídeo', tag: 'opcional', hint: writer => `Usa IA de visão em quadros-chave (salvos em cache) e funciona com ${writer ? `o ${writer}` : 'um modelo que só lê texto'}.` },
   { id: 'video', label: 'Tudo numa chamada', hint: () => 'O modelo da escrita ouve o áudio do vídeo, sem passos.' },
 ]
 
@@ -35,10 +35,10 @@ const YOUTUBE_ANALYSES: Choice[] = [
   { id: 'ambos', label: 'Transcrição + vídeo', hint: () => 'O vídeo e a legenda na mesma chamada.' },
 ]
 
-/** Transcribing a video (T187): the screen read by its frames, by the model of the Vídeo step, or only the speech. */
+/** Transcribing a video (T187): standard audio + free local OCR, or opt-in LLM vision on key frames. */
 const TRANSCRIPTION_ANALYSES: Choice[] = [
-  { id: 'quadros', label: 'Transcrição + quadros do vídeo', hint: () => 'Lê a tela pelos quadros do vídeo: nomes, siglas e termos saem como aparecem escritos.', recommended: true },
-  { id: 'transcricao', label: 'Só a transcrição', hint: () => 'Só a fala, sem ler a tela: sai mais rápido.' },
+  { id: 'transcricao', label: 'Só a transcrição', hint: () => 'Áudio + leitura local gratuita do texto da tela (nomes, siglas e URLs): rápido e econômico.', recommended: true },
+  { id: 'quadros', label: 'Transcrição + quadros do vídeo', tag: 'opcional', hint: () => 'Adiciona IA de visão em quadros-chave do vídeo (gráficos, diagramas e telas visuais).' },
 ]
 
 /** What a note made before analyzed: an Ata of before T177 went step by step as "transcricao" (it kept the models of its steps). */
@@ -80,7 +80,7 @@ export function useMediaAnalysis(choice: ModelChoice | null, on: boolean, unavai
   const media = choice?.model ? mediaOfModel(config, live, probes, choice.model) : null
   const writer = choice?.model ? modelByUid(config, choice.model)?.name : undefined
   if (transcription) {
-    const value: MediaAnalysis = picked === 'transcricao' ? 'transcricao' : 'quadros'
+    const value: MediaAnalysis = picked === 'quadros' ? 'quadros' : 'transcricao'
     return { value, reason: null, blocked: () => null, pick: setPicked, sent: on ? value : undefined, ata, writer, youtube, transcription }
   }
   if (youtube) {
@@ -90,7 +90,7 @@ export function useMediaAnalysis(choice: ModelChoice | null, on: boolean, unavai
   }
   const deaf = media?.audio === true ? null : notHeard(writer)
   const blocked = (id: MediaAnalysis): string | null => (id === 'transcricao' ? null : id === 'quadros' ? unavailable : (unavailable ?? deaf))
-  const value: MediaAnalysis = picked && !blocked(picked) ? picked : unavailable ? 'transcricao' : 'quadros'
+  const value: MediaAnalysis = picked && !blocked(picked) ? picked : 'transcricao'
   return { value, reason: blocked('video'), blocked, pick: setPicked, sent: on ? value : undefined, ata, writer, youtube, transcription }
 }
 

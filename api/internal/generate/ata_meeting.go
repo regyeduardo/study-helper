@@ -59,13 +59,18 @@ func AtaModel(id string) (string, string, bool) {
 
 // TextOptions are the knobs of one text pass of the Ata.
 type TextOptions struct {
-	Max          int
-	JSON         bool
-	JSONSchema   *transcribe.JSONSchemaSpec
-	Temperature  *float64
-	SharedPrefix string
-	CacheSystem  bool
+	Max             int
+	JSON            bool
+	JSONSchema      *transcribe.JSONSchemaSpec
+	Temperature     *float64
+	SharedPrefix    string
+	CacheSystem     bool
+	ReasoningEffort string
 }
+
+// ataSharedSystem is the stable, byte-identical system prompt shared across Pass 1 (CONTEXTO+ESTADO_FINAL)
+// and Pass 2 (ESCREVER) so OpenAI/OpenRouter automatic prefix caching hits on [system + SharedPrefix] from token 0.
+const ataSharedSystem = "Você é um especialista sênior em atas de reunião corporativas em português do Brasil. Leia a reunião completa fornecida com precisão factual absoluta, preservando nomes próprios, siglas, números, datas, reversões, decisões finais e o que apareceu na tela. Siga rigorosamente as instruções da etapa solicitada."
 
 // harmonizeAtaPrompt resolves minor internal contradictions in server-composed Ata prompts
 // (consistent 500-word limit, consistent [▸ mm:ss] marker for part-based Atas, and clarifying
@@ -399,6 +404,12 @@ func MeetingMaterial(rec transcribe.Recording, startedAt time.Time, screen []Scr
 			rows = append(rows, spanOf(g.At, g.End)+" | "+g.Text)
 		}
 		tela = strings.Join(rows, "\n")
+	} else if len(rec.ScreenSummary) > 0 {
+		rows := []string{}
+		for _, item := range rec.ScreenSummary {
+			rows = append(rows, spanOf(item.At, max(item.End, item.At))+" | "+short(item.Text, 400))
+		}
+		tela = strings.Join(rows, "\n")
 	} else {
 		rows := []string{}
 		for _, f := range rec.Frames {
@@ -441,8 +452,17 @@ func (m Material) screenWhere(keep func(s ScreenGroup) bool) string {
 	return strings.Join(lines, "\n")
 }
 
-// TelaEntre is the screen read between two moments (falls back to transcription frames when no fresh screen reading ran).
+// TelaEntre is the screen read between two moments (falls back to cached ScreenSummary / transcription frames).
 func (m Material) TelaEntre(a, z float64) string {
+	if len(m.Screen) == 0 && len(m.Recording.ScreenSummary) > 0 {
+		lines := []string{}
+		for _, item := range m.Recording.ScreenSummary {
+			if max(item.End, item.At) >= a && item.At <= z {
+				lines = append(lines, spanOf(item.At, max(item.End, item.At))+" | "+short(item.Text, 400))
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
 	if len(m.Screen) == 0 && len(m.Recording.Frames) > 0 {
 		lines := []string{}
 		for _, f := range m.Recording.Frames {
@@ -455,8 +475,20 @@ func (m Material) TelaEntre(a, z float64) string {
 	return m.screenWhere(func(s ScreenGroup) bool { return s.End >= a && s.At <= z })
 }
 
-// TelaJanelas is the screen read around these moments (falls back to transcription frames when no fresh screen reading ran).
+// TelaJanelas is the screen read around these moments (falls back to cached ScreenSummary / transcription frames).
 func (m Material) TelaJanelas(moments []float64) string {
+	if len(m.Screen) == 0 && len(m.Recording.ScreenSummary) > 0 {
+		lines := []string{}
+		for _, item := range m.Recording.ScreenSummary {
+			for _, at := range moments {
+				if max(item.End, item.At) >= at-60 && item.At <= at+20 {
+					lines = append(lines, spanOf(item.At, max(item.End, item.At))+" | "+short(item.Text, 400))
+					break
+				}
+			}
+		}
+		return strings.Join(lines, "\n")
+	}
 	if len(m.Screen) == 0 && len(m.Recording.Frames) > 0 {
 		lines := []string{}
 		for _, f := range m.Recording.Frames {
@@ -694,7 +726,88 @@ func extractLongMeetingWindows(ctx context.Context, m Material, ai AtaAI) string
 	return "EXTRATOS CRONOLÓGICOS POR JANELA (cobrem 100% da reunião sem perda no meio):\n" + strings.Join(parts, "\n")
 }
 
-// UnderstandMeeting is the context and glossary pass, with the internal timeline beside it (understandMeeting).
+var ataUnifiedContextSchema = &transcribe.JSONSchemaSpec{
+	Name: "ata_context_and_final_state",
+	Schema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"assunto":  map[string]any{"type": "string"},
+			"contexto": map[string]any{"type": "string"},
+			"pessoas": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"nome":       map[string]any{"type": "string"},
+						"papel":      map[string]any{"type": "string"},
+						"participou": map[string]any{"type": "boolean"},
+						"prova":      map[string]any{"type": "string"},
+					},
+				},
+			},
+			"telas": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"nome":      map[string]any{"type": "string"},
+						"caminho":   map[string]any{"type": "string"},
+						"o_que_tem": map[string]any{"type": "string"},
+						"momentos":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+				},
+			},
+			"cartoes": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"numero":       map[string]any{"type": "string"},
+						"titulo":       map[string]any{"type": "string"},
+						"responsaveis": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"prazo":        map[string]any{"type": "string"},
+						"descricao":    map[string]any{"type": "string"},
+						"momento":      map[string]any{"type": "string"},
+					},
+				},
+			},
+			"glossario": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"termo":       map[string]any{"type": "string"},
+						"ouvido_como": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"significado": map[string]any{"type": "string"},
+						"prova":       map[string]any{"type": "string"},
+					},
+				},
+			},
+			"erros_de_leitura_da_tela": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"lido":  map[string]any{"type": "string"},
+						"certo": map[string]any{"type": "string"},
+						"prova": map[string]any{"type": "string"},
+					},
+				},
+			},
+			"assuntos":                 ataFinalStateSchema.Schema["properties"].(map[string]any)["assuntos"],
+			"prazos":                   ataFinalStateSchema.Schema["properties"].(map[string]any)["prazos"],
+			"compromissos":             ataFinalStateSchema.Schema["properties"].(map[string]any)["compromissos"],
+			"pedidos_sem_aceite":       ataFinalStateSchema.Schema["properties"].(map[string]any)["pedidos_sem_aceite"],
+			"nao_ficou_claro":          ataFinalStateSchema.Schema["properties"].(map[string]any)["nao_ficou_claro"],
+			"conflitos_com_a_tela":     ataFinalStateSchema.Schema["properties"].(map[string]any)["conflitos_com_a_tela"],
+			"encerrados_e_descartados": ataFinalStateSchema.Schema["properties"].(map[string]any)["encerrados_e_descartados"],
+			"restricoes_e_alertas":     ataFinalStateSchema.Schema["properties"].(map[string]any)["restricoes_e_alertas"],
+		},
+	},
+}
+
+// UnderstandMeeting runs ONE unified structured pass (CONTEXTO + GLOSSÁRIO + ESTADO FINAL) for all meeting durations,
+// sharing ataSharedSystem + SharedPrefix with Pass 2 (ESCREVER) for provider prompt caching.
 func UnderstandMeeting(ctx context.Context, m Material, ai AtaAI) (Context, error) {
 	shared := m.SharedContext()
 	spkMap := map[string]string{}
@@ -702,85 +815,58 @@ func UnderstandMeeting(ctx context.Context, m Material, ai AtaAI) (Context, erro
 		spkMap[s.ID] = s.Name
 	}
 	triggerIndex := FormatTriggerIndex(ScanMeetingTriggers(m.Recording.Blocks, spkMap))
-	var brief Json
-	var briefErr error
-	var timeline Json
-	var timelineErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		answer, err := ai.Text(ctx, "context", AtaPrompt("ENTENDER"), "Produza o JSON de CONTEXTO e GLOSSÁRIO desta reunião conforme as instruções.", TextOptions{
-			Max:          8000,
-			JSON:         true,
-			SharedPrefix: shared,
-			CacheSystem:  true,
-		})
-		brief, briefErr = JSONIn(answer), err
-	}()
-	go func() {
-		defer wg.Done()
-		windowExtracts := extractLongMeetingWindows(ctx, m, ai)
-		extraHints := ""
-		if windowExtracts != "" {
-			extraHints += "\n\n" + windowExtracts
-		}
-		if triggerIndex != "" {
-			extraHints += "\n\n" + triggerIndex
-		}
-		temp := 0.15
-		basePrompt := "Produza o JSON do ESTADO FINAL (linha do tempo interna) desta reunião conforme as instruções. Preencha também encerrados_e_descartados (tudo que foi descartado, revertido, recusado ou já validado como ok — nunca vira tarefa pendente) e restricoes_e_alertas (avisos, elogios que protegem telas e restrições)." + extraHints
-		promptsByAttempt := []string{
-			basePrompt,
-			"A resposta anterior não trouxe um JSON estruturado válido do ESTADO FINAL. Devolva SOMENTE um objeto JSON válido com as chaves esperadas (assuntos, prazos, compromissos, pedidos_sem_aceite, nao_ficou_claro, conflitos_com_a_tela, encerrados_e_descartados, restricoes_e_alertas), usando listas vazias [] quando não houver itens.",
-		}
-		var lastErr error
-		for attempt, prompt := range promptsByAttempt {
-			if attempt > 0 {
-				emitDegradation(ctx, "final_state_retried")
-			}
-			answer, err := ai.Text(ctx, "context", AtaPrompt("ESTADO_FINAL"), prompt, TextOptions{
-				Max:          8000,
-				JSON:         true,
-				JSONSchema:   ataFinalStateSchema,
-				Temperature:  &temp,
-				SharedPrefix: shared,
-				CacheSystem:  true,
-			})
-			if err != nil {
-				lastErr = err
-				if cancelled(ctx, err) {
-					timelineErr = err
-					return
-				}
-				continue
-			}
-			if found := JSONIn(answer); validFinalState(found) {
-				timeline = found
-				return
-			}
-			lastErr = fmt.Errorf("estado final da reunião não retornou JSON estruturado válido")
-		}
-		if lastErr != nil {
-			timelineErr = lastErr
-		} else {
-			timelineErr = fmt.Errorf("estado final da reunião não retornou JSON estruturado válido")
-		}
-	}()
-	wg.Wait()
-	if briefErr != nil {
-		return Context{}, briefErr
+	extraHints := ""
+	if triggerIndex != "" {
+		extraHints = "\n\n" + triggerIndex
 	}
-	if timelineErr != nil {
-		return Context{}, timelineErr
+	temp := 0.15
+	basePrompt := "ETAPA 1 — CONTEXTO, GLOSSÁRIO E ESTADO FINAL UNIFICADOS.\n\n" +
+		"Siga as regras de CONTEXTO/GLOSSÁRIO e de ESTADO FINAL abaixo e devolva UM ÚNICO objeto JSON contendo TODAS as chaves (assunto, contexto, pessoas, telas, cartoes, glossario, erros_de_leitura_da_tela, assuntos, prazos, compromissos, pedidos_sem_aceite, nao_ficou_claro, conflitos_com_a_tela, encerrados_e_descartados, restricoes_e_alertas).\n" +
+		"Preencha encerrados_e_descartados (tudo que foi descartado, revertido, recusado ou já validado como ok — nunca vira tarefa pendente) e restricoes_e_alertas (avisos, elogios que protegem telas e restrições).\n\n" +
+		"--- REGRAS DE CONTEXTO E GLOSSÁRIO ---\n" + AtaPrompt("ENTENDER") + "\n\n" +
+		"--- REGRAS DE ESTADO FINAL ---\n" + AtaPrompt("ESTADO_FINAL") + extraHints
+	promptsByAttempt := []string{
+		basePrompt,
+		"A resposta anterior não trouxe um JSON estruturado válido. Devolva SOMENTE um único objeto JSON válido com as chaves esperadas (assunto, contexto, pessoas, glossario, assuntos, prazos, compromissos, pedidos_sem_aceite, nao_ficou_claro, conflitos_com_a_tela, encerrados_e_descartados, restricoes_e_alertas), usando listas vazias [] quando não houver itens.",
+	}
+	var parsed Json
+	var lastErr error
+	for attempt, prompt := range promptsByAttempt {
+		if attempt > 0 {
+			emitDegradation(ctx, "final_state_retried")
+		}
+		answer, err := ai.Text(ctx, "context", ataSharedSystem, prompt, TextOptions{
+			Max:             10000,
+			JSON:            true,
+			JSONSchema:      ataUnifiedContextSchema,
+			Temperature:     &temp,
+			SharedPrefix:    shared,
+			CacheSystem:     true,
+			ReasoningEffort: "medium",
+		})
+		if err != nil {
+			lastErr = err
+			if cancelled(ctx, err) {
+				return Context{}, err
+			}
+			continue
+		}
+		if found := JSONIn(answer); validFinalState(found) {
+			parsed = found
+			break
+		}
+		lastErr = fmt.Errorf("estado final da reunião não retornou JSON estruturado válido")
 	}
 	if ctx.Err() != nil {
 		return Context{}, ctx.Err()
 	}
-	if brief == nil {
-		brief = Json{}
+	if parsed == nil {
+		if lastErr != nil {
+			return Context{}, lastErr
+		}
+		return Context{}, fmt.Errorf("estado final da reunião não retornou JSON estruturado válido")
 	}
-	return contextOf(brief, m, timeline), nil
+	return contextOf(parsed, m, parsed), nil
 }
 
 func minutesOf(value any) string {

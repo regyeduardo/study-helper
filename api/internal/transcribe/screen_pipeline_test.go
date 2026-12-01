@@ -14,54 +14,35 @@ import (
 	"github.com/regyeduardo/study-helper/api/internal/prompts"
 )
 
-// T208 (FR-080; measured on the 1h30 meeting of 27/11): the screen read as soon as the speech is known. The vision model looks at a
-// moment while the next frames are still being taken, and the screen is read while the voices are split.
+// T208 (FR-080; measured on the 1h30 meeting of 27/11): the screen read as soon as the speech is known,
+// batched up to 4 frames per call, and the screen is read while the voices are split.
 
-// slowScreens gives each look's frames only after the vision model started on the look before (or 2 s later: then it was serial).
-type slowScreens struct {
-	MarkedScreens
-	mu      sync.Mutex
-	calls   int
-	started chan struct{}
-	serial  bool
-}
-
-func (s *slowScreens) Shots(ctx context.Context, times []float64) (map[float64]Shot, error) {
-	s.mu.Lock()
-	s.calls++
-	call := s.calls
-	s.mu.Unlock()
-	if call == 2 {
-		select {
-		case <-s.started:
-		case <-time.After(2 * time.Second):
-			s.mu.Lock()
-			s.serial = true
-			s.mu.Unlock()
-		}
-	}
-	return s.MarkedScreens.Shots(ctx, times)
-}
-
-func TestTheVisionLooksAtAMomentWhileTheNextFramesAreTaken(t *testing.T) {
-	screens := &slowScreens{MarkedScreens: screenMarks(allPhotos), started: make(chan struct{})}
-	var once sync.Once
+func TestTheVisionBatchesMultipleMomentsIntoOneCall(t *testing.T) {
+	screens := screenMarks(allPhotos)
+	calls := 0
+	maxImages := 0
 	see := func(_ context.Context, images []string, prompt string) (string, error) {
-		once.Do(func() { close(screens.started) })
-		if prompt == prompts.Text("SCREEN_TEXT_PROMPT") {
-			return `{"texto": "o que está na tela"}`, nil
+		if strings.Contains(prompt, `"quadros":[`) {
+			calls++
+			if len(images) > maxImages {
+				maxImages = len(images)
+			}
+			return `{"quadros":[{"indice":1,"texto":"primeira tela"},{"indice":2,"texto":"segunda tela"}]}`, nil
 		}
-		return `{"nome": ""}`, nil
+		return `{"falantes":[]}`, nil
 	}
 	seen, err := LookAtScreen(context.Background(), screenRecording(), screens, asksAt(`"00:12", "00:61"`), see, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if screens.calls < 2 || screens.serial {
-		t.Fatalf("%d calls for the frames, serial %v", screens.calls, screens.serial)
+	if calls != 1 || maxImages != 2 {
+		t.Fatalf("expected 1 batched vision call with 2 images, got calls=%d maxImages=%d", calls, maxImages)
 	}
-	if len(seen.Frames) != 2 {
+	if len(seen.Frames) != 2 || seen.Frames[0].Text != "primeira tela" || seen.Frames[1].Text != "segunda tela" {
 		t.Fatalf("frames %+v", seen.Frames)
+	}
+	if !seen.ScreenVision || len(seen.ScreenSummary) != 2 {
+		t.Fatalf("expected ScreenVision=true and 2 summaries, got vision=%v summaries=%+v", seen.ScreenVision, seen.ScreenSummary)
 	}
 }
 
@@ -75,6 +56,9 @@ func TestTheScreenIsReadBeforeTheVoicesAndTheTilesAfter(t *testing.T) {
 		mu.Unlock()
 		if prompt == prompts.Text("SCREEN_TEXT_PROMPT") {
 			return `{"texto": "VGV do trimestre: R$ 12,4 mi"}`, nil
+		}
+		if strings.Contains(prompt, "falantes") && strings.Contains(prompt, "Falante 2") {
+			return `{"falantes":[{"indice":2,"nome":"Natália"}]}`, nil
 		}
 		if strings.Contains(prompt, "Falante 2") {
 			return `{"nome": "Natália"}`, nil

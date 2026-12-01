@@ -956,7 +956,7 @@ describe('"Gerar desta nota": o que a janela oferece', () => {
     await openDialog()
     await screen.findByRole('radiogroup', { name: 'O que gerar' })
     go()
-    expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'quadros')
+    expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'transcricao')
   })
 
   describe('Modelo da ata', () => {
@@ -986,7 +986,7 @@ describe('"Gerar desta nota": o que a janela oferece', () => {
       fireEvent.change(modelPick(), { target: { value: 'fathom' } })
       expect(parts()).not.toBeInTheDocument()
       go()
-      expect(generateAta).toHaveBeenCalledWith('e', [], 'fathom', { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'quadros')
+      expect(generateAta).toHaveBeenCalledWith('e', [], 'fathom', { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'transcricao')
     })
 
     it('no modelo Padrão envia Resumo sem exibir Partes da ata', async () => {
@@ -996,7 +996,7 @@ describe('"Gerar desta nota": o que a janela oferece', () => {
       expect(parts()).not.toBeInTheDocument()
       expect(screen.getByRole('button', { name: 'Gerar' })).toBeEnabled()
       go()
-      expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'quadros')
+      expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: A.uid }, { folderId: 'aurora' }, '', undefined, 'transcricao')
     })
 
     it('começa no modelo da última Ata feita desta entrada', async () => {
@@ -1041,8 +1041,8 @@ describe('"Gerar desta nota": o que a janela oferece', () => {
     expect(instruction).toBeVisible()
     fireEvent.change(instruction, { target: { value: 'É PIX, não pics.' } })
     go()
-    // de um vídeo, também o que fazer da tela (T187): lida, pelo modelo de Leitura de tela
-    expect(transcribeNote).toHaveBeenCalledWith('e', undefined, A.uid, 'É PIX, não pics.', { read: true })
+    // de um vídeo, por padrão vai Só a transcrição (OCR local gratuito; visão LLM é opt-in)
+    expect(transcribeNote).toHaveBeenCalledWith('e', undefined, A.uid, 'É PIX, não pics.', { read: false })
   })
 
   const transcribing = { id: 'j', kind: 'transcription' as const, title: 'v', fileId: 'e', status: 'running' as const, message: '', fraction: null, error: null, startedAt: 0 }
@@ -1126,25 +1126,26 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
     installFetch(() => new Response('{}'))
   })
 
-  it('o padrão é "Transcrição + quadros do vídeo · passo a passo", que funciona com um modelo que só lê texto; depois "Só a transcrição" e "Tudo numa chamada"', async () => {
+  const optInQuadros = () => fireEvent.click(option('Transcrição \\+ quadros do vídeo'))
+
+  it('o padrão é "Só a transcrição" (recomendado); depois "Transcrição + quadros do vídeo · opcional" e "Tudo numa chamada"', async () => {
     await open()
-    expect(labels()).toEqual(['Transcrição + quadros do vídeo', 'Só a transcrição', 'Tudo numa chamada'])
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
-    expect(option('Transcrição \\+ quadros do vídeo')).toHaveTextContent('passo a passo')
+    expect(labels()).toEqual(['Só a transcrição', 'Transcrição + quadros do vídeo', 'Tudo numa chamada'])
+    expect(checked()).toEqual(['Só a transcrição'])
+    expect(option('Só a transcrição')).toHaveTextContent('recomendado')
+    expect(option('Transcrição \\+ quadros do vídeo')).toHaveTextContent('opcional')
     expect(option('Transcrição \\+ quadros do vídeo')).toHaveTextContent('GPT-6 Luna')
     expect(option('Transcrição \\+ quadros do vídeo')).toHaveAttribute('aria-disabled', 'false')
     expect(within(field()).queryByRole('radio', { name: /Só o texto|Só o vídeo|Só o áudio/ })).not.toBeInTheDocument()
-    expect(option('Transcrição \\+ quadros do vídeo')).toHaveTextContent('recomendado')
   })
 
-  // T176 (dono, 25/11: "o mesmo modelo vê o vídeo e outro não dependendo do modo de nota"): "Tudo numa chamada" manda ao modelo o
-  // áudio do vídeo (from-media.ts: o vídeo nunca vai), então a trava é ouvir áudio, com as palavras da Aula e da Explicação
+  // T176: "Tudo numa chamada" manda ao modelo o áudio do vídeo
   it('"Tudo numa chamada" fica visível, desligado e diz por quê quando o modelo da escrita não ouve áudio', async () => {
     await open()
     expect(option('Tudo numa chamada')).toHaveAttribute('aria-disabled', 'true')
     expect(option('Tudo numa chamada')).toHaveTextContent('O GPT-6 Luna não ouve áudio.')
     fireEvent.click(option('Tudo numa chamada'))
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
+    expect(checked()).toEqual(['Só a transcrição'])
   })
 
   it('"Tudo numa chamada" abre com um modelo que ouve áudio e vai na geração; trocar de volta para um que não ouve tira a escolha', async () => {
@@ -1157,21 +1158,23 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
     expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: GEMINI.uid }, { folderId: 'aurora' }, '', undefined, 'video')
     generateAta.mockClear()
     fireEvent.change(writer(), { target: { value: LUNA.uid } })
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
+    expect(checked()).toEqual(['Só a transcrição'])
   })
 
-  it.each(['Aula', 'Explicação'])('numa %s vêm as mesmas escolhas da Ata, com o passo a passo marcado e os modelos por passo', async kind => {
+  it.each(['Aula', 'Explicação'])('numa %s vêm as mesmas escolhas da Ata, com "Só a transcrição" por padrão e modelos por passo ao escolher quadros', async kind => {
     await open()
     fireEvent.click(screen.getByRole('radio', { name: new RegExp(`^${kind}`) }))
-    expect(labels()).toEqual(['Transcrição + quadros do vídeo', 'Só a transcrição', 'Tudo numa chamada'])
-    expect(checked()).toEqual(['Transcrição + quadros do vídeo'])
+    expect(labels()).toEqual(['Só a transcrição', 'Transcrição + quadros do vídeo', 'Tudo numa chamada'])
+    expect(checked()).toEqual(['Só a transcrição'])
     expect(option('Transcrição \\+ quadros do vídeo')).toHaveTextContent('GPT-6 Luna')
+    optInQuadros()
     expect(section()).toBeInTheDocument()
   })
 
   it('na Aula, os passos dizem o que fazem na Aula, só o Vídeo tem nota medida, e os modelos de cada passo vão na geração', async () => {
     await open()
     fireEvent.click(screen.getByRole('radio', { name: /^Aula/ }))
+    optInQuadros()
     reveal()
     expect(step('Vídeo')).toHaveTextContent('Lê a tela pelos quadros do vídeo.')
     expect(step('Contexto')).toHaveTextContent('Acha onde a fala aponta para a tela.')
@@ -1247,6 +1250,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('a seção "Modelos por passo" traz Vídeo, Contexto e Escrita no modelo recomendado, com o selo e a nota', async () => {
     await open()
+    optInQuadros()
     reveal()
     expect(stepModel('Vídeo').value).toBe(GEMINI.uid)
     expect(stepModel('Contexto').value).toBe(LUNA.uid)
@@ -1262,6 +1266,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('cada passo só oferece o que serve a ele: o Vídeo precisa ler imagem', async () => {
     await open()
+    optInQuadros()
     reveal()
     const names = (name: string) => within(stepModel(name)).getAllByRole('option').map(item => item.textContent)
     expect(names('Vídeo')).toEqual(expect.arrayContaining(['Gemini 3.8 Flash · OpenRouter', 'GPT-6 Luna · OpenRouter']))
@@ -1271,6 +1276,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('um modelo com nota abaixo de 8 no passo avisa com a nota e o motivo, e o selo some', async () => {
     await open()
+    optInQuadros()
     reveal()
     setStep('Contexto', DEEPSEEK.uid)
     expect(step('Contexto')).toHaveTextContent('DeepSeek V4 Flash: nota 6 neste passo')
@@ -1282,6 +1288,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('um modelo sem nota medida no passo diz isso, sem selo e sem aviso', async () => {
     await open()
+    optInQuadros()
     reveal()
     setStep('Contexto', NEW.uid)
     expect(step('Contexto')).toHaveTextContent('Sem nota medida neste passo')
@@ -1291,6 +1298,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('um modelo que passou, mas não é o recomendado, mostra a nota sem a estrela', async () => {
     await open()
+    optInQuadros()
     reveal()
     setStep('Escrita', GEMINI.uid)
     expect(step('Escrita')).toHaveTextContent('nota 8')
@@ -1305,11 +1313,13 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
     it('não há mais "Voltar aos recomendados"', async () => {
       await open()
+      optInQuadros()
       expect(within(section()).queryByRole('button', { name: 'Voltar aos recomendados' })).not.toBeInTheDocument()
     })
 
     it('com todos os passos já nos recomendados, "Usar recomendados" não é oferecido: só "Já nos recomendados", desligado', async () => {
       await open()
+      optInQuadros()
       expect(within(section()).queryByRole('button', { name: 'Usar recomendados' })).not.toBeInTheDocument()
       expect(within(section()).queryByRole('button', { name: 'Desfazer' })).not.toBeInTheDocument()
       expect(within(section()).getByRole('button', { name: 'Já nos recomendados' })).toBeDisabled()
@@ -1341,6 +1351,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
     it('"Desfazer" devolve também o que veio por padrão: sem a pessoa ter escolhido, a geração vai como se nada tivesse acontecido', async () => {
       await open()
+      optInQuadros()
       reveal()
       setStep('Contexto', DEEPSEEK.uid)
       fireEvent.click(use())
@@ -1353,6 +1364,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
     it('"Usar recomendados" também vale para o que a pessoa trocou à mão, e vai para a geração', async () => {
       await open()
+      optInQuadros()
       reveal()
       setStep('Vídeo', LUNA.uid)
       setStep('Contexto', DEEPSEEK.uid)
@@ -1382,6 +1394,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('a Escrita e o "Modelo da IA" são a mesma escolha', async () => {
     await open()
+    optInQuadros()
     reveal()
     setStep('Escrita', GEMINI.uid)
     expect(writer().value).toBe(GEMINI.uid)
@@ -1429,14 +1442,15 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
     })
   })
 
-  it('sem trocar nada, vai o que foi mostrado: só o modelo da escrita e o passo a passo, como o padrão de hoje', async () => {
+  it('sem trocar nada, vai o padrão "Só a transcrição" com o modelo da escrita', async () => {
     await open()
     go()
-    expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: LUNA.uid }, { folderId: 'aurora' }, '', undefined, 'quadros')
+    expect(generateAta).toHaveBeenCalledWith('e', ['resumo'], undefined, { model: LUNA.uid }, { folderId: 'aurora' }, '', undefined, 'transcricao')
   })
 
   it('os modelos escolhidos vão para a geração, passo a passo', async () => {
     await open()
+    optInQuadros()
     reveal()
     setStep('Vídeo', LUNA.uid)
     setStep('Contexto', DEEPSEEK.uid)
@@ -1461,6 +1475,7 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('uma Ata antiga feita com "o modelo de vídeo também escreve" volta com ele no Contexto e na Escrita', async () => {
     await open({ made: { at: '2026-11-05T10:00:00.000Z', parts: ['resumo'], model: GEMINI.uid, everyStep: true } })
+    optInQuadros()
     reveal()
     expect(stepModel('Contexto').value).toBe(GEMINI.uid)
     expect(stepModel('Escrita').value).toBe(GEMINI.uid)
@@ -1468,12 +1483,14 @@ describe('"Gerar desta nota": a Ata de vídeo, passo a passo', () => {
 
   it('abre já aberta quando algum passo começa abaixo de 8, para o aviso não ficar escondido', async () => {
     await open({ made: { at: '2026-11-05T10:00:00.000Z', parts: ['resumo'], steps: { context: DEEPSEEK.uid } } })
+    optInQuadros()
     expect(within(section()).getByRole('button', { name: /^Modelos por passo/ })).toHaveAttribute('aria-expanded', 'true')
     expect(step('Contexto')).toHaveTextContent('Pode piorar a ata')
   })
 
   it('fechada por padrão quando tudo está no recomendado', async () => {
     await open()
+    optInQuadros()
     expect(within(section()).getByRole('button', { name: /^Modelos por passo/ })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByRole('group', { name: 'Vídeo' })).not.toBeInTheDocument()
   })
