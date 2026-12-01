@@ -5,4 +5,4 @@ Comment=Captura áudio e sobrepõe marcações de tela para o Study Helper
 Exec=study-helper
 Icon=study-helper
 Terminal=false
-Categories=AudioVideo;Audio;Utility;
+Categories=AudioVideo;Audio;

@@ -36,12 +36,15 @@ fn start_with_login(installed: &Path) -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::other("no home"))?;
     let autostart = config.join("autostart");
     std::fs::create_dir_all(&autostart)?;
+    // Clean up legacy study-helper-audio autostart entry so only one daemon owns port 47811
+    let _ = std::fs::remove_file(autostart.join("study-helper-audio.desktop"));
     std::fs::write(autostart.join(format!("{NAME}.desktop")), desktop_entry(installed))
 }
 
 #[cfg(windows)]
 fn start_with_login(installed: &Path) -> std::io::Result<()> {
     let run = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")?.0;
+    let _ = run.delete_value("StudyHelperAudio");
     run.set_value("StudyHelper", &format!("\"{}\"", installed.display()))
 }
 

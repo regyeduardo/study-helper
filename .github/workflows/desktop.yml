@@ -28,9 +28,11 @@ jobs:
       - run: cargo test --release
       - run: cargo build --release
       - run: |
-          mkdir -p AppDir/usr/bin
+          mkdir -p AppDir/usr/bin AppDir/usr/share/icons/hicolor/scalable/apps
           cp target/release/study-helper AppDir/usr/bin/
           cp packaging/study-helper.desktop packaging/study-helper.svg AppDir/
+          cp packaging/study-helper.svg AppDir/usr/share/icons/hicolor/scalable/apps/study-helper.svg
+          ln -s study-helper.svg AppDir/.DirIcon
           ln -s usr/bin/study-helper AppDir/AppRun
           wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
