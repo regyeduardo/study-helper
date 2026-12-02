@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -500,6 +501,22 @@ func marshal(value any) string {
 	return string(out)
 }
 
+// wantSharedPart says whether a part can ever enter a shared link BEFORE downloading it from R2.
+// Aside parts (telas/*, telas/video/*, telas/indice, volume), source, course, and unchosen exam/artifacts
+// are skipped up front so opening a recorded video/meeting never downloads hundreds of frame JPEGs from R2.
+func wantSharedPart(link *sharedLink, part string) bool {
+	switch {
+	case part == "text" || part == "transcript" || part == "highlights" || part == "documents":
+		return true
+	case part == "exam":
+		return link.WithExams
+	case strings.HasPrefix(part, "artifacts/"):
+		return len(link.Artifacts) > 0
+	default:
+		return false
+	}
+}
+
 // sharedPart is what of a part goes in the link, or false when it stays home: never the sharer's attempts, the conversation or
 // versions of a map, the review progress of the cards, nor an artifact type the link does not carry.
 func sharedPart(link *sharedLink, part string, content []byte) (string, bool) {
@@ -617,24 +634,20 @@ func (srv *Server) sharedBody(ctx context.Context, link *sharedLink) (map[string
 		}
 		outFolders = append(outFolders, sharedFolderOut{ID: folder.ID, Name: folder.Name, ParentID: parent, Position: folder.Position, Meta: folder.Meta, CreatedAt: folder.CreatedAt, UpdatedAt: folder.UpdatedAt})
 	}
-	outFiles := []sharedFileOut{}
-	for _, file := range files {
-		parts := map[string]string{}
-		for part, version := range file.Parts {
-			reader, _, err := srv.cfg.Blobs.Get(ctx, partKey(link.UserID, file.ID, part, version), nil)
-			if err != nil {
-				continue
-			}
-			content, err := io.ReadAll(reader)
-			reader.Close()
-			if err != nil {
-				continue
-			}
-			if kept, ok := sharedPart(link, part, content); ok {
-				parts[part] = kept
-			}
-		}
-		out := sharedFileOut{ID: file.ID, NoteType: file.NoteType, Name: file.Name, FolderID: file.FolderID, ParentFileID: file.ParentFileID, Position: file.Position, Meta: file.Meta, CreatedAt: file.CreatedAt, UpdatedAt: file.UpdatedAt, Parts: parts}
+	type partTask struct {
+		fileIdx int
+		fileID  string
+		part    string
+		version string
+	}
+	type partResult struct {
+		kept string
+		ok   bool
+	}
+	outFiles := make([]sharedFileOut, len(files))
+	tasks := make([]partTask, 0, len(files)*4)
+	for idx, file := range files {
+		out := sharedFileOut{ID: file.ID, NoteType: file.NoteType, Name: file.Name, FolderID: file.FolderID, ParentFileID: file.ParentFileID, Position: file.Position, Meta: file.Meta, CreatedAt: file.CreatedAt, UpdatedAt: file.UpdatedAt, Parts: map[string]string{}}
 		if file.Media != nil && file.Media.Status == "stored" {
 			size := file.Media.Bytes
 			if size == 0 {
@@ -642,7 +655,55 @@ func (srv *Server) sharedBody(ctx context.Context, link *sharedLink) (map[string
 			}
 			out.Media = &sharedMediaOut{Mime: file.Media.Mime, Bytes: size}
 		}
-		outFiles = append(outFiles, out)
+		outFiles[idx] = out
+		for part, version := range file.Parts {
+			if wantSharedPart(link, part) {
+				tasks = append(tasks, partTask{fileIdx: idx, fileID: file.ID, part: part, version: version})
+			}
+		}
+	}
+	if len(tasks) > 0 {
+		results := make([]partResult, len(tasks))
+		workers := 12
+		if len(tasks) < workers {
+			workers = len(tasks)
+		}
+		jobs := make(chan int, len(tasks))
+		for i := range tasks {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					t := tasks[i]
+					reader, _, err := srv.cfg.Blobs.Get(ctx, partKey(link.UserID, t.fileID, t.part, t.version), nil)
+					if err != nil {
+						continue
+					}
+					content, err := io.ReadAll(reader)
+					reader.Close()
+					if err != nil {
+						continue
+					}
+					if kept, ok := sharedPart(link, t.part, content); ok {
+						results[i] = partResult{kept: kept, ok: true}
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for i, res := range results {
+			if res.ok {
+				outFiles[tasks[i].fileIdx].Parts[tasks[i].part] = res.kept
+			}
+		}
 	}
 	body := srv.linkOut(link, kindOf(link.ItemKind, root), root.Name)
 	body["owner"] = map[string]any{"name": owner.String}

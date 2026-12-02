@@ -119,8 +119,13 @@ export interface LiveRefusal {
   gone: string
 }
 
+/** Transient network/timeout/5xx failure while reading from the App (distinct from 404/410). */
+export interface LiveFailure {
+  failed: 'timeout' | 'network'
+}
+
 /** How long a public shared-link fetch waits before aborting so the page never stays stuck in infinite loading. */
-export const sharedFetchTimeout = { ms: 15_000 }
+export const sharedFetchTimeout = { ms: 30_000 }
 
 /** Fetches a public shared resource with a bounded timeout and optional caller cancellation. */
 export async function fetchSharedWithTimeout(url: string, signal?: AbortSignal): Promise<Response> {
@@ -137,15 +142,17 @@ export async function fetchSharedWithTimeout(url: string, signal?: AbortSignal):
   }
 }
 
-/** The link read from the App, without a session; `{ gone }` with the reason when it expired, was stopped or the item left; null when the App does not know it (a link of the share-worker). */
-export async function fetchLiveContent(id: string, signal?: AbortSignal): Promise<LiveContent | LiveRefusal | null> {
+/** The link read from the App, without a session; `{ gone }` with the reason when it expired, was stopped or the item left; `{ failed }` on timeout/5xx/network failure; null when the App does not know it (404 — a link of the share-worker). */
+export async function fetchLiveContent(id: string, signal?: AbortSignal): Promise<LiveContent | LiveRefusal | LiveFailure | null> {
   if (!env.apiUrl) return null
   try {
     const response = await fetchSharedWithTimeout(`${env.apiUrl}/v1/shared/${encodeURIComponent(id)}`, signal)
     if (response.status === 410) return { gone: String(((await response.json().catch(() => ({}))) as { error?: string }).error ?? 'gone') }
-    if (!response.ok) return null
+    if (response.status === 404) return null
+    if (!response.ok) return { failed: 'network' }
     return (await response.json()) as LiveContent
-  } catch {
-    return null
+  } catch (error) {
+    if (signal?.aborted) return null
+    return { failed: error instanceof DOMException && error.name === 'AbortError' ? 'timeout' : 'network' }
   }
 }

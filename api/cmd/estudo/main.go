@@ -130,8 +130,12 @@ func blobStore() blobs.Store {
 		return blobs.NewMemory()
 	}
 	if endpoint, bucket := os.Getenv("R2_ENDPOINT"), os.Getenv("R2_BUCKET"); endpoint != "" && bucket != "" {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxIdleConns = 64
+		transport.MaxIdleConnsPerHost = 32
+		transport.ForceAttemptHTTP2 = true
 		return &blobs.S3{Endpoint: endpoint, Bucket: bucket, AccessKey: os.Getenv("R2_ACCESS_KEY_ID"), SecretKey: os.Getenv("R2_SECRET_ACCESS_KEY"), Region: "auto",
-			Client: &http.Client{Timeout: 5 * time.Minute}}
+			Client: &http.Client{Timeout: 5 * time.Minute, Transport: transport}}
 	}
 	log.Print("R2_ENDPOINT/R2_BUCKET not set: the library in the App is off")
 	return nil

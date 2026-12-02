@@ -173,7 +173,8 @@ describe('shared link never gets stuck in infinite loading', () => {
       </MemoryRouter>,
     )
 
-    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument(), { timeout: 2000 })
+    expect(await screen.findByText('O link demorou demais para responder')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Tentar de novo' })).toBeInTheDocument()
   })
 
   it('skips share-worker fallback when env.sharedFilesUrl is empty', async () => {

@@ -1,9 +1,15 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"sync"
 	"testing"
+
+	"github.com/regyeduardo/study-helper/api/internal/blobs"
 )
 
 // The live link of who uses the app structure (spec 003, história 7, FR-034 to FR-036, FR-063): nothing is copied nor sent again;
@@ -218,5 +224,71 @@ func TestLiveShareOfAFolder(t *testing.T) {
 	folders, _ := body["folders"].([]any)
 	if status != 200 || len(folders) != 2 || len(files) != 2 || files["a3"] != nil || partsOf(files["a2"])["text"] != "# Aula 2" {
 		t.Fatalf("folder link: %d %v %v", status, folders, files)
+	}
+}
+
+type countingBlobs struct {
+	blobs.Store
+	mu   sync.Mutex
+	gets []string
+}
+
+func (c *countingBlobs) Get(ctx context.Context, key string, rng *blobs.Range) (io.ReadCloser, blobs.Info, error) {
+	c.mu.Lock()
+	c.gets = append(c.gets, key)
+	c.mu.Unlock()
+	return c.Store.Get(ctx, key, rng)
+}
+
+// Regression test: sharedBody must NEVER download aside/unshared parts (telas/*, volume, source,
+// unchosen exam/artifacts) from R2 just to discard them in sharedPart. A 1h video can have 200+
+// telas/* blobs which previously turned /s/{id} and /v1/shared/{id} into 30-90s hangs.
+func TestLiveShareSkipsAsideBlobs(t *testing.T) {
+	h := newHarness(t)
+	ana, _ := h.account("enabled", true, "ana@exemplo.com")
+
+	// 1. Video entrada: always shares exams + mapa, must skip all 30 telas/*, volume, and source
+	putRow(t, h, ana, "n1", row("Reunião longa", map[string]any{"noteType": "video"}))
+	putPart(t, h, ana, "n1", "text", "# Reunião")
+	putPart(t, h, ana, "n1", "transcript", `{"recording":{"blocks":[],"speakers":[],"marks":[]},"transcript":"olá"}`)
+	putPart(t, h, ana, "n1", "volume", `{"channels":[]}`)
+	putPart(t, h, ana, "n1", "source", `{"sourceExcerpt":"x"}`)
+	for i := 0; i < 30; i++ {
+		putPart(t, h, ana, "n1", fmt.Sprintf("telas/%03d", i), `{"at":1,"image":"data:image/jpeg;base64,AAAA"}`)
+	}
+	res, made := h.do(ana, call{method: http.MethodPost, path: "/v1/shares", body: map[string]any{"item": "n1", "kind": "entrada"}})
+	if res.StatusCode != 201 {
+		t.Fatalf("share entrada: %d %v", res.StatusCode, made)
+	}
+	counter := &countingBlobs{Store: h.srv.cfg.Blobs}
+	h.srv.cfg.Blobs = counter
+
+	status, _, files := sharedFiles(t, h, made["id"].(string))
+	if status != 200 || partsOf(files["n1"])["text"] != "# Reunião" {
+		t.Fatalf("shared entrada failed: %d %v", status, files)
+	}
+	if len(counter.gets) != 2 {
+		t.Fatalf("entrada: expected exactly 2 R2 Gets (text + transcript), got %d: %v", len(counter.gets), counter.gets)
+	}
+
+	// 2. Reading note with withExams=false and artifacts=[]: must also skip exam and artifacts/*
+	putRow(t, h, ana, "n2", row("Leitura", map[string]any{"noteType": "reading"}))
+	putPart(t, h, ana, "n2", "text", "# Leitura")
+	putPart(t, h, ana, "n2", "exam", `{"questions":[{"id":"q1"}],"attempts":[]}`)
+	putPart(t, h, ana, "n2", "artifacts/c1", `{"id":"c1","kind":"cartoes","name":"C","cards":[]}`)
+	res2, made2 := h.do(ana, call{method: http.MethodPost, path: "/v1/shares", body: map[string]any{"item": "n2", "kind": "file", "withExams": false, "artifacts": []string{}}})
+	if res2.StatusCode != 201 {
+		t.Fatalf("share reading: %d %v", res2.StatusCode, made2)
+	}
+	counter.mu.Lock()
+	counter.gets = nil
+	counter.mu.Unlock()
+
+	status2, _, files2 := sharedFiles(t, h, made2["id"].(string))
+	if status2 != 200 || partsOf(files2["n2"])["text"] != "# Leitura" {
+		t.Fatalf("shared reading failed: %d %v", status2, files2)
+	}
+	if len(counter.gets) != 1 {
+		t.Fatalf("reading: expected exactly 1 R2 Get (text only), got %d: %v", len(counter.gets), counter.gets)
 	}
 }

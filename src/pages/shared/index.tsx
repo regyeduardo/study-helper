@@ -27,6 +27,12 @@ async function openLink(shareId: string, signal?: AbortSignal): Promise<SharedIt
     refusals.set(shareId, live.gone)
     return null
   }
+  if (live && 'failed' in live) {
+    const fallback = await fetchSharedItemController(shareId, signal).catch(() => null)
+    if (fallback) return fallback
+    refusals.set(shareId, live.failed === 'timeout' ? 'link_timeout' : 'link_network')
+    return null
+  }
   if (live) return liveSharedItem(live).catch(() => null)
   return fetchSharedItemController(shareId, signal).catch(() => null)
 }
@@ -105,10 +111,12 @@ export function useSharedRoute(shareId: string): ViewRoute {
   return sharedRoute(state.item, pathname)
 }
 
-const REFUSALS: Record<string, { title: string; text: string }> = {
+const REFUSALS: Record<string, { title: string; text: string; retryable?: boolean }> = {
   link_expired: { title: 'Este link venceu', text: 'Peça um link novo a quem compartilhou.' },
   share_stopped: { title: 'Este item deixou de ser compartilhado', text: 'Quem compartilhou parou de compartilhar. Peça um link novo.' },
   item_removed: { title: 'O item foi removido', text: 'Quem compartilhou tirou este item da biblioteca.' },
+  link_timeout: { title: 'O link demorou demais para responder', text: 'O servidor demorou para carregar este compartilhamento. Tente de novo em instantes.', retryable: true },
+  link_network: { title: 'Não deu para abrir o link agora', text: 'Confira a conexão com a internet e tente de novo.', retryable: true },
 }
 
 export function SharedStatus({ unavailable }: { unavailable: boolean }) {
@@ -120,12 +128,18 @@ export function SharedStatus({ unavailable }: { unavailable: boolean }) {
       </div>
     )
   }
+  const reason = REFUSALS[refusals.get(shareId) ?? '']
   return (
     <div className="empty" role="alert">
       <Icon name="warn" />
       <div>
-        <b>{REFUSALS[refusals.get(shareId) ?? '']?.title ?? 'Item indisponível'}</b>
-        <div className="muted">{REFUSALS[refusals.get(shareId) ?? '']?.text ?? 'O link expirou ou quem compartilhou apagou.'}</div>
+        <b>{reason?.title ?? 'Item indisponível'}</b>
+        <div className="muted">{reason?.text ?? 'O link expirou ou quem compartilhou apagou.'}</div>
+        {reason?.retryable && (
+          <button type="button" className="btn" style={{ marginTop: 12 }} onClick={() => window.location.reload()}>
+            Tentar de novo
+          </button>
+        )}
       </div>
     </div>
   )
