@@ -295,6 +295,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     void repo.fileSizes(fileIds).then(
       sizes => {
         if (get().repo !== repo) return
+        if (get().sharedView) {
+          if (own) own = { ...own, sizes: fileIds ? { ...own.sizes, ...sizes } : sizes }
+          return
+        }
         set(state => {
           const same = fileIds ? Object.keys(sizes).every(id => sameData(state.sizes[id], sizes[id])) : sameData(state.sizes, sizes)
           return same ? state : { sizes: fileIds ? { ...state.sizes, ...sizes } : sizes }
@@ -303,7 +307,17 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
       () => undefined,
     )
 
-  const refreshMedia = () => void listLocalMedia().then(localMedia => set(state => (sameData(state.localMedia, localMedia) ? state : { localMedia })), () => undefined)
+  const refreshMedia = () =>
+    void listLocalMedia().then(
+      localMedia => {
+        if (get().sharedView) {
+          if (own) own = { ...own, localMedia }
+          return
+        }
+        set(state => (sameData(state.localMedia, localMedia) ? state : { localMedia }))
+      },
+      () => undefined,
+    )
 
   watchLocalMedia(refreshMedia)
 
@@ -460,7 +474,13 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
 
     connect: async (accountId, tokenProvider) => {
       followLive(null)
-      set({ repo: null, accountId, appOn: false, hierarchySync: null, ready: false, loadError: null, hiddenPending: false, hiddenWarning: null, folders: [], files: [], opened: {}, openedAt: readOpened(accountId), sizes: {} })
+      const openedAt = readOpened(accountId)
+      if (get().sharedView) {
+        own = { folders: [], files: [], opened: {}, openedAt, sizes: {}, localMedia: [] }
+        set({ repo: null, accountId, appOn: false, hierarchySync: null, ready: false, loadError: null, hiddenPending: false, hiddenWarning: null })
+      } else {
+        set({ repo: null, accountId, appOn: false, hierarchySync: null, ready: false, loadError: null, hiddenPending: false, hiddenWarning: null, folders: [], files: [], opened: {}, openedAt, sizes: {} })
+      }
       let repo: Repository
       let offlineOpening = false
       try {

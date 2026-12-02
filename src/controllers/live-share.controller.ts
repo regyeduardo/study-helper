@@ -119,10 +119,29 @@ export interface LiveRefusal {
   gone: string
 }
 
-/** The link read from the App, without a session; `{ gone }` with the reason when it expired, was stopped or the item left; null when the App does not know it (a link of the share-worker). */
-export async function fetchLiveContent(id: string): Promise<LiveContent | LiveRefusal | null> {
+/** How long a public shared-link fetch waits before aborting so the page never stays stuck in infinite loading. */
+export const sharedFetchTimeout = { ms: 15_000 }
+
+/** Fetches a public shared resource with a bounded timeout and optional caller cancellation. */
+export async function fetchSharedWithTimeout(url: string, signal?: AbortSignal): Promise<Response> {
+  const controller = new AbortController()
+  const onAbort = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener('abort', onAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(), sharedFetchTimeout.ms)
   try {
-    const response = await fetch(`${env.apiUrl}/v1/shared/${encodeURIComponent(id)}`)
+    return await fetch(url, { signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onAbort)
+  }
+}
+
+/** The link read from the App, without a session; `{ gone }` with the reason when it expired, was stopped or the item left; null when the App does not know it (a link of the share-worker). */
+export async function fetchLiveContent(id: string, signal?: AbortSignal): Promise<LiveContent | LiveRefusal | null> {
+  if (!env.apiUrl) return null
+  try {
+    const response = await fetchSharedWithTimeout(`${env.apiUrl}/v1/shared/${encodeURIComponent(id)}`, signal)
     if (response.status === 410) return { gone: String(((await response.json().catch(() => ({}))) as { error?: string }).error ?? 'gone') }
     if (!response.ok) return null
     return (await response.json()) as LiveContent

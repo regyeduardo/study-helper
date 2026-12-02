@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Outlet, useNavigate } from 'react-router-dom'
+import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 
 import { ServerAccountGate } from '@/components/account/RevokedScreen'
@@ -68,6 +68,8 @@ export default function App() {
   // spec 007: the measure of a screen change ends here, at the frame after the new screen
   useFimDaRota()
 
+  const { pathname } = useLocation()
+  const isSharedRoute = pathname.startsWith('/shared/')
   const tokenProvider = account.kind === 'google' ? (options?: { force?: boolean }) => tokenFor(account.id, options) : undefined
   const needsReconnect = account.kind === 'google' && reconnectId === account.id
 
@@ -118,7 +120,9 @@ export default function App() {
 
   return (
     <div className="app-root">
-      {ready ? (
+      {isSharedRoute ? (
+        <Outlet />
+      ) : ready ? (
         loadError ? (
           <div className="welcome">
             <h1>Não consegui abrir a biblioteca</h1>

@@ -198,35 +198,82 @@ export async function buildShareContent(target: ShareTarget, folders: FolderMeta
  * of it, with its maps, as the entrada's page shows it.
  */
 export async function liveSharedItem(live: LiveContent): Promise<SharedItem> {
-  const asRow = (fields: object, parts: Record<string, string> = {}) => ({ ...fields, parts }) as unknown as LibraryRow
-  const files: FileMeta[] = live.files.map(row => ({ ...fileMetaOf(asRow(row), undefined), id: row.id, name: row.name, folderId: row.folderId, parentFileId: row.parentFileId, position: row.position, deletedAt: null }))
-  const folders: FolderMeta[] = live.folders.map(folder => ({ ...folderOf(asRow(folder), undefined), id: folder.id, name: folder.name, parentId: folder.parentId, position: folder.position, deletedAt: null }))
+  const createdAt = live.createdAt || nowIso()
+  const rawFolders = Array.isArray(live.folders) ? live.folders : []
+  const fallbackContent = (live as unknown as { content?: unknown }).content
+  const rawFiles =
+    Array.isArray(live.files) && live.files.length > 0
+      ? live.files
+      : typeof fallbackContent === 'string' && fallbackContent.length > 0
+        ? [{ id: live.itemId || live.id, noteType: 'reading', name: live.title || 'Nota compartilhada', folderId: null, parentFileId: null, position: 0, meta: {}, createdAt, updatedAt: createdAt, parts: { text: fallbackContent }, media: null }]
+        : []
+  const asRow = (fields: { meta?: Record<string, unknown> }, parts: Record<string, string> = {}) =>
+    ({ ...fields, meta: fields.meta && typeof fields.meta === 'object' ? fields.meta : {}, parts }) as unknown as LibraryRow
+  const files: FileMeta[] = rawFiles.map((row, idx) => {
+    const base = newFileMeta({ name: row.name || live.title || 'Nota', type: knownType(row.noteType ?? 'reading'), folderId: row.folderId ?? null, position: row.position ?? idx })
+    const parsed = fileMetaOf(asRow(row), undefined)
+    return {
+      ...base,
+      ...parsed,
+      id: row.id,
+      name: row.name || parsed.name || base.name,
+      type: knownType(row.noteType ?? parsed.type ?? 'reading'),
+      folderId: row.folderId ?? parsed.folderId ?? null,
+      parentFileId: row.parentFileId ?? parsed.parentFileId ?? null,
+      position: typeof row.position === 'number' ? row.position : base.position,
+      tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+      status: parsed.status ?? 'ready',
+      deletedAt: null,
+    }
+  })
+  const folders: FolderMeta[] = rawFolders.map((folder, idx) => {
+    const base = newFolderMeta({ name: folder.name || 'Pasta', parentId: folder.parentId ?? null, position: folder.position ?? idx })
+    const parsed = folderOf(asRow(folder), undefined)
+    return {
+      ...base,
+      ...parsed,
+      id: folder.id,
+      name: folder.name || parsed.name || base.name,
+      parentId: folder.parentId ?? null,
+      position: typeof folder.position === 'number' ? folder.position : base.position,
+      deletedAt: null,
+    }
+  })
+  const rawArtifacts: unknown[] = Array.isArray(live.artifacts) ? (live.artifacts as unknown[]) : []
+  const copyArtifacts: Artifact[] = rawArtifacts.filter((a): a is Artifact => Boolean(a && typeof a === 'object' && 'kind' in a))
+  const artifactKinds: ArtifactKind[] = rawArtifacts.filter((a): a is ArtifactKind => a === 'mapa' || a === 'cartoes' || a === 'tutor')
+  const effectiveKinds: ArtifactKind[] = copyArtifacts.length ? [...new Set([...artifactKinds, ...copyArtifacts.map(a => a.kind)])] : artifactKinds
+  const itemId = live.itemId || (live.kind === 'folder' ? folders.find(f => f.parentId === null)?.id ?? folders[0]?.id : files[0]?.id) || live.id
   const open = async (id: string): Promise<OpenedFile> => {
-    const row = live.files.find(file => file.id === id)!
-    return { content: row.parts.text ?? '', sidecar: { ...sidecarOf(asRow(row, row.parts), row.parts), meta: files.find(file => file.id === id)! } }
+    const row = rawFiles.find(file => file.id === id)!
+    const parts = row?.parts && typeof row.parts === 'object' ? row.parts : {}
+    const sidecar = sidecarOf(asRow(row ?? {}, parts), parts)
+    const artifacts = sidecar.artifacts?.length ? sidecar.artifacts : id === itemId && copyArtifacts.length ? copyArtifacts : sidecar.artifacts
+    return { content: parts.text ?? '', sidecar: { ...sidecar, ...(artifacts ? { artifacts } : {}), meta: files.find(file => file.id === id)! } }
   }
   const recorder = live.owner?.name ?? ''
   let content: ShareContent
   if (live.kind === 'entrada') {
-    const tree = entryShareTree(files, live.itemId)
-    const withMedia = Boolean(live.files.find(row => row.id === live.itemId)?.media)
-    content = await buildEntryShareContent(live.itemId, files, open, choiceOf(tree, defaultChoice(tree, withMedia)), recorder)
+    const tree = entryShareTree(files, itemId)
+    const withMedia = Boolean(rawFiles.find(row => row.id === itemId)?.media)
+    content = await buildEntryShareContent(itemId, files, open, choiceOf(tree, defaultChoice(tree, withMedia)), recorder)
   } else {
-    content = await buildShareContent({ kind: live.kind, id: live.itemId }, folders, files, open, live.withExams, recorder, live.artifacts)
+    content = await buildShareContent({ kind: live.kind, id: itemId }, folders, files, open, Boolean(live.withExams), recorder, effectiveKinds)
   }
-  const media = new Map(live.files.flatMap(row => (row.media ? [[row.id, row.media] as const] : [])))
+  const media = new Map(rawFiles.flatMap(row => (row.media ? [[row.id, row.media] as const] : [])))
+  const isLive = live.live !== false
   return {
     ...content,
-    title: live.title,
+    title: live.title || content.title,
     files: content.files.map(file => {
       const found = media.get(file.id)
       return found ? { ...file, media: { url: liveMediaUrl(live.id, file.id), mime: found.mime, size: found.bytes } } : file
     }),
     version: 3,
     id: live.id,
-    createdAt: live.createdAt,
-    expiresAt: LIVE_EXPIRES,
-    live: true,
+    createdAt,
+    expiresAt: live.expiresAt ?? LIVE_EXPIRES,
+    ...(isLive ? { live: true } : {}),
   }
 }
 
@@ -575,31 +622,39 @@ export interface SharedLibrary {
 }
 
 export function sharedLibrary(item: SharedItem, attempts: SharedAttempts): SharedLibrary {
-  const folders = item.folders.map(folder => ({ ...newFolderMeta({ name: folder.name, parentId: folder.parentId, position: folder.position, isCourse: folder.isCourse, description: folder.description }), id: folder.id }))
+  const folders = (item.folders ?? []).map(folder => ({ ...newFolderMeta({ name: folder.name, parentId: folder.parentId, position: folder.position, isCourse: folder.isCourse, description: folder.description }), id: folder.id }))
   const opened: Record<string, OpenedFile> = {}
-  const files = item.files.map(file => {
+  const files = (item.files ?? []).map(file => {
     const done = attempts[file.id] ?? []
     const last = done[done.length - 1]
     const artifacts = ownArtifacts(file.artifacts, item.createdAt)
+    const content = file.content ?? ''
+    const questions = Array.isArray(file.questions) ? file.questions : []
+    const tags = Array.isArray(file.tags) ? file.tags : []
+    const base = newFileMeta({ name: file.name, type: knownType(file.type), folderId: file.folderId, position: file.position, description: file.description, tags })
     const meta: FileMeta = {
-      ...newFileMeta({ name: file.name, type: knownType(file.type), folderId: file.folderId, position: file.position, description: file.description, tags: file.tags }),
+      ...base,
       ...file.meta,
       id: file.id,
       name: file.name,
       folderId: file.folderId,
+      tags,
+      status: file.meta?.status ?? base.status,
+      created: file.meta?.created ?? base.created,
+      updated: file.meta?.updated ?? base.updated,
       favorite: false,
       deletedAt: null,
       origin: file.meta?.origin ?? null,
-      questionCount: file.questions.length,
+      questionCount: questions.length,
       mastery: last ? masteryOf(last.correct, last.total) : null,
       lastReviewedAt: last?.createdAt ?? null,
-      words: wordCount(file.content),
-      readingMinutes: file.content ? readingMinutes(file.content) : 0,
+      words: wordCount(content),
+      readingMinutes: content ? readingMinutes(content) : 0,
       // only what came in the link, never the summary of the sharer's note; read only, so no card is due
       ...artifactMeta(artifacts),
       cardDue: [],
     }
-    opened[file.id] = { content: file.content, sidecar: { meta, questions: file.questions, attempts: done, highlights: file.highlights ?? [], ...(file.transcript !== undefined ? { transcript: file.transcript } : {}), ...(file.recording ? { recording: file.recording } : {}), ...(file.documents ? { documents: file.documents } : {}), artifacts } }
+    opened[file.id] = { content, sidecar: { meta, questions, attempts: done, highlights: file.highlights ?? [], ...(file.transcript !== undefined ? { transcript: file.transcript } : {}), ...(file.recording ? { recording: file.recording } : {}), ...(file.documents ? { documents: file.documents } : {}), artifacts } }
     return meta
   })
   const sizes = Object.fromEntries(files.map(meta => [meta.id, { noteBytes: bytesOf(opened[meta.id].content) + bytesOf(JSON.stringify(opened[meta.id].sidecar)), sourceBytes: 0 }]))

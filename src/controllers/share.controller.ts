@@ -1,5 +1,6 @@
 import type { FileSidecar, ShareContent, SharedFile, SharedFolder, SharedItem } from '@/types/domain'
 import type { TokenProvider } from '@/controllers/drive.controller'
+import { fetchSharedWithTimeout } from '@/controllers/live-share.controller'
 import { env } from '@/lib/env'
 
 export interface CreatedShare {
@@ -158,13 +159,13 @@ function sharedPathUrl(id: string, path: string): string {
   return `${env.sharedFilesUrl}/shared/${encodeURIComponent(id)}/${path.split('/').map(encodeURIComponent).join('/')}`
 }
 
-async function sharedText(id: string, path: string): Promise<string | null> {
-  const response = await fetch(sharedPathUrl(id, path)).catch(() => null)
+async function sharedText(id: string, path: string, signal?: AbortSignal): Promise<string | null> {
+  const response = await fetchSharedWithTimeout(sharedPathUrl(id, path), signal).catch(() => null)
   return response?.ok ? response.text() : null
 }
 
-async function sharedJson<T>(id: string, path: string): Promise<T | null> {
-  const text = await sharedText(id, path)
+async function sharedJson<T>(id: string, path: string, signal?: AbortSignal): Promise<T | null> {
+  const text = await sharedText(id, path, signal)
   try {
     return text === null ? null : (JSON.parse(text) as T)
   } catch {
@@ -172,15 +173,17 @@ async function sharedJson<T>(id: string, path: string): Promise<T | null> {
   }
 }
 
-export async function fetchSharedItemController(id: string): Promise<SharedItem | null> {
-  const manifest = await sharedJson<ShareManifest>(id, 'share.json')
+export async function fetchSharedItemController(id: string, signal?: AbortSignal): Promise<SharedItem | null> {
+  if (!env.sharedFilesUrl) return null
+  const manifest = await sharedJson<ShareManifest>(id, 'share.json', signal)
   if (!manifest || !Array.isArray(manifest.files)) return null
-  const folders = await Promise.all(manifest.folders.map(entry => sharedJson<SharedFolder>(id, `${entry.path}.folder.json`)))
+  const manifestFolders = Array.isArray(manifest.folders) ? manifest.folders : []
+  const folders = await Promise.all(manifestFolders.map(entry => sharedJson<SharedFolder>(id, `${entry.path}.folder.json`, signal)))
   const files = await Promise.all(
     manifest.files.map(async entry => {
       // the Worker keeps the shared artifacts in the sidecar, in the link's own shape
-      const [content, sidecar] = await Promise.all([sharedText(id, `${entry.path}.md`), sharedJson<Omit<FileSidecar, 'artifacts'> & Pick<SharedFile, 'artifacts'>>(id, `${entry.path}.json`)])
-      if (content === null || !sidecar) return null
+      const [content, sidecar] = await Promise.all([sharedText(id, `${entry.path}.md`, signal), sharedJson<Omit<FileSidecar, 'artifacts'> & Pick<SharedFile, 'artifacts'>>(id, `${entry.path}.json`, signal)])
+      if (content === null || !sidecar || !sidecar.meta) return null
       const { meta } = sidecar
       const file: SharedFile = { id: entry.id, name: meta.name, folderId: meta.folderId, type: meta.type, position: meta.position, description: meta.description, tags: meta.tags ?? [], content, questions: sidecar.questions ?? [], highlights: sidecar.highlights ?? [], ...(sidecar.transcript !== undefined ? { transcript: sidecar.transcript } : {}), ...(sidecar.recording ? { recording: sidecar.recording } : {}), ...(sidecar.documents ? { documents: sidecar.documents } : {}), ...(sidecar.artifacts ? { artifacts: sidecar.artifacts } : {}), ...(entry.media ? { media: { url: sharedMediaUrl(id, entry.id), mime: entry.media.mime, size: entry.media.size } } : entry.pendingMedia ? { mediaPending: { mime: entry.pendingMedia.mime, size: entry.pendingMedia.size } } : {}), meta }
       return file

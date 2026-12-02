@@ -20,14 +20,15 @@ type LoadState = { kind: 'loading' } | { kind: 'unavailable' } | { kind: 'ready'
 const refusals = new Map<string, string>()
 
 /** A link of the App first (read as it is now, spec 003, história 7); one the App does not know is a link of the share-worker, as before. */
-async function openLink(shareId: string): Promise<SharedItem | null> {
-  const live = await fetchLiveContent(shareId)
+async function openLink(shareId: string, signal?: AbortSignal): Promise<SharedItem | null> {
+  refusals.delete(shareId)
+  const live = await fetchLiveContent(shareId, signal)
   if (live && 'gone' in live) {
     refusals.set(shareId, live.gone)
     return null
   }
   if (live) return liveSharedItem(live).catch(() => null)
-  return fetchSharedItemController(shareId)
+  return fetchSharedItemController(shareId, signal).catch(() => null)
 }
 
 function sharedRoute(item: SharedItem, pathname: string): ViewRoute {
@@ -51,20 +52,29 @@ export function useSharedRoute(shareId: string): ViewRoute {
 
   useEffect(() => {
     let alive = true
+    const controller = new AbortController()
     setState({ kind: 'loading' })
-    void openLink(shareId).then(item => {
-      if (!alive) return
-      if (!item || !item.files.length || isExpired(item.expiresAt)) {
-        setState({ kind: 'unavailable' })
-        return
+    void (async () => {
+      try {
+        const item = await openLink(shareId, controller.signal)
+        if (!alive) return
+        if (!item || !item.files.length || isExpired(item.expiresAt)) {
+          setState({ kind: 'unavailable' })
+          return
+        }
+        enterShared(item, readSharedAttempts(item.id))
+        document.documentElement.dataset.shared = 'true'
+        setState({ kind: 'ready', item })
+        if (!ownShares.some(share => share.id === item.id)) {
+          void rememberSharedLink({ id: item.id, kind: item.kind, title: item.title, openedAt: nowIso(), expiresAt: item.expiresAt, ...(item.live ? { live: true } : {}) }).catch(() => undefined)
+        }
+      } catch {
+        if (alive) setState({ kind: 'unavailable' })
       }
-      enterShared(item, readSharedAttempts(item.id))
-      document.documentElement.dataset.shared = 'true'
-      setState({ kind: 'ready', item })
-      if (!ownShares.some(share => share.id === item.id)) void rememberSharedLink({ id: item.id, kind: item.kind, title: item.title, openedAt: nowIso(), expiresAt: item.expiresAt, ...(item.live ? { live: true } : {}) }).catch(() => undefined)
-    })
+    })()
     return () => {
       alive = false
+      controller.abort()
       delete document.documentElement.dataset.shared
       leaveShared()
     }
@@ -76,12 +86,14 @@ export function useSharedRoute(shareId: string): ViewRoute {
     if (!waiting) return
     let alive = true
     const timer = window.setInterval(() => {
-      void fetchSharedItemController(shareId).then(item => {
-        if (!alive || !item) return
-        if (linkMediaState(item).kind === 'pending') return
-        enterShared(item, readSharedAttempts(item.id))
-        setState({ kind: 'ready', item })
-      })
+      void fetchSharedItemController(shareId)
+        .then(item => {
+          if (!alive || !item) return
+          if (linkMediaState(item).kind === 'pending') return
+          enterShared(item, readSharedAttempts(item.id))
+          setState({ kind: 'ready', item })
+        })
+        .catch(() => undefined)
     }, sharedPoll.ms)
     return () => {
       alive = false

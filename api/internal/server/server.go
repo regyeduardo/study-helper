@@ -306,6 +306,7 @@ func (srv *Server) Handler() http.Handler {
 }
 
 // cors lets only the app call with its cookie; a preflight is answered here.
+// Public read-only /v1/shared/ endpoints also allow credential-less cross-origin reads (e.g. desktop app or local dev).
 func (srv *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -325,6 +326,17 @@ func (srv *Server) cors(next http.Handler) http.Handler {
 						h.Set("Access-Control-Allow-Headers", asked)
 					}
 				}
+				h.Set("Access-Control-Max-Age", "600")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		} else if origin != "" && strings.HasPrefix(r.URL.Path, "/v1/shared/") && (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) {
+			h := w.Header()
+			h.Set("Access-Control-Allow-Origin", "*")
+			h.Add("Vary", "Origin")
+			if r.Method == http.MethodOptions {
+				h.Set("Access-Control-Allow-Methods", "GET, HEAD")
+				h.Set("Access-Control-Allow-Headers", "Range")
 				h.Set("Access-Control-Max-Age", "600")
 				w.WriteHeader(http.StatusNoContent)
 				return

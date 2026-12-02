@@ -34,6 +34,7 @@ func (srv *Server) createCopyShare(w http.ResponseWriter, r *http.Request, s *Se
 	mimes := map[string]string{}
 	var totalBytes int64
 
+	now := ts(srv.now())
 	if sourcePlace == "drive" && root != nil {
 		refresh, err := srv.driveRefreshToken(s.User.ID)
 		if err != nil {
@@ -62,30 +63,55 @@ func (srv *Server) createCopyShare(w http.ResponseWriter, r *http.Request, s *Se
 		}
 		manifest, _ := json.Marshal(map[string]any{
 			"id":          shareID,
+			"itemId":      root.ID,
 			"kind":        itemKind,
 			"title":       title,
 			"live":        false,
 			"sourcePlace": "drive",
+			"withExams":   withExams,
+			"artifacts":   artifacts,
+			"createdAt":   now,
+			"expiresAt":   expiresAt,
+			"folders":     []any{},
 			"files": []map[string]any{{
-				"id":    root.ID,
-				"name":  title,
-				"parts": map[string]string{"text": textContent},
-				"media": mediaInfo,
+				"id":           root.ID,
+				"noteType":     root.NoteType,
+				"name":         title,
+				"folderId":     nil,
+				"parentFileId": nil,
+				"position":     0,
+				"meta":         root.Meta,
+				"createdAt":    root.CreatedAt,
+				"updatedAt":    root.UpdatedAt,
+				"parts":        map[string]string{"text": textContent},
+				"media":        mediaInfo,
 			}},
 		})
 		objects[prefix+"manifest.json"] = manifest
 		mimes[prefix+"manifest.json"] = "application/json"
 		totalBytes += int64(len(manifest))
 	} else if localSnap != nil {
+		folders := localSnap.Folders
+		if folders == nil {
+			folders = []any{}
+		}
+		files := localSnap.Files
+		if files == nil {
+			files = []any{}
+		}
 		manifest, _ := json.Marshal(map[string]any{
 			"id":          shareID,
+			"itemId":      itemID,
 			"kind":        itemKind,
 			"title":       title,
 			"live":        false,
 			"sourcePlace": "local",
+			"withExams":   withExams,
+			"createdAt":   now,
+			"expiresAt":   expiresAt,
 			"content":     localSnap.Content,
-			"files":       localSnap.Files,
-			"folders":     localSnap.Folders,
+			"files":       files,
+			"folders":     folders,
 			"artifacts":   localSnap.Artifacts,
 		})
 		objects[prefix+"manifest.json"] = manifest
@@ -137,7 +163,6 @@ func (srv *Server) createCopyShare(w http.ResponseWriter, r *http.Request, s *Se
 	}
 
 	chosen, _ := json.Marshal(artifacts)
-	now := ts(srv.now())
 	tx, err := srv.db.Begin()
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
@@ -247,6 +272,58 @@ func (srv *Server) loadCopyShareBody(ctx context.Context, link *sharedLink) (map
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, err
 	}
+	if body == nil {
+		body = map[string]any{}
+	}
+	if _, ok := body["id"]; !ok || body["id"] == "" {
+		body["id"] = link.ID
+	}
+	if _, ok := body["itemId"]; !ok || body["itemId"] == "" {
+		body["itemId"] = link.ItemID
+	}
+	if _, ok := body["kind"]; !ok || body["kind"] == "" {
+		body["kind"] = link.ItemKind
+	}
+	if _, ok := body["title"]; !ok || body["title"] == "" {
+		body["title"] = link.Title
+	}
+	body["live"] = false
+	if _, ok := body["sourcePlace"]; !ok || body["sourcePlace"] == "" {
+		body["sourcePlace"] = link.SourcePlace
+	}
+	if _, ok := body["withExams"]; !ok {
+		body["withExams"] = link.WithExams
+	}
+	if _, ok := body["artifacts"]; !ok || body["artifacts"] == nil {
+		artifacts := link.Artifacts
+		if artifacts == nil {
+			artifacts = []string{}
+		}
+		body["artifacts"] = artifacts
+	}
+	if _, ok := body["createdAt"]; !ok || body["createdAt"] == "" {
+		body["createdAt"] = link.CreatedAt
+	}
+	body["expiresAt"] = link.ExpiresAt
+	if _, ok := body["owner"]; !ok {
+		var owner sql.NullString
+		_ = srv.db.QueryRow(`SELECT name FROM user WHERE id = ?`, link.UserID).Scan(&owner)
+		body["owner"] = map[string]any{"name": owner.String}
+	}
+	if _, ok := body["folders"]; !ok || body["folders"] == nil {
+		body["folders"] = []any{}
+	}
+	if _, ok := body["files"]; !ok || body["files"] == nil {
+		if text, ok := body["content"].(string); ok && text != "" {
+			body["files"] = []map[string]any{{
+				"id":    link.ItemID,
+				"name":  body["title"],
+				"parts": map[string]string{"text": text},
+			}}
+		} else {
+			body["files"] = []any{}
+		}
+	}
 	return body, nil
 }
 
@@ -304,15 +381,27 @@ func (srv *Server) updateLink(w http.ResponseWriter, r *http.Request, s *Session
 	if title == "" {
 		title = link.Title
 	}
+	folders := body.LocalSnapshot.Folders
+	if folders == nil {
+		folders = []any{}
+	}
+	files := body.LocalSnapshot.Files
+	if files == nil {
+		files = []any{}
+	}
 	manifest, _ := json.Marshal(map[string]any{
 		"id":          link.ID,
+		"itemId":      link.ItemID,
 		"kind":        link.ItemKind,
 		"title":       title,
 		"live":        false,
 		"sourcePlace": link.SourcePlace,
+		"withExams":   link.WithExams,
+		"createdAt":   link.CreatedAt,
+		"expiresAt":   link.ExpiresAt,
 		"content":     body.LocalSnapshot.Content,
-		"files":       body.LocalSnapshot.Files,
-		"folders":     body.LocalSnapshot.Folders,
+		"files":       files,
+		"folders":     folders,
 		"artifacts":   body.LocalSnapshot.Artifacts,
 	})
 	newBytes := int64(len(manifest))

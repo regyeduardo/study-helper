@@ -46,7 +46,7 @@ func (srv *Server) sharedPage(w http.ResponseWriter, r *http.Request, _ *Session
 		}
 		fail(w, status, code, nil)
 	}
-	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE id = ? AND live = 1`, raw))
+	link, err := scanLink(srv.db.QueryRow(`SELECT `+linkColumns+` FROM shared_links WHERE id = ?`, raw))
 	switch {
 	case err != nil:
 		refuse(http.StatusNotFound, "share_not_found", "Link não encontrado", "Confira o endereço com quem compartilhou.")
@@ -116,6 +116,21 @@ func clockText(seconds float64) string {
 	return fmt.Sprintf("%02d:%02d", total/60, total%60)
 }
 
+func sharedFilesOf(raw any) []sharedFileOut {
+	if files, ok := raw.([]sharedFileOut); ok {
+		return files
+	}
+	buf, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var files []sharedFileOut
+	if json.Unmarshal(buf, &files) != nil {
+		return nil
+	}
+	return files
+}
+
 func (srv *Server) sharedDoc(link *sharedLink, body map[string]any) sharedDocument {
 	doc := sharedDocument{
 		Title:       fmt.Sprint(body["title"]),
@@ -125,7 +140,7 @@ func (srv *Server) sharedDoc(link *sharedLink, body map[string]any) sharedDocume
 	if owner, ok := body["owner"].(map[string]any); ok {
 		doc.Owner = fmt.Sprint(owner["name"])
 	}
-	files, _ := body["files"].([]sharedFileOut)
+	files := sharedFilesOf(body["files"])
 	// the root first, then its family in the order of the library
 	sort.SliceStable(files, func(i, j int) bool {
 		rootI, rootJ := files[i].ID == link.ItemID, files[j].ID == link.ItemID

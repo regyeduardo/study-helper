@@ -96,3 +96,58 @@ func TestExpiredPageShowsNothing(t *testing.T) {
 		t.Fatalf("unknown link %d", res.StatusCode)
 	}
 }
+
+func TestCopySharePageAndPublicCORS(t *testing.T) {
+	h := newHarness(t)
+	ana, _ := h.account("enabled", true, "ana@exemplo.com")
+
+	// Create a Local copy-share (live = 0)
+	res, created := h.do(ana, call{
+		method: http.MethodPost,
+		path:   "/v1/shares",
+		body: map[string]any{
+			"item":      "loc-1",
+			"kind":      "file",
+			"expiresIn": "7d",
+			"localSnapshot": map[string]any{
+				"title":   "Resumo Local",
+				"content": "# Resumo\n\nConteúdo da cópia compartilhada.",
+				"files": []map[string]any{{
+					"id":    "loc-1",
+					"name":  "Resumo Local",
+					"parts": map[string]string{"text": "# Resumo\n\nConteúdo da cópia compartilhada."},
+				}},
+			},
+		},
+	})
+	if res.StatusCode != http.StatusCreated {
+		t.Fatalf("create copy share: %d %v", res.StatusCode, created)
+	}
+	shareID := created["id"].(string)
+
+	// /s/<id> HTML, .md, and .json must work for copy-shares (live = 0) too
+	pageRes, page := get(t, h, "/s/"+shareID, "text/html")
+	if pageRes.StatusCode != http.StatusOK || !strings.Contains(page, "Resumo Local") || !strings.Contains(page, "Conteúdo da cópia compartilhada.") || !strings.Contains(page, appOrigin+"/shared/"+shareID) {
+		t.Fatalf("copy share /s/%s HTML = %d\n%s", shareID, pageRes.StatusCode, page)
+	}
+	mdRes, md := get(t, h, "/s/"+shareID+".md", "")
+	if mdRes.StatusCode != http.StatusOK || !strings.Contains(md, "Resumo Local") || !strings.Contains(md, "Conteúdo da cópia compartilhada.") {
+		t.Fatalf("copy share /s/%s.md = %d\n%s", shareID, mdRes.StatusCode, md)
+	}
+	jsonRes, rawJSON := get(t, h, "/s/"+shareID+".json", "")
+	if jsonRes.StatusCode != http.StatusOK || !strings.Contains(rawJSON, `"itemId":"loc-1"`) || !strings.Contains(rawJSON, `"folders":[]`) {
+		t.Fatalf("copy share /s/%s.json = %d\n%s", shareID, jsonRes.StatusCode, rawJSON)
+	}
+
+	// Public GET /v1/shared/{id} allows cross-origin reads from other origins (e.g., desktop app / localhost)
+	req, _ := http.NewRequest(http.MethodGet, h.api.URL+"/v1/shared/"+shareID, nil)
+	req.Header.Set("Origin", "tauri://localhost")
+	corsRes, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corsRes.Body.Close()
+	if got := corsRes.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("expected Access-Control-Allow-Origin: * for public /v1/shared, got %q", got)
+	}
+}
