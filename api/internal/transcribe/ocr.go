@@ -144,6 +144,12 @@ func parseTesseractTSV(tsv string) []OcrText {
 // OCRIndexScreens runs local OCR in parallel (up to 2 workers) across evenly spread distinct screens
 // that do not already carry OCR texts.
 func OCRIndexScreens(ctx context.Context, screens []MarkedScreen, photoPaths []string) []MarkedScreen {
+	return OCRIndexScreensProgress(ctx, screens, photoPaths, nil)
+}
+
+// OCRIndexScreensProgress runs local OCR across distinct screens and reports real progress after each
+// screen completes (Spec 012 FR-006).
+func OCRIndexScreensProgress(ctx context.Context, screens []MarkedScreen, photoPaths []string, onDone func(done, total int)) []MarkedScreen {
 	if len(screens) == 0 || len(photoPaths) == 0 {
 		return screens
 	}
@@ -166,6 +172,8 @@ func OCRIndexScreens(ctx context.Context, screens []MarkedScreen, photoPaths []s
 	}
 	workers := min(2, max(1, runtime.NumCPU()))
 	sem := make(chan struct{}, workers)
+	total := len(candidates)
+	completed := 0
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for _, idx := range candidates {
@@ -175,17 +183,24 @@ func OCRIndexScreens(ctx context.Context, screens []MarkedScreen, photoPaths []s
 			if ctx.Err() != nil {
 				return
 			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 			if ctx.Err() != nil {
 				return
 			}
 			texts, err := RunLocalOCR(ctx, photoPaths[i])
-			if err != nil || len(texts) == 0 {
-				return
-			}
 			mu.Lock()
-			out[i].Texts = texts
+			if err == nil && len(texts) > 0 {
+				out[i].Texts = texts
+			}
+			completed++
+			if onDone != nil {
+				onDone(completed, total)
+			}
 			mu.Unlock()
 		}(idx)
 	}

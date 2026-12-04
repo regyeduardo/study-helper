@@ -634,6 +634,7 @@ func (srv *Server) deleteMedia(w http.ResponseWriter, r *http.Request, s *Sessio
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return
 	}
+	srv.cancelScreenIndex(s.User.ID, row.ID, true)
 	srv.notifyMap(s.User.ID, seq)
 	srv.notifySpace(s.User.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"seq": seq})

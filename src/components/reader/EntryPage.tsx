@@ -298,11 +298,11 @@ function Original({
   )
 }
 
-/** What a job is doing, using the unified Constitution IV WaitStatus component (Spec 009 FR-029). */
-function JobProgress({ job }: { job: Job }) {
+/** What a job is doing, using the unified Constitution IV WaitStatus component (Spec 009 FR-029 / Spec 012 FR-011). */
+function JobProgress({ job, onCancel }: { job: Job; onCancel?: () => void }) {
   return (
     <div className="ep-progress">
-      <WaitStatus wait={waitOfNoteJob(job)} quiet />
+      <WaitStatus wait={waitOfNoteJob(job)} onCancel={onCancel} quiet />
     </div>
   )
 }
@@ -380,9 +380,16 @@ function Transcript({ entry, opened, canTranscribe, canPlay, playback, marking }
   const retry = here?.retry
   const again = here ? (retry && !readOnly ? () => (dismiss(here.id), openOverlay(retry)) : undefined) : inAccount && !readOnly ? () => void useAccountJobsStore.getState().retry(inAccount.id).catch(() => undefined) : undefined
   const interrupted = !running && streamEnded && (streamEnded.status === 'failed' || streamEnded.status === 'cancelled')
+  const cancelRunning = !readOnly
+    ? here
+      ? () => useJobsStore.getState().cancel(here.id)
+      : inAccount
+        ? () => void useAccountJobsStore.getState().cancel(inAccount.id).catch(() => undefined)
+        : undefined
+    : undefined
   const status = job ? (
     running ? (
-      <JobProgress job={job} />
+      <JobProgress job={job} onCancel={cancelRunning} />
     ) : (
       job.error && <Failure text={job.error} onRetry={again} />
     )
@@ -538,7 +545,7 @@ function Tree({ parentId, extra, ...tree }: TreeProps) {
 }
 
 /** Made from the entrada, but with no note yet: an Ata is only created when it is ready, and a refused generation never is. */
-function JobNode({ job, onRetry }: { job: Job; onRetry(): void }) {
+function JobNode({ job, onRetry, onCancel }: { job: Job; onRetry(): void; onCancel?: () => void }) {
   const running = job.status === 'running'
   return (
     <li>
@@ -546,7 +553,7 @@ function JobNode({ job, onRetry }: { job: Job; onRetry(): void }) {
         <span className="ep-node-name">{nodeName(job.title)}</span>
         {running ? <span className="pending">gerando…</span> : <span className="ep-fail">falhou</span>}
       </div>
-      {running ? <JobProgress job={job} /> : <Failure text={job.error ?? job.message} onRetry={onRetry} />}
+      {running ? <JobProgress job={job} onCancel={onCancel} /> : <Failure text={job.error ?? job.message} onRetry={onRetry} />}
     </li>
   )
 }
@@ -583,6 +590,13 @@ function EntryView({ fileId }: { fileId: string }) {
     const there = accountJobs.filter(job => job.fileId === fileId && !TRANSCRIBING.has(job.call) && (job.state === 'queued' || job.state === 'running') && !here.some(item => item.id === job.id))
     return [...here, ...there.map(job => asNoteJob(job, 'generation'))]
   }, [jobs, accountJobs, fileId])
+  // Spec 012 (FR-013): complete handoff from NewContentDialog when navigating to a newly created media entrada
+  const handoff = ui.handoffFileId === fileId
+  useEffect(() => {
+    if (!handoff) return
+    ui.set({ handoffFileId: null })
+    ui.close()
+  }, [handoff])
   // trashed: nothing left to see here
   useEffect(() => {
     if (entry?.deletedAt) navigate(paths.folder(entry.folderId), { replace: true })
@@ -744,6 +758,14 @@ function EntryView({ fileId }: { fileId: string }) {
                     <JobNode
                       key={job.id}
                       job={job}
+                      onCancel={
+                        !readOnly
+                          ? () => {
+                              if (accountJobs.some(item => item.id === job.id)) void useAccountJobsStore.getState().cancel(job.id).catch(() => undefined)
+                              else useJobsStore.getState().cancel(job.id)
+                            }
+                          : undefined
+                      }
                       onRetry={() => {
                         dismiss(job.id)
                         // the window that asked comes back as it was filled in

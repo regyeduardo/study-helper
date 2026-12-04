@@ -232,3 +232,64 @@ func TestAVideoWithoutItsIndexIsIndexedOnceByTheTranscription(t *testing.T) {
 		t.Fatalf("%d passes", calls.Load())
 	}
 }
+
+// Spec 012 (US2 — FR-007): cancelling the only caller waiting on an on-demand screenIndexFor pass MUST cancel
+// the underlying ffmpeg/OCR work promptly and immediately release screenIndexes.gate.
+func TestCancellingDemandScreenIndexStopsPassAndReleasesGate(t *testing.T) {
+	h := newHarness(t)
+	ana, anaID := h.account("enabled", true, "ana@exemplo.com")
+	_ = ana
+	if err := h.blobs.Put(context.Background(), "u/"+anaID+"/m/v-cancel/m1", []byte("fake-video"), "video/webm", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.db.Exec(`INSERT INTO library_items (user_id, id, item_kind, note_type, name, place, position, meta, media, media_bytes, created_at, updated_at, rev, seq) VALUES (?, 'v-cancel', 'file', 'video', 'Cancelável', 'app', 0, '{"id":"v-cancel","name":"Cancelável"}', ?, 10, '2026-12-04T10:00:00Z', '2026-12-04T10:00:00Z', 1, 1)`,
+		anaID, `{"id":"m1","key":"u/`+anaID+`/m/v-cancel/m1","mime":"video/webm","bytes":10,"status":"stored"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	saved := indexVideo
+	indexVideo = func(ctx context.Context, ffmpeg, media, dir string, progress func(float64)) (transcribe.IndexedVideo, error) {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		return transcribe.IndexedVideo{}, ctx.Err()
+	}
+	t.Cleanup(func() { indexVideo = saved })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := h.srv.screenIndexFor(ctx, anaID, "v-cancel", nil)
+		done <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("indexVideo não iniciou")
+	}
+	cancel()
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelar screenIndexFor não interrompeu indexVideo")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("esperava erro de cancelamento")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("screenIndexFor não retornou")
+	}
+	// Gate MUST be free immediately
+	select {
+	case h.srv.screenIndexes.gate <- struct{}{}:
+		<-h.srv.screenIndexes.gate
+	case <-time.After(2 * time.Second):
+		t.Fatal("screenIndexes.gate continuou preso após cancelamento")
+	}
+}

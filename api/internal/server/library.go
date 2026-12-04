@@ -539,6 +539,7 @@ func (srv *Server) deleteLibraryItem(w http.ResponseWriter, r *http.Request, s *
 		fail(w, http.StatusInternalServerError, "internal_error", nil)
 		return
 	}
+	srv.cancelScreenIndex(s.User.ID, id, true)
 	srv.notifyMap(s.User.ID, seq)
 	srv.notifySpace(s.User.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"seq": seq})

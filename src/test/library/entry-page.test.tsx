@@ -832,6 +832,28 @@ describe('transcrição que roda na conta', () => {
     expect(syncNow).toHaveBeenCalled()
     expect(trans.queryByText('Transcrevendo pela DeepInfra')).not.toBeInTheDocument()
   })
+
+  it('Spec 012 (FR-013): ao abrir a nota de mídia vinda de Novo conteúdo, consome handoffFileId e fecha o modal', async () => {
+    seed([entrada('video', 'Reunião', VIDEO)])
+    useUiStore.setState({ overlay: { kind: 'new' }, handoffFileId: 'video' })
+    renderEntry('video')
+    await waitFor(() => {
+      expect(useUiStore.getState().handoffFileId).toBeNull()
+      expect(useUiStore.getState().overlay).toBeNull()
+    })
+  })
+
+  it('Spec 012 (FR-011 / revisão UI): transcrição parada/na fila na nota oferece botão Cancelar dentro do alerta de espera', async () => {
+    seed([entrada('video', 'Reunião', VIDEO)])
+    const cancel = vi.fn(async () => undefined)
+    const old = new Date(Date.now() - 10 * 60_000).toISOString()
+    useAccountJobsStore.setState({ jobs: [accountJob({ state: 'running', stage: 'Abrindo a mídia', startedAt: old, lastProgressAt: old, stalledSince: old })], cancel })
+    renderEntry('video')
+    const trans = within(card('Transcrição'))
+    const btn = await trans.findByRole('button', { name: 'Cancelar' })
+    fireEvent.click(btn)
+    expect(cancel).toHaveBeenCalledWith('conta-1')
+  })
 })
 
 describe('"Gerar desta nota": o que a janela oferece', () => {

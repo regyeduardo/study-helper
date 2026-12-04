@@ -1075,6 +1075,12 @@ function followLive(repo: CombinedRepository | null): void {
         .then(({ getBearerToken, requestLiveTicket }) => (getBearerToken() ? requestLiveTicket().catch(() => null) : null))
         .catch(() => null),
     onMap: () => void import('@/stores/sync').then(({ useSyncStore }) => useSyncStore.getState().syncNow()).catch(() => undefined),
+    // spec 012 (FR-009): reconcile account jobs on WS reconnect, fallback polling, and tab resume so terminal states are never missed
+    onReconnect: () => void import('@/stores/account-jobs').then(({ useAccountJobsStore }) => useAccountJobsStore.getState().load()).catch(() => undefined),
+    onResume: () => {
+      void import('@/stores/account-jobs').then(({ useAccountJobsStore }) => useAccountJobsStore.getState().load()).catch(() => undefined)
+      void import('@/stores/sync').then(({ useSyncStore }) => useSyncStore.getState().syncNow()).catch(() => undefined)
+    },
     // spec 007, história 2: the jobs of generating in the account, in Gerações of every device
     onJob: job => void import('@/stores/account-jobs').then(({ useAccountJobsStore }) => useAccountJobsStore.getState().apply(job as never)).catch(() => undefined),
     // spec 010 (US3): silent YouTube caption delegation answered via authenticated HTTP POST

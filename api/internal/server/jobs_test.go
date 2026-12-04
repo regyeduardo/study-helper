@@ -693,12 +693,222 @@ func TestAPageThatReportedIsOnlyMarkedStalled(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	h.now = h.now.Add(jobSilentStart + 10*time.Minute)
+	// Spec 012 (FR-005): after 2*jobNormalStep (6m) and before jobHardStall (15m), the job stays running marked stalled.
+	h.now = h.now.Add(2*jobNormalStep + time.Minute)
 	h.srv.checkStalls()
 	got := jobOf(t, h, client, id)
 	if got["state"] != "running" || got["stalledSince"] == nil {
-		t.Fatalf("um trabalho que já deu notícia só fica marcado parado: %v %v", got["state"], got["stalledSince"])
+		t.Fatalf("um trabalho que já deu notícia fica marcado parado antes do teto rígido: %v %v", got["state"], got["stalledSince"])
 	}
+}
+
+// Spec 012 (US1 — FR-001, FR-002): failing or cancelling a transcription cascades to queued dependent jobs on the same note
+// so generateAta/generateFromNote NEVER wake up to run a hidden duplicate transcription, and retrying transcribeNote starts immediately.
+func TestFailedTranscriptionCascadesToQueuedDependentJobsAndAllowsImmediateRetry(t *testing.T) {
+	h, fake := jobsHarness(t, 4)
+	h.srv.cfg.MediaGenerators = 1
+	var mu sync.Mutex
+	startedCalls := []string{}
+	attempt := 0
+	releaseFirst := make(chan struct{})
+	fake.behave = func(w *worker, ctx context.Context) error {
+		var callName string
+		_ = h.db.QueryRow(`SELECT call FROM jobs WHERE id = ?`, w.id).Scan(&callName)
+		mu.Lock()
+		startedCalls = append(startedCalls, callName)
+		attempt++
+		cur := attempt
+		mu.Unlock()
+		if callName == "transcribeNote" && cur == 1 {
+			<-releaseFirst
+			w.post("/fail", map[string]any{"error": "O modelo de visão falhou no teste", "code": "internal"})
+			return nil
+		}
+		w.post("/finish", map[string]any{"result": "ok"})
+		return nil
+	}
+	ana, anaID := h.account("enabled", true, "ana@exemplo.com")
+	mediaNote(t, h, anaID, "gravacao")
+	_, tr := newJob(t, h, ana, "transcribeNote", "gravacao")
+	trID := tr["id"].(string)
+	waitState(t, h, ana, trID, "running")
+	_, ata := newJob(t, h, ana, "generateAta", "gravacao")
+	ataID := ata["id"].(string)
+	_, aula := newJob(t, h, ana, "generateFromNote", "gravacao")
+	aulaID := aula["id"].(string)
+
+	if jobOf(t, h, ana, ataID)["state"] != "queued" || jobOf(t, h, ana, aulaID)["state"] != "queued" {
+		t.Fatalf("dependentes deveriam aguardar em queued: ata=%v aula=%v", jobOf(t, h, ana, ataID)["state"], jobOf(t, h, ana, aulaID)["state"])
+	}
+	close(releaseFirst)
+	waitState(t, h, ana, trID, "failed")
+
+	ataAfter := waitState(t, h, ana, ataID, "failed")
+	aulaAfter := waitState(t, h, ana, aulaID, "failed")
+	if ataAfter["errorCode"] != "prerequisite_failed" || !strings.Contains(strings.ToLower(ataAfter["error"].(string)), "transcri") {
+		t.Fatalf("ata dependente deveria falhar com prerequisite_failed, got %v", ataAfter)
+	}
+	if aulaAfter["errorCode"] != "prerequisite_failed" {
+		t.Fatalf("aula dependente deveria falhar com prerequisite_failed, got %v", aulaAfter)
+	}
+
+	// Retry transcription -> must start immediately and finish without ever executing generateAta/generateFromNote
+	res, retried := h.do(ana, call{method: http.MethodPost, path: "/v1/jobs/" + trID + "/retry"})
+	if res.StatusCode != http.StatusAccepted || retried["id"] != trID {
+		t.Fatalf("retry status=%d body=%v", res.StatusCode, retried)
+	}
+	waitState(t, h, ana, trID, "done")
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, c := range startedCalls {
+		if c != "transcribeNote" {
+			t.Fatalf("dependente %q não deveria ter rodado após falha da transcrição (started=%v)", c, startedCalls)
+		}
+	}
+}
+
+func TestCancelledTranscriptionCascadesToQueuedDependentJobs(t *testing.T) {
+	h, fake := jobsHarness(t, 4)
+	fake.behave = func(w *worker, ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ana, anaID := h.account("enabled", true, "ana@exemplo.com")
+	mediaNote(t, h, anaID, "gravacao")
+	_, tr := newJob(t, h, ana, "transcribeNote", "gravacao")
+	trID := tr["id"].(string)
+	waitState(t, h, ana, trID, "running")
+	_, ata := newJob(t, h, ana, "generateAta", "gravacao")
+	ataID := ata["id"].(string)
+
+	res, _ := h.do(ana, call{method: http.MethodPost, path: "/v1/jobs/" + trID + "/cancel"})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("cancel status=%d", res.StatusCode)
+	}
+	ataAfter := waitState(t, h, ana, ataID, "cancelled")
+	if ataAfter["errorCode"] != "cancelled" {
+		t.Fatalf("ata cancelada deveria ter errorCode=cancelled: %v", ataAfter)
+	}
+}
+
+func TestRetryJobRefusesConflictOnSameNoteAndClassifiesUntranscribedAtaAsMedia(t *testing.T) {
+	h, fake := jobsHarness(t, 4)
+	release := make(chan struct{})
+	fake.behave = func(w *worker, ctx context.Context) error {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		w.post("/finish", map[string]any{"result": "ok"})
+		return nil
+	}
+	ana, anaID := h.account("enabled", true, "ana@exemplo.com")
+	mediaNote(t, h, anaID, "n1")
+
+	// FR-003: generateAta with analyze="transcricao" on a media note WITHOUT transcript part MUST classify as lane="media"
+	rawArgs, _ := json.Marshal([]any{"n1", []string{"resumo"}, nil, map[string]any{}, "home", "", nil, "transcricao"})
+	if lane := h.srv.classifyJobLane(anaID, "generateAta", "n1", rawArgs); lane != "media" {
+		t.Fatalf("generateAta em mídia sem transcrição deveria ir para lane=media, got %q", lane)
+	}
+
+	// Start an active generateAta on n1, and insert a failed transcribeNote on n1
+	_, ata := newJob(t, h, ana, "generateAta", "n1")
+	waitState(t, h, ana, ata["id"].(string), "running")
+	now := ts(h.now)
+	if _, err := h.db.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, scope, lane, request, state, error, error_code, attempt, created_at, updated_at, finished_at)
+		VALUES ('tr-failed', ?, 'transcribeNote', 'transcribeNote', 'n1', 'Transcrição', 'account', 'media', '{"args":["n1"]}', 'failed', 'erro', 'internal', 1, ?, ?, ?)`,
+		anaID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// FR-002: retrying tr-failed while generateAta is running on the same note MUST return 409 already_running
+	res, body := h.do(ana, call{method: http.MethodPost, path: "/v1/jobs/tr-failed/retry"})
+	if res.StatusCode != http.StatusConflict || body["error"] != "already_running" {
+		t.Fatalf("retry conflitante deveria retornar 409 already_running, got %d %v", res.StatusCode, body)
+	}
+
+	close(release)
+	waitState(t, h, ana, ata["id"].(string), "done")
+
+	// Once generateAta finished, retrying tr-failed succeeds and preserves lane/scope in dismissed copy
+	res, body = h.do(ana, call{method: http.MethodPost, path: "/v1/jobs/tr-failed/retry"})
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("retry após liberação falhou: %d %v", res.StatusCode, body)
+	}
+	waitState(t, h, ana, "tr-failed", "done")
+	var dismissedLane, dismissedScope string
+	if err := h.db.QueryRow(`SELECT COALESCE(lane,''), COALESCE(scope,'') FROM jobs WHERE user_id = ? AND state = 'dismissed' AND file_id = 'n1' LIMIT 1`, anaID).Scan(&dismissedLane, &dismissedScope); err != nil {
+		t.Fatal(err)
+	}
+	if dismissedLane != "media" || dismissedScope != "account" {
+		t.Fatalf("cópia dismissed perdeu lane/scope: lane=%q scope=%q", dismissedLane, dismissedScope)
+	}
+}
+
+// Spec 012 (US2 — FR-005): a job that reported initial progress ("Abrindo a mídia") and then hung indefinitely
+// MUST auto-fail after jobHardStall (15m) with stalled_timeout, cancel its worker, and immediately free the media lane.
+func TestAStalledJobPastHardTimeoutAutoFailsAndFreesQueue(t *testing.T) {
+	h, fake := jobsHarness(t, 4)
+	h.srv.cfg.MediaGenerators = 1
+	stopped := make(chan struct{})
+	var firstID string
+	var mu sync.Mutex
+	fake.behave = func(w *worker, ctx context.Context) error {
+		mu.Lock()
+		isFirst := firstID == "" || firstID == w.id
+		if firstID == "" {
+			firstID = w.id
+		}
+		mu.Unlock()
+		if isFirst {
+			w.post("/progress", map[string]any{"message": "Abrindo a mídia"})
+			<-ctx.Done()
+			close(stopped)
+			return ctx.Err()
+		}
+		w.post("/finish", map[string]any{"result": "ok"})
+		return nil
+	}
+	ana, anaID := h.account("enabled", true, "ana@exemplo.com")
+	mediaNote(t, h, anaID, "v1")
+	mediaNote(t, h, anaID, "v2")
+	_, j1 := newJob(t, h, ana, "transcribeNote", "v1")
+	id1 := j1["id"].(string)
+	waitState(t, h, ana, id1, "running")
+	for deadline := time.Now().Add(3 * time.Second); jobOf(t, h, ana, id1)["lastProgress"] == nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("progresso inicial não chegou")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, j2 := newJob(t, h, ana, "transcribeNote", "v2")
+	id2 := j2["id"].(string)
+	if jobOf(t, h, ana, id2)["state"] != "queued" {
+		t.Fatalf("j2 deveria ficar na fila enquanto j1 ocupa o slot de mídia")
+	}
+
+	// Past 2*jobNormalStep (6m), still running with stalledSince set
+	h.now = h.now.Add(2*jobNormalStep + time.Minute)
+	h.srv.checkStalls()
+	mid := jobOf(t, h, ana, id1)
+	if mid["state"] != "running" || mid["stalledSince"] == nil {
+		t.Fatalf("aos 7m deveria ficar running+stalledSince: %v", mid)
+	}
+
+	// Past jobHardStall (15m total without progress): MUST fail with stalled_timeout, cancel worker, and run j2
+	h.now = h.now.Add(10 * time.Minute)
+	h.srv.checkStalls()
+	failed := waitState(t, h, ana, id1, "failed")
+	if failed["errorCode"] != "stalled_timeout" {
+		t.Fatalf("esperava errorCode=stalled_timeout, got %v (%v)", failed["errorCode"], failed["error"])
+	}
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker travado não teve contexto cancelado")
+	}
+	waitState(t, h, ana, id2, "done")
 }
 
 // T190 (dono, 27/11: "Corrija tudo"): the queue had 2 places for everything, so a quick text job could wait behind long media jobs; and two

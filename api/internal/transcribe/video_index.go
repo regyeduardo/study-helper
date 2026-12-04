@@ -395,7 +395,7 @@ func IndexVideo(ctx context.Context, ffmpeg, media, dir string, progress func(fr
 			dark = false
 		}
 		read++
-		say(math.Min(0.99, float64(read)/float64(len(times))))
+		say(math.Min(0.75, float64(read)/float64(len(times))*0.75))
 	}
 	_, _ = io.Copy(io.Discard, stdout)
 	waited := command.Wait()
@@ -435,7 +435,14 @@ func IndexVideo(ctx context.Context, ffmpeg, media, dir string, progress func(fr
 			os.Remove(path)
 		}
 	}
-	screens := OCRIndexScreens(ctx, screensAt(withPhoto, times[:read], duration), photos)
+	screens := OCRIndexScreensProgress(ctx, screensAt(withPhoto, times[:read], duration), photos, func(done, total int) {
+		if total > 0 {
+			say(0.75 + 0.24*float64(done)/float64(total))
+		}
+	})
+	if ctx.Err() != nil {
+		return IndexedVideo{}, ctx.Err()
+	}
 	say(1)
 	return IndexedVideo{
 		Index:  VideoIndex{Width: width, Height: height, Area: toBox(area, width, height), MadeBy: "servidor", Screens: screens, Dark: dark},

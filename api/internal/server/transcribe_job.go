@@ -145,7 +145,14 @@ func (srv *Server) goTranscriptionOf(id, userID string) *goTranscription {
 	}
 	arg := func(index int, into any) {
 		if index < len(asked.Args) {
-			_ = json.Unmarshal(asked.Args[index], into)
+			raw := asked.Args[index]
+			var marker struct {
+				Undef bool `json:"$indefinido"`
+			}
+			if json.Unmarshal(raw, &marker) == nil && marker.Undef {
+				return
+			}
+			_ = json.Unmarshal(raw, into)
 		}
 	}
 	var fileID, picked, instruction string
@@ -307,6 +314,7 @@ func (srv *Server) jobEnds(id, userID, set string, args ...any) {
 	delete(srv.jobs.paces, id)
 	srv.jobs.mu.Unlock()
 	srv.notifyJob(userID, id)
+	srv.cascadeIfTranscriptEnded(id, userID)
 	srv.wakeJobs()
 }
 

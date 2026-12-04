@@ -178,3 +178,69 @@ describe('quando a conta não recebe o trabalho (zero fallback silencioso — sp
     expect(failed?.error).toMatch(/conta/)
   })
 })
+
+describe('Spec 012 — reconciliação resiliente de jobs ativos, retry e streams órfãos', () => {
+  it('FR-009: retry() aciona reconciliação automática até o término mesmo sem evento de WebSocket', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const failedJob: AccountJob = {
+      id: 'j-retry', call: 'transcribeNote', kind: 'transcribeNote', fileId: 'n1', title: 'Transcrição · Reunião',
+      state: 'failed', queuePosition: null, stage: null, fraction: null, etaAt: null, etaBasis: null,
+      lastProgress: null, lastProgressAt: null, stalledSince: null, args: [], result: null,
+      error: 'Erro temporário', errorCode: 'internal', attempt: 1,
+      createdAt: '2026-12-04T12:00:00Z', startedAt: '2026-12-04T12:00:01Z', finishedAt: '2026-12-04T12:00:10Z',
+    }
+    server.jobs.set('j-retry', { ...failedJob })
+    useAccountJobsStore.setState({ jobs: [failedJob] })
+
+    await useAccountJobsStore.getState().retry('j-retry')
+    expect(useAccountJobsStore.getState().jobs.find(j => j.id === 'j-retry')?.state).toBe('queued')
+
+    // Server completes the retried job while WS is silent
+    Object.assign(server.jobs.get('j-retry'), { state: 'done', finishedAt: '2026-12-04T12:01:00Z' })
+    await vi.advanceTimersByTimeAsync(6000)
+    await vi.waitFor(() => expect(useAccountJobsStore.getState().jobs.find(j => j.id === 'j-retry')?.state).toBe('done'))
+  })
+
+  it('FR-010: load()/apply() encerra liveTranscript e live órfãos quando o job deixou de rodar', async () => {
+    useJobsStore.getState().setLiveTranscript('n1', 'j-tr', 1, {
+      phase: 'transcribing', doneParts: 1, totalParts: 3, speakers: {}, blocks: [{ speaker: 's1', start: 0, end: 5, text: 'Olá' }],
+    })
+    useJobsStore.getState().setLiveStream('n2', 'j-ata', 1, '# Ata parcial')
+    expect(useJobsStore.getState().liveTranscript.n1).toBeTruthy()
+    expect(useJobsStore.getState().live.n2).toBeTruthy()
+
+    const doneTr: AccountJob = {
+      id: 'j-tr', call: 'transcribeNote', kind: 'transcribeNote', fileId: 'n1', title: 'Transcrição',
+      state: 'done', queuePosition: null, stage: 'Pronta', fraction: 1, etaAt: null, etaBasis: null,
+      lastProgress: null, lastProgressAt: null, stalledSince: null, args: [], result: null,
+      error: null, errorCode: null, attempt: 1, createdAt: '2026-12-04T12:00:00Z', startedAt: '2026-12-04T12:00:01Z', finishedAt: '2026-12-04T12:01:00Z',
+    }
+    const failedAta: AccountJob = {
+      ...doneTr, id: 'j-ata', call: 'generateAta', kind: 'generateAta', fileId: 'n2', state: 'failed', error: 'Falhou no servidor',
+    }
+    server.jobs.set('j-tr', doneTr)
+    server.jobs.set('j-ata', failedAta)
+
+    await useAccountJobsStore.getState().load()
+    expect(useJobsStore.getState().liveTranscript.n1).toBeUndefined()
+    expect(useJobsStore.getState().live.n2).toBeUndefined()
+    expect(useJobsStore.getState().streamEnded.n2).toMatchObject({ status: 'failed', reason: 'Falhou no servidor' })
+  })
+
+  it('FR-002: retry() que recebe 409 already_running aplica o job ativo e avisa o usuário via toast', async () => {
+    const activeJob: AccountJob = {
+      id: 'j-active', call: 'generateAta', kind: 'generateAta', fileId: 'n1', title: 'Ata · Reunião',
+      state: 'running', queuePosition: null, stage: 'Escrevendo a ata', fraction: 0.5, etaAt: null, etaBasis: null,
+      lastProgress: 'Escrevendo a ata', lastProgressAt: '2026-12-04T12:00:05Z', stalledSince: null, args: [], result: null,
+      error: null, errorCode: null, attempt: 1, createdAt: '2026-12-04T12:00:00Z', startedAt: '2026-12-04T12:00:01Z', finishedAt: null,
+    }
+    vi.stubGlobal('fetch', async () =>
+      new Response(JSON.stringify({ error: 'already_running', job: activeJob }), { status: 409, headers: { 'Content-Type': 'application/json' } }),
+    )
+    const { useUiStore } = await import('@/stores/ui')
+    useUiStore.setState({ toasts: [] })
+    await useAccountJobsStore.getState().retry('j-failed')
+    expect(useAccountJobsStore.getState().jobs.find(j => j.id === 'j-active')?.state).toBe('running')
+    expect(useUiStore.getState().toasts.some(t => t.text.includes('Já há um trabalho em andamento nesta nota'))).toBe(true)
+  })
+})

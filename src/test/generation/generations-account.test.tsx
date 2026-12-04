@@ -43,9 +43,10 @@ describe('Gerações com os trabalhos da conta', () => {
     expect(screen.getByText(`Previsão: ~${clock}`)).toBeInTheDocument()
   })
 
-  it('na fila: a posição; parado: o aviso do servidor', () => {
+  it('na fila: a posição e tempo normal de espera (FR-011); parado: o aviso do servidor', () => {
     act(() => useAccountJobsStore.getState().apply(job({ state: 'queued', queuePosition: 2, fraction: null, stage: null })))
     expect(line()?.wait?.what).toBe('Na fila da conta: 2º')
+    expect(line()?.wait?.normalStepMs).toBeGreaterThan(0)
     const since = new Date(Date.now() - 10 * 60_000).toISOString()
     act(() => useAccountJobsStore.getState().apply(job({ stalledSince: since })))
     render(<WaitStatus wait={line()!.wait!} />)

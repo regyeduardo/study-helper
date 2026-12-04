@@ -536,8 +536,9 @@ func (srv *Server) liveChannel(w http.ResponseWriter, r *http.Request, s *Sessio
 			reply, _ := json.Marshal(map[string]any{"type": "map", "seq": seq})
 			client.enqueue(outboundMsg{raw: reply})
 		}
-		// Hydrate active jobs and active streaming snapshots on reconnect (Spec 009/010)
-		if rows, err := srv.read.Query(`SELECT `+jobColumns+` FROM jobs WHERE user_id = ? AND state IN ('queued', 'running') ORDER BY created_at`, s.User.ID); err == nil {
+		// Hydrate active jobs and recently finished terminal jobs (last 5m) on reconnect (Spec 009/010/012 FR-009)
+		recentCutoff := ts(srv.now().Add(-5 * time.Minute))
+		if rows, err := srv.read.Query(`SELECT `+jobColumns+` FROM jobs WHERE user_id = ? AND (state IN ('queued', 'running') OR (state IN ('done', 'failed', 'cancelled') AND finished_at >= ?)) ORDER BY created_at`, s.User.ID, recentCutoff); err == nil {
 			for rows.Next() {
 				if job, err := scanJob(rows); err == nil {
 					if payload, err := json.Marshal(map[string]any{"type": "job", "job": srv.jobOut(job)}); err == nil {

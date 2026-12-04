@@ -139,9 +139,9 @@ func New(db *sql.DB, cfg Config) *Server {
 	if cfg.PartSize == 0 {
 		cfg.PartSize = 10 << 20
 	}
-	// spec 007: the storage's time goes in the Server-Timing of each answer
+	// spec 007 / spec 012 FR-014: the storage's time goes in Server-Timing while preserving blobs.Presigner
 	if cfg.Blobs != nil {
-		cfg.Blobs = timedBlobs{inner: cfg.Blobs}
+		cfg.Blobs = wrapTimedBlobs(cfg.Blobs)
 	}
 	srv := &Server{db: db, read: db, cfg: cfg, keys: &jwksCache{}, live: newHub(), jobs: newJobsState(), thumbsGate: newThumbsGate(), screenIndexes: newScreenIndexState(), tokens: newAccessTokens(cfg.TokenKey), ytDelegates: newYTDelegateHub()}
 	srv.aiHTTP = &http.Client{

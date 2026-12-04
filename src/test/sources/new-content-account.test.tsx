@@ -218,4 +218,96 @@ describe('startNewContent no App (appOn = true) e envio de mídia sem gerar', ()
       expect.objectContaining({ scope: 'account' }),
     )
   })
+
+  it('Spec 012 (FR-008): mídia de vídeo + Só transcrever passa { read: false } para não disparar leitura de tela', async () => {
+    const id = await useJobsStore.getState().startNewContent(baseRequest({ agent: 'reading', ataParts: undefined, analyze: undefined }))
+    expect(id).toBeTruthy()
+    expect(runOnAccountMock).toHaveBeenCalledWith(
+      'transcribeNote',
+      [id, undefined, null, '', { read: false }],
+      id,
+      expect.stringContaining('Transcrição'),
+      expect.objectContaining({ scope: 'account' }),
+    )
+  })
+
+  it('Spec 012 (FR-004): mídia temporária NÃO é removida quando a transcrição falha (preservando para Tentar de novo)', async () => {
+    runOnAccountMock.mockRejectedValueOnce(new Error('O modelo de visão falhou no teste'))
+    const id = await useJobsStore.getState().startNewContent(
+      baseRequest({ agent: 'meeting', storage: 'none', keep: 'registro', ataModel: 'fathom', ataParts: [] }),
+    )
+    expect(id).toBeTruthy()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(memory.putSource).toHaveBeenCalledTimes(1)
+    expect(memory.removeSource).not.toHaveBeenCalled()
+  })
+
+  it('Spec 012 (FR-004): mídia temporária É removida quando transcrição e geração concluem com sucesso', async () => {
+    runOnAccountMock.mockResolvedValue('ok')
+    const id = await useJobsStore.getState().startNewContent(
+      baseRequest({ agent: 'meeting', storage: 'none', keep: 'registro', ataModel: 'fathom', ataParts: [] }),
+    )
+    expect(id).toBeTruthy()
+    await vi.waitFor(() => expect(memory.removeSource).toHaveBeenCalledTimes(1))
+  })
+
+  it('Spec 012 (FR-012): mediaDuration expira em até 4s sem travar e usa <video> para .mkv sem file.type', async () => {
+    vi.useFakeTimers()
+    const createdTags: string[] = []
+    const origCreate = document.createElement.bind(document)
+    const createSpy = vi.spyOn(document, 'createElement').mockImplementation(((tag: string) => {
+      createdTags.push(tag)
+      const el = origCreate(tag)
+      if (tag === 'video' || tag === 'audio') {
+        Object.defineProperty(el, 'load', { value: vi.fn(), configurable: true })
+      }
+      return el
+    }) as typeof document.createElement)
+    const origCreateUrl = URL.createObjectURL
+    const origRevokeUrl = URL.revokeObjectURL
+    const revokeSpy = vi.fn()
+    const createUrlSpy = vi.fn(() => 'blob:fake-mkv')
+    Object.defineProperty(URL, 'createObjectURL', { value: createUrlSpy, configurable: true, writable: true })
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeSpy, configurable: true, writable: true })
+    try {
+      const { mediaDuration } = await import('@/lib/generation/inputs')
+      const mkv = new File([new Uint8Array(16)], 'aula.mkv', { type: '' })
+      const pending = mediaDuration(mkv)
+      await vi.advanceTimersByTimeAsync(4100)
+      await expect(pending).resolves.toBeUndefined()
+      expect(createdTags).toContain('video')
+      expect(revokeSpy).toHaveBeenCalledWith('blob:fake-mkv')
+    } finally {
+      createSpy.mockRestore()
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateUrl, configurable: true, writable: true })
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeUrl, configurable: true, writable: true })
+      vi.useRealTimers()
+    }
+  })
+
+  it('Spec 012 (FR-013): startNewContent não-mídia no servidor repassa onCreated para onJob', async () => {
+    const onJob = vi.fn()
+    runOnAccountMock.mockImplementationOnce(async (...args: unknown[]) => {
+      const opts = args[4] as { onCreated?: (job: { id: string }) => void } | undefined
+      opts?.onCreated?.({ id: 'srv-job-99' })
+      return 'note-from-server'
+    })
+    const id = await useJobsStore.getState().startNewContent(
+      baseRequest({ agent: 'lesson', input: { kind: 'text', text: 'Conteúdo de estudo suficientemente longo.' }, storage: 'none', keep: 'registro', ataParts: undefined, analyze: undefined }),
+      onJob,
+    )
+    expect(id).toBe('note-from-server')
+    expect(onJob).toHaveBeenCalledWith('conta:srv-job-99')
+  })
+
+  it('Spec 012 (FR-014): AppRepository.putSource infere MIME pela extensão quando blob.type é vazio', async () => {
+    const { AppRepository } = await import('@/lib/storage/app-repository')
+    const repo = new AppRepository('acc-1')
+    const mkv = new File([new Uint8Array(16)], 'gravacao.mkv', { type: '' })
+    await repo.putSource('n1', mkv, 'gravacao.mkv')
+    expect(uploadMediaMock).toHaveBeenCalledWith(
+      expect.objectContaining({ item: 'n1', name: 'gravacao.mkv', mime: 'video/x-matroska' }),
+      expect.any(Object),
+    )
+  })
 })

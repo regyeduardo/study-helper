@@ -478,6 +478,64 @@ func TestLiveChannel(t *testing.T) {
 	}
 }
 
+// Spec 012 (US3 — FR-009): on WS reconnect (hello), the server MUST replay recently finished/failed/cancelled jobs
+// (in addition to queued/running) so clients that missed the terminal event reconcile immediately.
+func TestLiveHelloReplaysRecentlyFinishedJobs(t *testing.T) {
+	h := newHarness(t)
+	ana, anaID := h.account("enabled", true, "ana@exemplo.com")
+	recent := ts(h.now.Add(-1 * time.Minute))
+	old := ts(h.now.Add(-2 * time.Hour))
+	for _, row := range []struct {
+		id, state, finished string
+	}{
+		{"j-done-recent", "done", recent},
+		{"j-fail-recent", "failed", recent},
+		{"j-done-old", "done", old},
+	} {
+		if _, err := h.db.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, scope, lane, request, state, created_at, updated_at, finished_at)
+			VALUES (?, ?, 'transcribeNote', 'transcribeNote', 'n1', 'T', 'account', 'media', '{}', ?, ?, ?, ?)`,
+			row.id, anaID, row.state, row.finished, row.finished, row.finished); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	wsURL := "ws" + strings.TrimPrefix(h.api.URL, "http") + "/v1/live"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: ana, HTTPHeader: http.Header{"Origin": {appOrigin}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	_ = conn.Write(ctx, websocket.MessageText, []byte(`{"type":"hello","seq":0}`))
+
+	got := map[string]string{}
+	readCtx, readCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer readCancel()
+	for {
+		_, raw, err := conn.Read(readCtx)
+		if err != nil {
+			break
+		}
+		var msg struct {
+			Type string `json:"type"`
+			Job  struct {
+				ID    string `json:"id"`
+				State string `json:"state"`
+			} `json:"job"`
+		}
+		if json.Unmarshal(raw, &msg) == nil && msg.Type == "job" {
+			got[msg.Job.ID] = msg.Job.State
+		}
+	}
+	if got["j-done-recent"] != "done" || got["j-fail-recent"] != "failed" {
+		t.Fatalf("esperava replay de jobs recém-finalizados no hello, got %v", got)
+	}
+	if _, ok := got["j-done-old"]; ok {
+		t.Fatalf("job antigo (>5m) não deveria ser reenviado no hello: %v", got)
+	}
+}
+
 func TestSpaceCheckAndCleaning(t *testing.T) {
 	h := newHarness(t)
 	ana, anaID := h.account("enabled", true, "ana@exemplo.com")

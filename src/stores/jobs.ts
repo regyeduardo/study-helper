@@ -1984,7 +1984,7 @@ export const useJobsStore = create<JobsState>((set, get) => {
   }
 })
 
-async function startNewContentOnAccount(asked: NewContentRequest, route: AccountRoute): Promise<string | null> {
+async function startNewContentOnAccount(asked: NewContentRequest, route: AccountRoute, onJob?: (jobId: string) => void): Promise<string | null> {
   const agent: Agent = asked.input.kind === 'topic' && asked.agent === 'lesson' ? 'explanation' : asked.agent
   const title = asked.name.trim() || route.title
   if (route.offline) {
@@ -2099,10 +2099,20 @@ async function startNewContentOnAccount(asked: NewContentRequest, route: Account
     }
     const place = { folderId: asked.folderId }
     if (agent === 'reading') {
+      // Spec 012 (FR-008): "Só transcrever" on a video explicitly sets screen.read = false so Go does not block
+      // on full screen indexing or invoke paid vision models.
+      const transcribeScreen: ScreenChoice | undefined = mediaOfFile(mediaFile) === 'video' ? { read: false } : undefined
+      let succeeded = true
       void jobs
-        .transcribeNote(meta.id, undefined, asked.models?.transcription ?? null, asked.prompt)
-        .catch(error => jobs.trackTask(`Transcrição: ${meta.name}`, meta.id).fail(failureText(error)))
-        .finally(cleanupTemporary)
+        .transcribeNote(meta.id, undefined, asked.models?.transcription ?? null, asked.prompt, transcribeScreen)
+        .catch(error => {
+          succeeded = false
+          jobs.trackTask(`Transcrição: ${meta.name}`, meta.id).fail(failureText(error))
+        })
+        .finally(() => {
+          // Spec 012 (FR-004): preserve temporary media on recoverable failure so "Tentar de novo" works.
+          if (succeeded) cleanupTemporary()
+        })
       return meta.id
     }
     // When generating from media using transcription (default for audio, or video "quadros"/"transcricao"/"ambos"),
@@ -2113,12 +2123,16 @@ async function startNewContentOnAccount(asked: NewContentRequest, route: Account
       mediaOfFile(mediaFile) === 'video'
         ? { read: asked.analyze !== 'transcricao', ...(asked.models?.steps?.video ? { model: asked.models.steps.video } : {}) }
         : undefined
+    let allSucceeded = true
     let transcribePromise: Promise<unknown> = Promise.resolve()
     if (needsTranscriptFirst) {
       await waitForJobCreated('transcribeNote', meta.id, () => {
         transcribePromise = jobs
           .transcribeNote(meta.id, undefined, asked.models?.transcription ?? null, '', screenChoice)
-          .catch(error => jobs.trackTask(`Transcrição: ${meta.name}`, meta.id).fail(failureText(error)))
+          .catch(error => {
+            allSucceeded = false
+            jobs.trackTask(`Transcrição: ${meta.name}`, meta.id).fail(failureText(error))
+          })
         return transcribePromise
       })
     }
@@ -2128,7 +2142,10 @@ async function startNewContentOnAccount(asked: NewContentRequest, route: Account
       const ai: AtaModels = { model: asked.models?.write || null, ...asked.models?.steps }
       generatePromise = jobs
         .generateAta(meta.id, parts, asked.ataModel, ai, place, asked.prompt, undefined, asked.analyze)
-        .catch(error => jobs.trackTask(`Ata: ${meta.name}`, meta.id).fail(failureText(error)))
+        .catch(error => {
+          allSucceeded = false
+          jobs.trackTask(`Ata: ${meta.name}`, meta.id).fail(failureText(error))
+        })
     } else {
       const noteAgent: NoteAgent = agent === 'explanation' ? 'explanation' : 'lesson'
       const rawSteps = asked.models?.steps
@@ -2141,9 +2158,14 @@ async function startNewContentOnAccount(asked: NewContentRequest, route: Account
         : undefined
       generatePromise = jobs
         .generateFromNote(meta.id, noteAgent, asked.models?.write || null, place, asked.prompt, asked.analyze, stepModels)
-        .catch(error => jobs.trackTask(`${AGENT_LABEL[noteAgent]}: ${meta.name}`, meta.id).fail(failureText(error)))
+        .catch(error => {
+          allSucceeded = false
+          jobs.trackTask(`${AGENT_LABEL[noteAgent]}: ${meta.name}`, meta.id).fail(failureText(error))
+        })
     }
-    void Promise.allSettled([transcribePromise, generatePromise]).finally(cleanupTemporary)
+    void Promise.allSettled([transcribePromise, generatePromise]).finally(() => {
+      if (allSucceeded) cleanupTemporary()
+    })
     return meta.id
   }
 
@@ -2181,6 +2203,7 @@ async function startNewContentOnAccount(asked: NewContentRequest, route: Account
     scope: route.scope,
     offline: route.offline,
     ...(uploadId ? { tempUploadId: uploadId } : {}),
+    ...(onJob ? { onCreated: job => onJob(`conta:${job.id}`) } : {}),
   })
   return typeof result === 'string' ? result : null
 }
@@ -2196,7 +2219,7 @@ async function startNewContentOnAccount(asked: NewContentRequest, route: Account
     routed[call] = (...args: unknown[]) => {
       const route = routeOf(call, args)
       if (!route) return original(...args)
-      if (call === 'startNewContent') return startNewContentOnAccount(args[0] as NewContentRequest, route)
+      if (call === 'startNewContent') return startNewContentOnAccount(args[0] as NewContentRequest, route, args[1] as ((jobId: string) => void) | undefined)
       return runOnAccount(call, args, route.fileId, route.title, { scope: route.scope, offline: route.offline })
     }
   }

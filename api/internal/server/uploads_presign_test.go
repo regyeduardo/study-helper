@@ -194,3 +194,35 @@ func TestDispatchJobsRunsTranscribeBeforeGenerateOnSameNote(t *testing.T) {
 		t.Fatalf("expected [transcribeNote generateAta], got %v", order)
 	}
 }
+
+// Spec 012 (US4 — FR-014): New() wraps cfg.Blobs with timing instrumentation; it MUST preserve blobs.Presigner
+// when the underlying store implements it so direct R2 uploads remain active in production.
+func TestNewServerPreservesPresignerThroughTimedBlobs(t *testing.T) {
+	h := newHarness(t)
+	mem := blobs.NewMemory()
+	store := &presigningMemory{Memory: mem, baseURL: "https://r2.test"}
+	wrapped := wrapTimedBlobs(store)
+	if _, ok := wrapped.(blobs.Presigner); !ok {
+		t.Fatalf("wrapTimedBlobs perdeu blobs.Presigner")
+	}
+	if _, ok := wrapTimedBlobs(blobs.NewMemory()).(blobs.Presigner); ok {
+		t.Fatalf("wrapTimedBlobs não deveria implementar blobs.Presigner para store sem Presigner")
+	}
+	// Verify through New() end-to-end (ensuring server.go wires wrapTimedBlobs properly)
+	directSrv := New(h.db, Config{
+		AppOrigin: appOrigin, PublicURL: h.api.URL, TokenKey: make([]byte, 32),
+		Blobs: store, PartSize: 4, Now: func() time.Time { return h.now },
+	})
+	if directSrv.uploadPresigner() == nil {
+		t.Fatalf("New() perdeu blobs.Presigner ao envolver cfg.Blobs")
+	}
+	h.srv.cfg.Blobs = directSrv.cfg.Blobs
+	client, _ := h.account("enabled", true, "direct@test.local")
+	putRow(t, h, client, "n-direct", row("Video.mp4", map[string]any{"noteType": "video"}))
+	res, body := h.do(client, call{method: http.MethodPost, path: "/v1/uploads", body: map[string]any{
+		"item": "n-direct", "media": "m1", "name": "video.mp4", "mime": "video/mp4", "bytes": 10,
+	}})
+	if res.StatusCode != http.StatusCreated || body["direct"] != true {
+		t.Fatalf("esperava direct: true com timedBlobs envolvendo Presigner, got %d %v", res.StatusCode, body)
+	}
+}

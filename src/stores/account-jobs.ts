@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 
+import { ApiError } from '@/controllers/api.controller'
 import { type AccountJob, ackJob, cancelJob, createJob, dismissJob, getJob, listJobs, retryJob } from '@/controllers/jobs.controller'
 import { OFFLINE_APP_ON_MESSAGE } from '@/lib/generation/account-routing'
 import type { Wait } from '@/lib/wait'
@@ -12,8 +13,11 @@ import type { Job } from '@/stores/jobs'
  */
 
 const ENDED = new Set(['done', 'failed', 'cancelled', 'dismissed'])
+const ACTIVE = new Set(['queued', 'running'])
 /** While someone waits for a job, the server is asked this often (the live channel usually tells first). */
 export const WAIT_POLL_MS = 3000
+/** Safety reconciliation interval while any account job is queued/running (covers retry, reload, WS hiccups — Spec 012 FR-009). */
+export const ACTIVE_SYNC_POLL_MS = 5000
 
 interface AccountJobsState {
   jobs: AccountJob[]
@@ -30,8 +34,71 @@ interface AccountJobsState {
 }
 
 const waiting = new Map<string, { resolve: (job: AccountJob) => void; early: boolean }[]>()
+let activeSyncTimer: ReturnType<typeof setInterval> | null = null
+let activeSyncInFlight = false
 
 const givesEarly = (job: AccountJob) => job.state === 'running' && job.result !== null && job.result !== undefined
+const isActiveJob = (job: AccountJob) => ACTIVE.has(job.state)
+
+function stopActiveSync(): void {
+  if (activeSyncTimer) {
+    clearInterval(activeSyncTimer)
+    activeSyncTimer = null
+  }
+}
+
+function ensureActiveSync(jobs: AccountJob[]): void {
+  if (!jobs.some(isActiveJob)) {
+    stopActiveSync()
+    return
+  }
+  if (activeSyncTimer) return
+  activeSyncTimer = setInterval(() => {
+    const state = useAccountJobsStore.getState()
+    if (!state.jobs.some(isActiveJob)) {
+      stopActiveSync()
+      return
+    }
+    if (activeSyncInFlight) return
+    activeSyncInFlight = true
+    void state
+      .load()
+      .catch(() => undefined)
+      .finally(() => {
+        activeSyncInFlight = false
+      })
+  }, ACTIVE_SYNC_POLL_MS)
+}
+
+async function reconcileOrphanStreams(jobs: AccountJob[]): Promise<void> {
+  const terminal = jobs.filter(job => job.state === 'done' || job.state === 'failed' || job.state === 'cancelled')
+  if (!terminal.length) return
+  try {
+    const { useJobsStore } = await import('@/stores/jobs')
+    const store = useJobsStore.getState()
+    const hasActiveTranscript = new Set(jobs.filter(j => isActiveJob(j) && TRANSCRIBING.has(j.call) && j.fileId).map(j => j.fileId!))
+    for (const job of terminal) {
+      const endStatus: 'done' | 'failed' | 'cancelled' =
+        job.state === 'done' ? 'done' : job.state === 'cancelled' ? 'cancelled' : 'failed'
+      const reason = endStatus === 'done' ? undefined : (job.error ?? undefined)
+      const fileIds = new Set<string>()
+      if (job.fileId) fileIds.add(job.fileId)
+      if (typeof job.result === 'string' && job.result) fileIds.add(job.result)
+      for (const fid of fileIds) {
+        const tSeq = store.liveTranscriptSeq[fid]
+        if (tSeq && (tSeq.jobId === job.id || (TRANSCRIBING.has(job.call) && !hasActiveTranscript.has(fid)))) {
+          store.endLiveTranscript(fid, tSeq.jobId || job.id, endStatus, reason)
+        }
+        const nSeq = store.liveSeq[fid]
+        if (nSeq && nSeq.jobId === job.id) {
+          store.endLiveStream(fid, job.id, endStatus, reason)
+        }
+      }
+    }
+  } catch {
+    // ignore lazy store import failure
+  }
+}
 
 export const useAccountJobsStore = create<AccountJobsState>((set, get) => ({
   jobs: [],
@@ -40,11 +107,16 @@ export const useAccountJobsStore = create<AccountJobsState>((set, get) => ({
     const jobs = await listJobs()
     set({ jobs })
     for (const job of jobs) if (ENDED.has(job.state) || givesEarly(job)) settle(job)
+    ensureActiveSync(jobs)
+    await reconcileOrphanStreams(jobs)
   },
 
   apply: job => {
     set(state => ({ jobs: state.jobs.some(item => item.id === job.id) ? state.jobs.map(item => (item.id === job.id ? job : item)) : [job, ...state.jobs] }))
     if (ENDED.has(job.state) || givesEarly(job)) settle(job)
+    const all = get().jobs
+    ensureActiveSync(all)
+    if (ENDED.has(job.state)) void reconcileOrphanStreams(all)
   },
 
   waitFor: (id, early = false) => {
@@ -60,7 +132,22 @@ export const useAccountJobsStore = create<AccountJobsState>((set, get) => ({
   },
 
   cancel: async id => get().apply(await cancelJob(id)),
-  retry: async id => get().apply(await retryJob(id)),
+  retry: async id => {
+    try {
+      const retried = await retryJob(id)
+      get().apply(retried)
+      ensureActiveSync(get().jobs)
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'already_running') {
+        if (error.data.job) get().apply(error.data.job as AccountJob)
+        await import('@/stores/ui')
+          .then(({ useUiStore }) => useUiStore.getState().toast('Já há um trabalho em andamento nesta nota. Aguarde terminar ou cancele antes de tentar de novo.'))
+          .catch(() => undefined)
+        return
+      }
+      throw error
+    }
+  },
   dismiss: async id => get().apply(await dismissJob(id)),
 }))
 
@@ -79,6 +166,7 @@ function settle(job: AccountJob) {
 // a job that ends in the account changed notes there: this device reads the library again, so what it wrote shows (the note, the mark of
 // an explained passage) even if the live channel missed the change (25/11: "Explicação: handshake" pronta em Gerações, não escrita na nota)
 useAccountJobsStore.subscribe((state, before) => {
+  if (!state.jobs.some(isActiveJob)) stopActiveSync()
   const ended = state.jobs.some(job => job.state === 'done' && before.jobs.some(item => item.id === job.id && item.state !== 'done'))
   if (ended) void import('@/stores/sync').then(({ useSyncStore }) => useSyncStore.getState().syncNow()).catch(() => undefined)
 })
@@ -158,6 +246,8 @@ export interface RunOnAccountOptions {
   scope?: 'account' | 'local'
   offline?: boolean
   tempUploadId?: string
+  /** Called as soon as POST /v1/jobs accepts the server job (Spec 012 FR-013). */
+  onCreated?: (job: AccountJob) => void
 }
 
 const createdListeners = new Set<(job: AccountJob) => void>()
@@ -229,6 +319,7 @@ export async function runOnAccount(call: string, args: unknown[], fileId: string
     throw error
   }
   useAccountJobsStore.getState().apply(job)
+  opts.onCreated?.(job)
   for (const listener of [...createdListeners]) listener(job)
   const end = await useAccountJobsStore.getState().waitFor(job.id, true)
   if (end.state === 'done' || givesEarly(end)) {

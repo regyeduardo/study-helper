@@ -83,6 +83,8 @@ export interface LiveHandlers {
   ticket?: () => Promise<string | null>
   /** Optional callback when tab becomes visible again (re-hydrate streams after iOS suspension). */
   onResume?: () => void
+  /** Optional callback on WebSocket open/reconnect or fallback poll tick to reconcile account jobs (Spec 012 FR-009). */
+  onReconnect?: () => void
 }
 
 const POLL_MS = 15_000
@@ -101,7 +103,11 @@ export function openLive(handlers: LiveHandlers): () => void {
   const startPolling = () => {
     if (poll) return
     handlers.onMap()
-    poll = setInterval(() => handlers.onMap(), POLL_MS)
+    handlers.onReconnect?.()
+    poll = setInterval(() => {
+      handlers.onMap()
+      handlers.onReconnect?.()
+    }, POLL_MS)
   }
   const stopPolling = () => {
     if (poll) clearInterval(poll)
@@ -137,6 +143,7 @@ export function openLive(handlers: LiveHandlers): () => void {
       tries = 0
       stopPolling()
       sendHello()
+      handlers.onReconnect?.()
     }
     socket.onmessage = event => {
       let message: { type?: string; [field: string]: unknown }

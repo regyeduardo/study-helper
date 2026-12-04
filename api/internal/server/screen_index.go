@@ -39,11 +39,15 @@ type keptScreenIndex struct {
 }
 
 type screenIndexRun struct {
-	done     chan struct{}
-	mu       sync.Mutex
-	fraction float64
-	index    *keptScreenIndex
-	err      error
+	done       chan struct{}
+	mu         sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
+	waiters    int
+	background bool
+	fraction   float64
+	index      *keptScreenIndex
+	err        error
 }
 
 // screenIndexState: the passes running, by note and media, and one pass at a time (the server has 2 vCPU, and the pass uses both).
@@ -79,45 +83,93 @@ func (srv *Server) indexScreensSoon(userID, itemID string) {
 	if row.Parts["telas/000"] != "" || srv.keptIndexOf(context.Background(), userID, row) != nil {
 		return
 	}
-	srv.screenIndexRun(userID, row)
+	srv.startScreenIndexRun(userID, row, true)
 }
 
-// screenIndexRun is the pass over the note's media: the one running, or a new one.
-func (srv *Server) screenIndexRun(userID string, row *libraryRow) *screenIndexRun {
+// startScreenIndexRun returns the pass over the note's media (joining an active one, or starting a new one).
+// When background is false, registers an active waiter so cooperative cancellation stops orphan work (Spec 012 FR-007).
+func (srv *Server) startScreenIndexRun(userID string, row *libraryRow, background bool) *screenIndexRun {
 	state := srv.screenIndexes
 	key := userID + "/" + row.ID + "/" + row.Media.ID
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if run, ok := state.runs[key]; ok {
+		if !background {
+			run.mu.Lock()
+			run.waiters++
+			run.mu.Unlock()
+		}
 		return run
 	}
-	run := &screenIndexRun{done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(context.Background(), screenIndexMaxRun)
+	run := &screenIndexRun{
+		done:       make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+		background: background,
+	}
+	if !background {
+		run.waiters = 1
+	}
 	state.runs[key] = run
 	media := *row.Media
 	go func() {
+		defer cancel()
 		index, err := srv.makeScreenIndex(userID, row.ID, media, run)
 		run.mu.Lock()
 		run.index, run.err = index, err
 		run.mu.Unlock()
 		state.mu.Lock()
-		delete(state.runs, key)
+		if state.runs[key] == run {
+			delete(state.runs, key)
+		}
 		state.mu.Unlock()
 		close(run.done)
 	}()
 	return run
 }
 
+// cancelScreenIndex stops an in-flight screen index pass for userID/itemID when force is true (note/media deleted)
+// or demotes background execution so it cancels immediately once no active waiters remain (Spec 012 FR-007).
+func (srv *Server) cancelScreenIndex(userID, itemID string, force bool) {
+	if srv.screenIndexes == nil || itemID == "" {
+		return
+	}
+	prefix := userID + "/" + itemID + "/"
+	srv.screenIndexes.mu.Lock()
+	var targets []*screenIndexRun
+	for key, run := range srv.screenIndexes.runs {
+		if strings.HasPrefix(key, prefix) {
+			targets = append(targets, run)
+		}
+	}
+	srv.screenIndexes.mu.Unlock()
+	for _, run := range targets {
+		run.mu.Lock()
+		run.background = false
+		shouldCancel := force || run.waiters <= 0
+		cancel := run.cancel
+		run.mu.Unlock()
+		if shouldCancel && cancel != nil {
+			cancel()
+		}
+	}
+}
+
 // makeScreenIndex runs the pass and keeps the photos, then the index (the index there means the photos are).
 func (srv *Server) makeScreenIndex(userID, itemID string, media mediaRef, run *screenIndexRun) (*keptScreenIndex, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), screenIndexMaxRun)
-	defer cancel()
-	srv.screenIndexes.gate <- struct{}{}
-	defer func() { <-srv.screenIndexes.gate }()
-	started := time.Now()
+	ctx := run.ctx
 	failed := func(reason string, err error) (*keptScreenIndex, error) {
 		srv.logf("telas: %s: %s: %v", itemID, reason, err)
 		return nil, errors.New(reason)
 	}
+	select {
+	case srv.screenIndexes.gate <- struct{}{}:
+		defer func() { <-srv.screenIndexes.gate }()
+	case <-ctx.Done():
+		return failed("o preparo das telas foi cancelado", ctx.Err())
+	}
+	started := time.Now()
 	if free, ok := freeBytes(os.TempDir()); ok && free-media.Bytes < thumbsDiskReserve {
 		return failed("o servidor está sem espaço em disco para abrir o vídeo agora", nil)
 	}
@@ -133,8 +185,8 @@ func (srv *Server) makeScreenIndex(userID, itemID string, media mediaRef, run *s
 	defer os.RemoveAll(dir)
 	made, err := indexVideo(ctx, srv.ffmpegPath(), file, dir, func(fraction float64) {
 		run.mu.Lock()
-		// Reserve 0.00..0.75 for ffmpeg extraction and 0.75..1.00 for concurrent frame upload
-		run.fraction = min(0.75, max(0, fraction)*0.75)
+		// Reserve 0.00..0.80 for ffmpeg extraction (0..0.60) + OCR (0.60..0.80) and 0.80..0.98 for concurrent frame upload
+		run.fraction = min(0.80, max(0, fraction)*0.80)
 		run.mu.Unlock()
 	})
 	if err != nil {
@@ -167,8 +219,12 @@ func (srv *Server) makeScreenIndex(userID, itemID string, media mediaRef, run *s
 		wg.Add(1)
 		go func(idx int, photoPath string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
 
 			uploadMu.Lock()
 			hasErr := uploadErr != nil
@@ -208,7 +264,7 @@ func (srv *Server) makeScreenIndex(userID, itemID string, media mediaRef, run *s
 			uploadMu.Unlock()
 			if totalPhotos > 0 {
 				run.mu.Lock()
-				run.fraction = 0.75 + 0.22*float64(done)/float64(totalPhotos)
+				run.fraction = 0.80 + 0.18*float64(done)/float64(totalPhotos)
 				run.mu.Unlock()
 			}
 		}(n, path)
@@ -265,7 +321,19 @@ func (srv *Server) screenIndexFor(ctx context.Context, userID, itemID string, pr
 	if kept := srv.keptIndexOf(ctx, userID, row); kept != nil {
 		return kept, row, nil
 	}
-	run := srv.screenIndexRun(userID, row)
+	run := srv.startScreenIndexRun(userID, row, false)
+	defer func() {
+		run.mu.Lock()
+		if run.waiters > 0 {
+			run.waiters--
+		}
+		shouldCancel := !run.background && run.waiters == 0
+		cancel := run.cancel
+		run.mu.Unlock()
+		if shouldCancel && cancel != nil {
+			cancel()
+		}
+	}()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	lastReported := -1.0

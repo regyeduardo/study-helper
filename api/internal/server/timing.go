@@ -94,8 +94,30 @@ func (w *timingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 func (w *timingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
+// wrapTimedBlobs wraps a blobs.Store with Server-Timing accounting while preserving optional
+// blobs.Presigner support when the underlying store implements it (Spec 012 FR-014).
+func wrapTimedBlobs(store blobs.Store) blobs.Store {
+	if store == nil {
+		return nil
+	}
+	tb := timedBlobs{inner: store}
+	if presigner, ok := store.(blobs.Presigner); ok {
+		return timedPresigningBlobs{timedBlobs: tb, presigner: presigner}
+	}
+	return tb
+}
+
 // timedBlobs counts the time of each storage call, and of reading what it gives back, on the request's clock.
 type timedBlobs struct{ inner blobs.Store }
+
+type timedPresigningBlobs struct {
+	timedBlobs
+	presigner blobs.Presigner
+}
+
+func (t timedPresigningBlobs) PresignUploadPart(key, uploadID string, n int, ttl time.Duration) (string, error) {
+	return t.presigner.PresignUploadPart(key, uploadID, n, ttl)
+}
 
 func (t timedBlobs) Put(ctx context.Context, key string, body []byte, contentType string, meta map[string]string) error {
 	defer clockOf(ctx).add(time.Now())

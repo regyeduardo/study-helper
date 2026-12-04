@@ -29,6 +29,7 @@ import { paths } from "@/lib/paths";
 import { sideForNew } from "@/lib/storage/combined-repository";
 import { defaultStorage, storageOptions } from "@/lib/storage/source-storage";
 import { useAccountStore } from "@/stores/account";
+import { asNoteJob, useAccountJobsStore } from "@/stores/account-jobs";
 import { useGenerationsStore } from "@/stores/generations";
 import {
   type Agent,
@@ -146,11 +147,37 @@ function GenerationProgress({
   onHide(): void;
   onBack(): void;
 }) {
-  const job = useJobsStore((state) =>
-    state.jobs.find((item) => item.id === jobId),
+  const accountId = jobId.startsWith("conta:") ? jobId.slice(6) : null;
+  const localJob = useJobsStore((state) =>
+    accountId ? undefined : state.jobs.find((item) => item.id === jobId),
   );
-  const cancel = useJobsStore((state) => state.cancel);
-  // spec 007 (FR-060): the same wait as Gerações, with the clock time and "sem travar"; never an invented percentage
+  const accountJob = useAccountJobsStore((state) =>
+    accountId ? state.jobs.find((item) => item.id === accountId) : undefined,
+  );
+  const job =
+    localJob ??
+    (accountJob
+      ? {
+          ...asNoteJob(accountJob, "generation"),
+          status:
+            accountJob.state === "done"
+              ? ("done" as const)
+              : accountJob.state === "cancelled"
+                ? ("cancelled" as const)
+                : accountJob.state === "failed" || accountJob.state === "dismissed"
+                  ? ("error" as const)
+                  : ("running" as const),
+        }
+      : undefined);
+  const cancelLocal = useJobsStore((state) => state.cancel);
+  const cancel = () => {
+    if (accountId) {
+      void useAccountJobsStore.getState().cancel(accountId).catch(() => undefined);
+      return;
+    }
+    cancelLocal(jobId);
+  };
+  // spec 007 (FR-060) & spec 012 (FR-013): the same wait as Gerações, with the clock time and "sem travar"; never an invented percentage
   const wait = useGenerationsStore(
     (state) => state.items.find((item) => item.id === jobId)?.wait,
   );
@@ -162,7 +189,7 @@ function GenerationProgress({
       footer={
         job.status === "running" ? (
           <>
-            <button className="btn danger" onClick={() => cancel(job.id)}>
+            <button className="btn danger" onClick={cancel}>
               Cancelar
             </button>
             <button className="btn" onClick={onHide}>
@@ -187,7 +214,7 @@ function GenerationProgress({
     >
       <div className="db">
         {job.status === "running" && wait ? (
-          <WaitStatus wait={wait} onCancel={() => cancel(job.id)} />
+          <WaitStatus wait={wait} onCancel={cancel} />
         ) : (
           <>
             <div className="bar">
@@ -555,7 +582,10 @@ export function NewContentDialog({
 
   // back to the window as it was: the failed line leaves the corner
   const back = () => {
-    if (jobId) dismiss(jobId);
+    if (jobId) {
+      if (jobId.startsWith("conta:")) useGenerationsStore.getState().dismiss(jobId);
+      else dismiss(jobId);
+    }
     setJobId(null);
   };
 

@@ -10,7 +10,7 @@ import {
 import { transcriptionOf } from '@/lib/ai/config'
 import { docxText } from '@/lib/imports/docx'
 import { pdfText } from '@/lib/imports/pdf'
-import { decodeText, detectKind, subtitleToText } from '@/lib/generation/uploads'
+import { decodeText, detectKind, extensionOf, subtitleToText } from '@/lib/generation/uploads'
 import { transcribe, type TranscriptionOutcome } from '@/lib/transcription'
 import type { Progress } from '@/lib/transcription/types'
 
@@ -31,20 +31,35 @@ export interface ResolvedInput {
 
 const TITLE_CHARS = 60
 
+export const MEDIA_DURATION_TIMEOUT_MS = 4_000
+
+const VIDEO_EXTS = new Set(['mp4', 'webm', 'avi', 'mkv', 'mov', 'wmv', 'flv', 'mpeg', 'mpg', 'm4v', '3gp'])
+
 export function mediaDuration(file: File): Promise<number | undefined> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return Promise.resolve(undefined)
+  }
   return new Promise(resolve => {
-    const element = document.createElement(file.type.startsWith('video') ? 'video' : 'audio')
+    const isVideo = file.type.startsWith('video') || VIDEO_EXTS.has(extensionOf(file.name))
+    const element = document.createElement(isVideo ? 'video' : 'audio')
     const url = URL.createObjectURL(file)
+    let settled = false
+    const finish = (value: number | undefined) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      element.onloadedmetadata = null
+      element.onerror = null
+      element.removeAttribute('src')
+      URL.revokeObjectURL?.(url)
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(undefined), MEDIA_DURATION_TIMEOUT_MS)
     element.preload = 'metadata'
-    element.onloadedmetadata = () => {
-      URL.revokeObjectURL(url)
-      resolve(Number.isFinite(element.duration) ? element.duration : undefined)
-    }
-    element.onerror = () => {
-      URL.revokeObjectURL(url)
-      resolve(undefined)
-    }
+    element.onloadedmetadata = () => finish(Number.isFinite(element.duration) ? element.duration : undefined)
+    element.onerror = () => finish(undefined)
     element.src = url
+    element.load?.()
   })
 }
 

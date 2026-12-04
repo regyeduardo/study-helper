@@ -33,9 +33,12 @@ const (
 	jobsKeptDays           = 30
 	jobDiedMessage         = "O trabalho parou de repente; tente de novo."
 	// a page that entered and said nothing at all for this long died before its first step (the worker reports within a second of starting)
-	jobSilentStart    = 10 * time.Minute
-	jobNeverOpened    = "A página do trabalho não abriu no servidor; tente de novo."
-	jobNeverSaidStart = "O trabalho abriu e não deu notícia em 10 minutos; tente de novo."
+	jobSilentStart            = 10 * time.Minute
+	jobHardStall              = 15 * time.Minute
+	jobNeverOpened            = "A página do trabalho não abriu no servidor; tente de novo."
+	jobNeverSaidStart         = "O trabalho abriu e não deu notícia em 10 minutos; tente de novo."
+	jobStalledTimeoutMessage  = "O trabalho ficou parado por muito tempo sem avançar e foi interrompido para liberar a fila. Tente de novo."
+	prerequisiteFailedMessage = "A transcrição desta nota falhou antes da geração. Corrija ou tente a transcrição de novo e depois gere novamente."
 )
 
 // jobCalls are the calls a job may make; nothing else runs.
@@ -207,6 +210,11 @@ func (srv *Server) classifyJobLane(userID, call, fileID string, rawArgs json.Raw
 			return strings.TrimSpace(s)
 		}
 		if call == "generateAta" {
+			// Spec 012 (FR-003): an Ata on a media note without a saved transcript will run transcribeInGo,
+			// so it MUST use the media lane regardless of analyze mode.
+			if row.Parts["transcript"] == "" {
+				return "media"
+			}
 			// args[7] is analyze mode ("transcricao" = Só da transcrição -> pure text!)
 			analyze := argStr(7)
 			if analyze == "transcricao" {
@@ -215,6 +223,9 @@ func (srv *Server) classifyJobLane(userID, call, fileID string, rawArgs json.Raw
 			return "media"
 		}
 		// generateFromNote: args[5] is analyze mode ("transcricao" / "quadros" / "audio" / "video" / "")
+		if row.Parts["transcript"] == "" {
+			return "media"
+		}
 		analyze := argStr(5)
 		if analyze == "transcricao" {
 			return "text"
@@ -321,6 +332,7 @@ func (srv *Server) startJob(id, userID string) {
 					log.Printf("jobs: %s ended: %v", id, err)
 				}
 				srv.notifyJob(userID, id)
+				srv.cascadeIfTranscriptEnded(id, userID)
 			}
 		}
 	}()
@@ -568,11 +580,47 @@ func (srv *Server) cancelJob(w http.ResponseWriter, r *http.Request, s *Session)
 	}
 	srv.cleanupJobTempUpload(job.ID, s.User.ID)
 	srv.cancelRun(job.ID)
+	if job.FileID != nil && *job.FileID != "" {
+		srv.cancelScreenIndex(s.User.ID, *job.FileID, false)
+	}
+	srv.cascadeIfTranscriptEnded(job.ID, s.User.ID)
 	srv.wakeJobs()
 	writeJSON(w, http.StatusOK, srv.jobOut(job))
 }
 
 func (srv *Server) retryJob(w http.ResponseWriter, r *http.Request, s *Session) {
+	// Spec 012 (FR-002): refuse retry when an incompatible active job is already queued/running on the same note,
+	// preserve lane/scope/temp_upload_id on the archived dismissed record, and recalculate lane for the retried job.
+	current, err := srv.findJob(r.PathValue("id"), s.User.ID)
+	if err != nil || current == nil {
+		fail(w, http.StatusNotFound, "not_found", nil)
+		return
+	}
+	if current.State != "failed" && current.State != "cancelled" {
+		fail(w, http.StatusConflict, "not_failed", map[string]any{"job": srv.jobOut(current)})
+		return
+	}
+	fileID := ""
+	if current.FileID != nil {
+		fileID = *current.FileID
+	}
+	if fileID != "" {
+		existing, err := scanJob(srv.db.QueryRow(`SELECT `+jobColumns+` FROM jobs
+			WHERE user_id = ? AND id <> ? AND file_id = ? AND state IN ('queued', 'running')
+			AND (call = ? OR ? = 1 OR call IN ('transcribeNote','redoTranscript','generatePending','regenerate','generateSecondTab'))
+			ORDER BY created_at LIMIT 1`,
+			s.User.ID, current.ID, fileID, current.Call, boolToInt(isMutatingNoteCall(current.Call))))
+		if err == nil && existing != nil {
+			fail(w, http.StatusConflict, "already_running", map[string]any{"job": srv.jobOut(existing)})
+			return
+		}
+	}
+	var reqArgs struct {
+		Args json.RawMessage `json:"args"`
+	}
+	_ = json.Unmarshal(current.Request, &reqArgs)
+	lane := srv.classifyJobLane(s.User.ID, current.Call, fileID, reqArgs.Args)
+
 	// the failure stays in the list, dismissed, with its reason and when it failed; the same job runs again (dono, 29/11: "não dá pra
 	// saber mais o que ocorreu")
 	kept := ""
@@ -581,14 +629,14 @@ func (srv *Server) retryJob(w http.ResponseWriter, r *http.Request, s *Session) 
 			return nil
 		}
 		kept = newID()
-		_, err := tx.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, request, state, error, error_code, attempt, created_at, started_at, finished_at, updated_at)
-			SELECT ?, user_id, call, kind, file_id, title, request, 'dismissed', error, error_code, attempt, created_at, started_at, finished_at, ? FROM jobs WHERE id = ?`,
+		_, err := tx.Exec(`INSERT INTO jobs (id, user_id, call, kind, file_id, title, scope, lane, temp_upload_id, request, state, error, error_code, attempt, created_at, started_at, finished_at, updated_at)
+			SELECT ?, user_id, call, kind, file_id, title, COALESCE(scope, 'account'), COALESCE(lane, 'text'), temp_upload_id, request, 'dismissed', error, error_code, attempt, created_at, started_at, finished_at, ? FROM jobs WHERE id = ?`,
 			kept, ts(srv.now()), job.ID)
 		return err
 	}
 	job := srv.changeJob(w, r, s, keep, []string{"failed", "cancelled"}, "queued", "not_failed",
-		`, attempt = attempt + 1, error = NULL, error_code = NULL, result = NULL, stage = NULL, fraction = NULL, eta_at = NULL, eta_basis = NULL, last_progress_at = NULL,
-		last_progress = NULL, stalled_since = NULL, started_at = NULL, finished_at = NULL, device_id = NULL, ticket_hash = NULL`)
+		`, lane = ?, attempt = attempt + 1, error = NULL, error_code = NULL, result = NULL, stage = NULL, fraction = NULL, eta_at = NULL, eta_basis = NULL, last_progress_at = NULL,
+		last_progress = NULL, stalled_since = NULL, started_at = NULL, finished_at = NULL, device_id = NULL, ticket_hash = NULL`, lane)
 	if job == nil {
 		return
 	}
@@ -746,17 +794,76 @@ func (srv *Server) finishJobInternal(id, userID, set string, args ...any) {
 	delete(srv.jobs.paces, id)
 	srv.jobs.mu.Unlock()
 	srv.notifyJob(userID, id)
+	srv.cascadeIfTranscriptEnded(id, userID)
 	srv.cancelRun(id)
 	srv.wakeJobs()
 }
 
-// checkStalls marks the running jobs that did not move for more than twice the normal time of a step (FR-063), and drops old ones. A job
-// whose page never entered (its ticket expired) or entered and never said anything is not working: it fails with the reason and leaves
-// its place, instead of holding a generator and the other jobs of its note for the 3 hours of jobMaxRun (24/11).
+// cascadeIfTranscriptEnded terminates queued dependent jobs (generateAta, generateFromNote, generateSecondTab)
+// on the same note when their prerequisite transcription fails or is cancelled (Spec 012 FR-001), preventing
+// hidden duplicate transcriptions and media-lane deadlocks on retry.
+func (srv *Server) cascadeIfTranscriptEnded(id, userID string) {
+	job, err := srv.findJob(id, userID)
+	if err != nil || job == nil || job.FileID == nil || *job.FileID == "" {
+		return
+	}
+	if job.Call != "transcribeNote" && job.Call != "redoTranscript" {
+		return
+	}
+	if job.State != "failed" && job.State != "cancelled" {
+		return
+	}
+	fileID := *job.FileID
+	// Do not cascade if another transcription job is still active on the same note.
+	var otherActive int
+	_ = srv.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE user_id = ? AND file_id = ? AND id <> ? AND call IN ('transcribeNote', 'redoTranscript') AND state IN ('queued', 'running')`,
+		userID, fileID, id).Scan(&otherActive)
+	if otherActive > 0 {
+		return
+	}
+	rows, err := srv.db.Query(`SELECT id FROM jobs WHERE user_id = ? AND file_id = ? AND state = 'queued' AND call IN ('generateAta', 'generateFromNote', 'generateSecondTab')`,
+		userID, fileID)
+	if err != nil {
+		return
+	}
+	var deps []string
+	for rows.Next() {
+		var depID string
+		if rows.Scan(&depID) == nil {
+			deps = append(deps, depID)
+		}
+	}
+	rows.Close()
+	if len(deps) == 0 {
+		return
+	}
+	now := ts(srv.now())
+	for _, depID := range deps {
+		var res sql.Result
+		if job.State == "cancelled" {
+			res, err = srv.db.Exec(`UPDATE jobs SET state = 'cancelled', error_code = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ? AND state = 'queued'`,
+				now, now, depID)
+		} else {
+			res, err = srv.db.Exec(`UPDATE jobs SET state = 'failed', error = ?, error_code = 'prerequisite_failed', finished_at = ?, updated_at = ? WHERE id = ? AND state = 'queued'`,
+				prerequisiteFailedMessage, now, now, depID)
+		}
+		if err != nil {
+			continue
+		}
+		if changed, _ := res.RowsAffected(); changed > 0 {
+			srv.cleanupJobTempUpload(depID, userID)
+			srv.notifyJob(userID, depID)
+		}
+	}
+}
+
+// checkStalls marks the running jobs that did not move for more than twice the normal time of a step (FR-063),
+// auto-fails jobs stuck beyond jobHardStall (Spec 012 FR-005), and drops old ones.
 func (srv *Server) checkStalls() {
 	now := srv.now()
-	srv.failStuck(`state = 'running' AND device_id IS NULL AND started_at < ?`, ts(now.Add(-jobTicketTTL)), jobNeverOpened)
-	srv.failStuck(`state = 'running' AND device_id IS NOT NULL AND last_progress_at IS NULL AND started_at < ?`, ts(now.Add(-jobSilentStart)), jobNeverSaidStart)
+	srv.failStuckWithCode(`state = 'running' AND device_id IS NULL AND started_at < ?`, ts(now.Add(-jobTicketTTL)), "internal", jobNeverOpened)
+	srv.failStuckWithCode(`state = 'running' AND device_id IS NOT NULL AND last_progress_at IS NULL AND started_at < ?`, ts(now.Add(-jobSilentStart)), "internal", jobNeverSaidStart)
+	srv.failStuckWithCode(`state = 'running' AND last_progress_at IS NOT NULL AND last_progress_at < ?`, ts(now.Add(-jobHardStall)), "stalled_timeout", jobStalledTimeoutMessage)
 	limit := ts(now.Add(-2 * jobNormalStep))
 	rows, err := srv.db.Query(`SELECT id, user_id, COALESCE(last_progress_at, started_at) FROM jobs WHERE state = 'running' AND stalled_since IS NULL AND COALESCE(last_progress_at, started_at) < ?`, limit)
 	if err != nil {
@@ -779,24 +886,25 @@ func (srv *Server) checkStalls() {
 	_, _ = srv.db.Exec(`DELETE FROM jobs WHERE state NOT IN ('queued', 'running') AND finished_at < ?`, ts(now.Add(-jobsKeptDays*24*time.Hour)))
 }
 
-// failStuck fails the running jobs that match, with the reason, and stops their Chromium.
-func (srv *Server) failStuck(where, before, message string) {
-	rows, err := srv.db.Query(`SELECT id, user_id FROM jobs WHERE `+where, before)
+// failStuckWithCode fails the running jobs that match, cancels their worker & orphan screen index, cascades
+// dependent jobs if a transcription failed, and wakes the queue.
+func (srv *Server) failStuckWithCode(where, before, code, message string) {
+	rows, err := srv.db.Query(`SELECT id, user_id, COALESCE(file_id, '') FROM jobs WHERE `+where, before)
 	if err != nil {
 		return
 	}
-	type stuck struct{ id, user string }
+	type stuck struct{ id, user, fileID string }
 	var found []stuck
 	for rows.Next() {
 		var item stuck
-		if rows.Scan(&item.id, &item.user) == nil {
+		if rows.Scan(&item.id, &item.user, &item.fileID) == nil {
 			found = append(found, item)
 		}
 	}
 	rows.Close()
 	now := ts(srv.now())
 	for _, item := range found {
-		res, err := srv.db.Exec(`UPDATE jobs SET state = 'failed', error = ?, error_code = 'internal', finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'`, message, now, now, item.id)
+		res, err := srv.db.Exec(`UPDATE jobs SET state = 'failed', error = ?, error_code = ?, finished_at = ?, updated_at = ? WHERE id = ? AND state = 'running'`, message, code, now, now, item.id)
 		if err != nil {
 			continue
 		}
@@ -806,6 +914,10 @@ func (srv *Server) failStuck(where, before, message string) {
 		srv.logf("jobs: %s %s", item.id, message)
 		srv.notifyJob(item.user, item.id)
 		srv.cancelRun(item.id)
+		if item.fileID != "" {
+			srv.cancelScreenIndex(item.user, item.fileID, false)
+		}
+		srv.cascadeIfTranscriptEnded(item.id, item.user)
 	}
 	if len(found) > 0 {
 		srv.wakeJobs()

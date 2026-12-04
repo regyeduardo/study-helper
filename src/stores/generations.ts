@@ -109,7 +109,7 @@ function fromAccountJob(job: AccountJob): Generation | null {
     startedAt,
     lastProgressAt: at(job.lastProgressAt) ?? startedAt,
     lastProgress: job.lastProgress ?? undefined,
-    normalStepMs: queued ? undefined : NORMAL_STEP_MS,
+    normalStepMs: NORMAL_STEP_MS,
     paces: [],
     ...(job.etaAt ? { etaAt: Date.parse(job.etaAt), etaBasis: job.etaBasis ?? 'parts' } : {}),
     ...(job.stalledSince ? { stalledSince: Date.parse(job.stalledSince) } : {}),

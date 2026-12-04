@@ -325,3 +325,43 @@ func TestADarkVideoFailsTheChosenScreenBeforeAnythingIsSpent(t *testing.T) {
 		}
 	}
 }
+
+// Spec 012 (US2 — FR-008): "Só transcrever" on a video passes read=false (and {$indefinido:true} placeholders);
+// Go MUST NOT run full screen indexing (indexVideo) nor call paid vision.
+func TestTranscribeNoteWithReadFalseSkipsScreenIndexAndVision(t *testing.T) {
+	h := newHarness(t)
+	providers, seen := fakeProviders(t)
+	h.srv.cfg.AI = AIConfig{Keys: map[string]string{"deepinfra": "di", "openrouter": "or"}, Origins: map[string]string{"deepinfra": providers.URL, "openrouter": providers.URL}}
+	h.srv.cfg.JobRunner = func(ctx context.Context, start JobStart) error { <-ctx.Done(); return nil }
+	calls := countIndexes(t, nil)
+	ana, anaID := h.account("enabled", true, "ana@exemplo.com")
+	videoNote(t, h, anaID, "white")
+
+	// Simulate packArgs from frontend: [fileId, {$indefinido:true}, null, "", {read:false}]
+	_, body := h.do(ana, call{method: http.MethodPost, path: "/v1/jobs", body: map[string]any{
+		"call":   "transcribeNote",
+		"args":   []any{"n3", map[string]any{"$indefinido": true}, nil, map[string]any{"$indefinido": true}, map[string]any{"read": false}},
+		"fileId": "n3",
+		"title":  "Transcrição · Aula",
+	}})
+	job := waitJob(t, h, ana, body["id"].(string))
+	if job["state"] != "done" {
+		t.Fatalf("job %v", job)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("read=false não deveria disparar indexVideo (calls=%d)", calls.Load())
+	}
+	if _, ok := seen.Load("vision-tried"); ok {
+		t.Fatal("read=false não deveria chamar modelo de visão")
+	}
+	row, _ := findRow(h.db, anaID, "n3")
+	var transcript struct {
+		Recording struct {
+			Heard map[string]any `json:"heard"`
+		} `json:"recording"`
+	}
+	_ = json.Unmarshal([]byte(h.srv.readPart(context.Background(), anaID, row, "transcript")), &transcript)
+	if transcript.Recording.Heard["screen"] != false {
+		t.Fatalf("heard.screen deveria ser false, got %v", transcript.Recording.Heard)
+	}
+}

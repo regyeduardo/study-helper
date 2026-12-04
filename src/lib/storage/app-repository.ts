@@ -39,6 +39,42 @@ const FILE_PARTS = ['text', 'source', 'transcript', 'exam', 'highlights', 'docum
 const ARTIFACT = 'artifacts/'
 type Parts = Record<string, string>
 
+const EXT_UPLOAD_MIME: Record<string, string> = {
+  mp4: 'video/mp4',
+  webm: 'video/webm',
+  avi: 'video/x-msvideo',
+  mkv: 'video/x-matroska',
+  mov: 'video/quicktime',
+  wmv: 'video/x-ms-wmv',
+  flv: 'video/x-flv',
+  mpeg: 'video/mpeg',
+  mpg: 'video/mpeg',
+  m4v: 'video/mp4',
+  '3gp': 'video/3gpp',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  opus: 'audio/opus',
+  wma: 'audio/x-ms-wma',
+  aiff: 'audio/aiff',
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+}
+
+function inferUploadMime(name: string, rawType: string): string {
+  const clean = rawType.split(';')[0].trim().toLowerCase()
+  if (clean && (/^(video|audio|image)\//.test(clean) || clean === 'application/pdf' || clean === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')) {
+    return clean
+  }
+  const dot = name.lastIndexOf('.')
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : ''
+  return EXT_UPLOAD_MIME[ext] ?? clean
+}
+
 /** A write was refused because the server has a newer version: merge and try again. */
 class Stale extends Error {}
 
@@ -494,7 +530,7 @@ export class AppRepository implements Repository {
     // the same file again gets the same media id, so the server continues the upload that stopped instead of starting over (FR-019)
     const media = mediaIdOf(name, blob)
     const watch = transfer ? { signal: transfer.signal, onProgress: transfer.onProgress && ((progress: { sentBytes: number; totalBytes: number }) => transfer.onProgress!(progress.sentBytes, progress.totalBytes)) } : {}
-    await uploadMedia({ item: fileId, media, file: blob, name, mime: blob.type }, { ...this.uploadOptions, ...watch })
+    await uploadMedia({ item: fileId, media, file: blob, name, mime: inferUploadMime(name, blob.type) }, { ...this.uploadOptions, ...watch })
     return { ref: `app:${fileId}/${media}`, url: mediaUrl(fileId, media) }
   }
 
