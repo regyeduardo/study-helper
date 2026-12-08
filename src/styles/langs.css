@@ -466,3 +466,181 @@
   .lg-goal-input,.lg-roadmap-lang{height:44px;font-size:16px}
   .lg-roadmap-node{flex-direction:column;align-items:flex-start}
 }
+
+/* ==== Spec 014: Single-Flow Fluency Tutor, SmartMicControl & 4 Fluency Engines ==== */
+.lg-fluency-card{width:100%;max-width:720px;margin:0 auto;display:grid;gap:16px;align-content:start;padding-bottom:max(24px,env(safe-area-inset-bottom,0px))}
+.lg-fluency-card .lg-q{margin:0;font-size:clamp(20px,2.4vw,25px);line-height:1.3;text-wrap:balance;overflow-wrap:break-word}
+.lg-pillar-chip{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:650;letter-spacing:.01em;padding:3px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent);border:1px solid var(--border)}
+.lg-pillar-chip.ear,.lg-pillar-chip.imm{background:var(--bg-subtle);color:var(--fg)}
+.lg-direction-pill{display:inline-flex;align-items:center;font-size:12px;font-weight:650;padding:3px 10px;border-radius:999px;background:var(--warn-soft);color:var(--fg);border:1px solid var(--warn)}
+
+/* SmartMicControl — Single WhatsApp-style hybrid tap/hold button + live waveform + keyboard/hands-free */
+.lg-smart-mic{display:grid;gap:10px}
+.lg-mic-alert{margin:0;display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:9px;border:1px solid var(--warn);background:var(--warn-soft);color:var(--fg);font-size:13px;line-height:1.45}
+.lg-mic-alert .ic{width:16px;height:16px;flex:none;color:var(--warn)}
+.lg-mic-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid var(--border);border-radius:14px;background:var(--bg-subtle);transition:border-color .15s,background .15s}
+.lg-mic-bar.is-rec{border-color:var(--accent);background:var(--bg)}
+.lg-mic-fab{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:48px;min-inline-size:132px;padding:0 20px;border:0;border-radius:999px;background:var(--accent);color:#fff;font:inherit;font-size:15px;font-weight:650;cursor:pointer;touch-action:manipulation;user-select:none;-webkit-user-select:none;transition:transform .14s ease,opacity .14s ease}
+.lg-mic-fab .ic{width:19px;height:19px;flex:none}
+.lg-mic-fab.is-rec{background:var(--ok)}
+.lg-mic-fab:hover:not(:disabled){opacity:.94}
+.lg-mic-fab:active:not(:disabled){transform:scale(.97)}
+.lg-mic-fab:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.lg-mic-fab:disabled{opacity:.55;cursor:default}
+.lg-mic-hint{flex:1;min-width:160px;font-size:12.5px;color:var(--fg-muted);line-height:1.4}
+.lg-mic-live{flex:1;min-width:180px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.lg-mic-wave{display:inline-flex;align-items:center;gap:3px;height:26px;padding:0 4px}
+.lg-mic-wave i{display:block;width:3.5px;height:22px;border-radius:999px;background:var(--accent);transform-origin:center;transition:transform .08s linear}
+.lg-mic-clock{font-size:13px;font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums}
+.lg-mic-toggles{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.lg-mic-toggles .btn,.lg-mic-cancel{min-height:40px;padding:0 12px;border-radius:9px;font-size:13px}
+.lg-hf-pill.on{background:var(--accent-soft);color:var(--accent);border:1px solid var(--accent);font-weight:600}
+.lg-kb-form,.lg-ear-form{display:grid;gap:10px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--bg-subtle)}
+.lg-kb-input{min-height:44px;font-size:16px;padding:0 12px}
+.lg-kb-textarea{min-height:76px;font-size:16px;line-height:1.45;padding:10px 12px;resize:vertical}
+.lg-kb-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.lg-kb-actions .btn{min-height:42px;padding:0 14px}
+
+/* Engine 1a — Concrete Micro-Lesson + Callan Gear 1 */
+.lg-ml-head{display:grid;gap:6px;padding-bottom:12px;border-bottom:1px solid var(--border-muted)}
+.lg-ml-title-wrap{display:grid;gap:4px}
+.lg-ml-title-row{display:flex;align-items:center;gap:10px}
+.lg-tts-btn{min-width:40px;min-height:40px;border:1px solid var(--border);border-radius:999px;background:var(--bg-subtle)}
+.lg-ml-meaning{margin:0;font-size:16px;font-weight:550;color:var(--fg-muted)}
+.lg-ml-explain{display:grid;gap:8px;padding:14px 16px;border-radius:12px;border:1px solid var(--border);background:var(--bg-subtle)}
+.lg-ml-rule-short{margin:0;font-size:15.5px;font-weight:650;line-height:1.45;color:var(--fg)}
+.lg-ml-prose{margin:0;font-size:14.5px;line-height:1.55;color:var(--fg);text-wrap:pretty}
+.lg-ml-regency{margin:0;font-size:13.5px;color:var(--fg)}
+.lg-ml-regency code{padding:2px 7px;border-radius:6px;background:var(--bg);border:1px solid var(--border-muted);font-size:13px}
+.lg-ml-block{display:grid;gap:8px}
+.lg-ml-label{font-size:12px;font-weight:650;text-transform:uppercase;letter-spacing:.04em;color:var(--fg-muted)}
+.lg-ml-paradigm{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:8px}
+.lg-ml-paradigm>div{display:grid;gap:2px;padding:9px 11px;border:1px solid var(--border);border-radius:9px;background:var(--bg)}
+.lg-ml-paradigm span{font-size:11.5px;color:var(--fg-muted)}
+.lg-ml-paradigm b{font-size:14.5px;color:var(--fg)}
+.lg-ml-matrix{display:grid;gap:6px}
+.lg-ml-matrix-row{display:flex;align-items:center;gap:10px;width:100%;min-height:44px;padding:8px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--fg);font:inherit;text-align:left;cursor:pointer}
+.lg-ml-matrix-row:hover{background:var(--bg-hover)}
+.lg-ml-matrix-row b{flex:1;min-width:0;font-size:14.5px;font-weight:550;overflow-wrap:break-word}
+.lg-ml-matrix-row .ic{width:15px;height:15px;color:var(--accent);flex:none}
+.lg-ml-matrix-row .tag{font-size:11.5px;font-weight:650;padding:2px 8px;border-radius:6px;flex:none}
+.lg-ml-matrix-row .tag.ok{background:var(--ok-soft);color:var(--fg)}
+.lg-ml-matrix-row .tag.bad{background:var(--bad-soft);color:var(--fg)}
+.lg-ml-matrix-row .tag.ask{background:var(--accent-soft);color:var(--accent)}
+.lg-ml-usewhen{margin:0;font-size:14px;line-height:1.5;color:var(--fg)}
+.lg-ml-contrast-item{padding:9px 12px;border-radius:9px;border:1px solid var(--border-muted);background:var(--bg);font-size:13.5px;line-height:1.45;color:var(--fg)}
+.lg-ml-trap{display:flex;align-items:flex-start;gap:10px;padding:11px 14px;border-radius:10px;border:1px solid var(--warn);background:var(--warn-soft);color:var(--fg);font-size:13.5px;line-height:1.45}
+.lg-ml-trap .ic{width:17px;height:17px;flex:none;margin-top:2px;color:var(--warn)}
+.lg-ml-examples{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.lg-ml-ex-btn{display:flex;align-items:flex-start;gap:10px;width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--fg);font:inherit;text-align:left;cursor:pointer}
+.lg-ml-ex-btn:hover{background:var(--bg-hover)}
+.lg-ml-ex-btn .ic{width:15px;height:15px;margin-top:3px;color:var(--accent);flex:none}
+.lg-ml-ex-btn div{display:grid;gap:2px;min-width:0}
+.lg-ml-ex-btn b{font-size:14.5px;font-weight:600;overflow-wrap:break-word}
+.lg-ml-ex-btn span{font-size:13px;color:var(--fg-muted)}
+.lg-callan-g1{display:grid;gap:12px;padding:16px;border-radius:14px;border:1px solid var(--border);background:var(--bg)}
+.lg-callan-g1-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.lg-callan-g1-prompt{margin:6px 0 0;font-size:14.5px;font-weight:600;color:var(--fg)}
+.lg-callan-g1-question{margin:0;font-size:16px;font-weight:600;color:var(--fg)}
+.lg-callan-starter{margin:0;font-size:13.5px;color:var(--fg-muted)}
+.lg-callan-starter b{color:var(--accent);font-weight:650}
+
+/* Engine 1b & Engine 2 — Callan Gear 2 (Ear-Only) & Real Ear */
+.lg-cm2-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.lg-cm2-badges{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.lg-reflex-hint{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--fg-muted);font-variant-numeric:tabular-nums}
+.lg-reflex-hint .ic{width:14px;height:14px}
+.lg-ear-stage,.lg-ear-controls{display:grid;gap:10px}
+.lg-ear-play-hero{display:flex;align-items:center;gap:14px;width:100%;min-height:68px;padding:14px 18px;border:1px solid var(--border);border-radius:14px;background:var(--bg-subtle);color:var(--fg);font:inherit;text-align:left;cursor:pointer;touch-action:manipulation;transition:border-color .15s,background .15s}
+.lg-ear-play-hero:hover{background:var(--bg-hover);border-color:var(--accent)}
+.lg-ear-play-hero.is-playing{border-color:var(--accent);background:var(--accent-soft)}
+.lg-ear-play-hero .ic{width:24px;height:24px;flex:none;color:var(--accent)}
+.lg-ear-play-hero div{display:grid;gap:3px;min-width:0}
+.lg-ear-play-hero b{font-size:15.5px;font-weight:650}
+.lg-ear-play-hero span{font-size:13px;color:var(--fg-muted)}
+.lg-help-btn{justify-self:start;min-height:40px}
+.lg-help-box{display:grid;gap:5px;padding:12px 14px;border-radius:10px;border:1px solid var(--warn);background:var(--warn-soft);font-size:14px;color:var(--fg)}
+.lg-help-box p{margin:0}
+.lg-ear-pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.lg-ear-pair-btn{min-height:54px;justify-content:center;font-size:18px;font-weight:650}
+.lg-ear-diff{display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--border-muted);font-size:15.5px;line-height:1.5}
+.lg-diff-w.st-ok{color:var(--fg)}
+.lg-diff-w.st-wrong s,.lg-diff-w.st-extra s{color:var(--bad);margin-right:3px}
+.lg-diff-w.st-wrong b,.lg-diff-w.st-missing b{color:var(--ok);font-weight:650}
+.lg-ear-note{margin:0;display:flex;align-items:flex-start;gap:8px;font-size:13.5px;line-height:1.45;color:var(--fg)}
+.lg-ear-note .ic{width:16px;height:16px;flex:none;margin-top:2px;color:var(--accent)}
+
+/* Verdicts & Mandatory Callan Error Repeat Gate */
+.lg-fluency-verdict{display:grid;gap:10px;padding:14px 16px;border-radius:12px;border:1px solid var(--border);background:var(--bg-subtle);color:var(--fg)}
+.lg-fluency-verdict.ok{border-color:var(--ok);background:var(--ok-soft)}
+.lg-fluency-verdict.warn{border-color:var(--warn);background:var(--warn-soft)}
+.lg-fluency-verdict.bad{border-color:var(--bad);background:var(--bad-soft)}
+.lg-fv-top{display:flex;align-items:center;gap:8px;font-size:14.5px}
+.lg-fv-top .ic{width:17px;height:17px;flex:none}
+.lg-fluency-verdict.ok .lg-fv-top .ic{color:var(--ok)}
+.lg-fluency-verdict.warn .lg-fv-top .ic{color:var(--warn)}
+.lg-fluency-verdict.bad .lg-fv-top .ic{color:var(--bad)}
+.lg-fv-heard{margin:0;font-size:13.5px;color:var(--fg-muted)}
+.lg-fv-model-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:9px;background:var(--bg);border:1px solid var(--border-muted)}
+.lg-fv-model{margin:0;font-size:16px;font-weight:650;line-height:1.4;color:var(--fg);overflow-wrap:break-word}
+.lg-fv-tip{margin:0;font-size:13.5px;line-height:1.5;color:var(--fg);text-wrap:pretty}
+.lg-fv-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;padding-top:4px}
+.lg-fv-actions .btn{min-height:44px;padding:0 18px}
+.lg-callan-repeat-gate{display:grid;gap:10px;padding-top:8px;border-top:1px solid var(--border-muted);font-size:13.5px}
+.lg-repeat-form{display:flex;gap:8px;flex-wrap:wrap}
+.lg-repeat-form .input{flex:1;min-width:200px;min-height:44px;font-size:16px}
+.lg-repeat-form .btn{min-height:44px}
+
+/* Engine 3 — Live Multi-Turn Conversation (60 s speech/turn) */
+.lg-conv-scenario{margin:0;padding:11px 14px;border-radius:10px;background:var(--bg-subtle);border:1px solid var(--border-muted);font-size:14px;line-height:1.45;color:var(--fg)}
+.lg-conv-thread{display:grid;gap:10px;max-height:46dvh;overflow:auto;padding:4px 2px}
+.lg-conv-bubble{display:grid;gap:4px;max-width:88%;padding:11px 14px;border-radius:14px;border:1px solid var(--border);background:var(--bg)}
+.lg-conv-bubble.role-tutor{justify-self:start;border-bottom-left-radius:4px}
+.lg-conv-bubble.role-learner{justify-self:end;background:var(--accent-soft);border-color:var(--accent);border-bottom-right-radius:4px}
+.lg-conv-bubble.is-pending{opacity:.75;border-style:dashed}
+.lg-conv-bubble-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--fg-muted)}
+.lg-conv-bubble p{margin:0;font-size:15px;line-height:1.45;color:var(--fg);overflow-wrap:break-word}
+.lg-wait-box{margin:0;display:grid;gap:3px;padding:11px 14px;border-radius:10px;border:1px solid var(--border);background:var(--bg-subtle);font-size:13px;font-variant-numeric:tabular-nums}
+.lg-wait-box span{color:var(--fg-muted);font-size:12px}
+.lg-conv-results{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.lg-conv-results li{display:grid;gap:4px;padding:10px 12px;border-radius:9px;background:var(--bg);border:1px solid var(--border)}
+.lg-conv-results li.ok{border-color:var(--ok)}
+.lg-conv-results li.bad{border-color:var(--bad)}
+.lg-cr-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13.5px}
+.lg-cr-channels{font-size:12px;font-weight:600;color:var(--fg-muted)}
+.lg-conv-results li p{margin:0;font-size:13px;line-height:1.45;color:var(--fg)}
+.lg-fire-note{margin:0;display:flex;align-items:center;gap:6px;padding:8px 11px;border-radius:8px;background:var(--bg);border:1px solid var(--ok);font-size:12.5px;color:var(--fg)}
+.lg-fire-note .ic{width:15px;height:15px;color:var(--ok);flex:none}
+
+/* Engine 4 — Immersion i+1 + 45s -> 30s Continuous Speech Compression */
+.lg-imm-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.lg-imm-actions{display:flex;gap:6px;flex-wrap:wrap}
+.lg-imm-actions .btn{min-height:40px}
+.lg-imm-lines{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.lg-imm-line-btn{display:flex;align-items:flex-start;gap:10px;width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg);color:var(--fg);font:inherit;text-align:left;cursor:pointer}
+.lg-imm-line-btn:hover{background:var(--bg-hover)}
+.lg-imm-line-btn .ic{width:15px;height:15px;margin-top:4px;color:var(--accent);flex:none}
+.lg-imm-line-btn p{margin:0;font-size:15px;line-height:1.45;overflow-wrap:break-word}
+.lg-imm-line-btn span{display:block;margin-top:2px;font-size:13px}
+.lg-imm-challenge{display:grid;gap:12px;padding:14px 16px;border-radius:12px;border:1px solid var(--border);background:var(--bg)}
+.lg-imm-round-head{display:grid;gap:4px}
+.lg-imm-round-head b{font-size:14.5px;color:var(--fg)}
+.lg-imm-round-head p{margin:0;font-size:13.5px;color:var(--fg-muted);line-height:1.45}
+.lg-wpm-delta{display:inline-block;margin-left:6px;padding:2px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--ok);font-size:12px;font-weight:700;color:var(--ok);font-variant-numeric:tabular-nums}
+
+@media (prefers-reduced-motion:reduce){
+  .lg-mic-fab,.lg-mic-wave i,.lg-mic-bar,.lg-ear-play-hero{transition:none}
+  .lg-mic-fab:active:not(:disabled){transform:none}
+}
+
+@media (max-width:760px){
+  .lg-fluency-card{gap:14px}
+  .lg-mic-bar{flex-direction:column;align-items:stretch}
+  .lg-mic-fab{width:100%;min-height:52px}
+  .lg-mic-toggles{width:100%;justify-content:space-between}
+  .lg-mic-toggles .btn,.lg-imm-actions .btn,.lg-help-btn{min-height:44px}
+  .lg-kb-actions{justify-content:stretch}
+  .lg-kb-actions .btn{flex:1;min-height:44px;justify-content:center}
+  .lg-fv-actions .btn{width:100%;justify-content:center}
+  .lg-conv-bubble{max-width:94%}
+}

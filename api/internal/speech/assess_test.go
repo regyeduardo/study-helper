@@ -157,4 +157,18 @@ func TestAssessValidationAndProofsAndRetention(t *testing.T) {
 	if err != nil || deleted < 2 {
 		t.Fatalf("CleanExpired: deleted=%d err=%v", deleted, err)
 	}
+
+	// 7. Long continuous speech (45-60 s for Conversation & Immersion 45s->30s) passes TranscribeLong and computes WPM.
+	fakeAI.transcript = "She is working from home today because her office is closed for repairs and everyone is meeting online"
+	longWav := makeTestWAV(16000, 45.0, 0.2)
+	longRes, err := assessor.TranscribeLong(ctx, "u1", "en", "conv_1", longWav, 65.0)
+	if err != nil {
+		t.Fatalf("TranscribeLong 45s: %v", err)
+	}
+	if longRes.WordCount != 18 || longRes.WPM != 24 || longRes.RecordingID == "" {
+		t.Fatalf("unexpected TranscribeLong result: %+v (want words=18, wpm=24)", longRes)
+	}
+	if _, err := assessor.TranscribeLong(ctx, "u1", "en", "conv_1", makeTestWAV(16000, 66.0, 0.2), 65.0); !errors.Is(err, ErrAudioTooLong) {
+		t.Fatalf("expected ErrAudioTooLong above 65s, got %v", err)
+	}
 }

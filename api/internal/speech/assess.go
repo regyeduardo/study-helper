@@ -30,11 +30,13 @@ var (
 )
 
 const (
-	MaxAudioSeconds   = 10.0
-	MinAudioSeconds   = 0.15
-	MaxAudioBytes     = 2 << 20 // 2 MiB hard cap
-	RecordingKeepDays = 30
-	minRMS            = 0.004 // rejects pure digital silence
+	MaxAudioSeconds     = 10.0
+	MaxLongAudioSeconds = 65.0
+	MinAudioSeconds     = 0.15
+	MaxAudioBytes       = 2 << 20 // 2 MiB hard cap for short utterances (<= 10 s)
+	MaxLongAudioBytes   = 4 << 20 // 4 MiB hard cap for 30-60 s continuous speech (Conversation & Immersion 45s->30s)
+	RecordingKeepDays   = 30
+	minRMS              = 0.004 // rejects pure digital silence
 )
 
 // SpeechAI abstracts ASR transcription and phonetic listening for testing and production.
@@ -57,12 +59,24 @@ type Assessor struct {
 }
 
 type AssessRequest struct {
-	UserID   string
-	Lang     string
-	CardID   string
-	Expected string
-	Accept   []string
-	Audio    []byte
+	UserID         string
+	Lang           string
+	CardID         string
+	Expected       string
+	Accept         []string
+	Audio          []byte
+	MaxDurationSec float64
+}
+
+// TranscribeLongResponse is returned by TranscribeLong for multi-turn conversation (up to 60 s)
+// and 45s->30s time-compressed speech fluency rounds.
+type TranscribeLongResponse struct {
+	Transcript   string `json:"transcript"`
+	DurationMs   int    `json:"durationMs"`
+	WordCount    int    `json:"wordCount"`
+	WPM          int    `json:"wpm"`
+	RecordingID  string `json:"recordingId,omitempty"`
+	RecordingURL string `json:"recordingUrl,omitempty"`
 }
 
 type SpeechIssue struct {
@@ -122,7 +136,19 @@ func recordingStamp(t time.Time) string {
 
 // ParseAndValidateWAV validates a PCM 16-bit WAV file (<= 10 s, >= 0.15 s, non-silent).
 func ParseAndValidateWAV(raw []byte) (int, error) {
-	if len(raw) > MaxAudioBytes {
+	return ParseAndValidateWAVWithLimit(raw, MaxAudioSeconds, MaxAudioBytes)
+}
+
+// ParseAndValidateWAVWithLimit validates a PCM 16-bit WAV file with custom duration/byte limits
+// (e.g. up to 65 s / 4 MiB for Live Multi-Turn Conversation and Immersion 45s->30s speech).
+func ParseAndValidateWAVWithLimit(raw []byte, maxSeconds float64, maxBytes int) (int, error) {
+	if maxSeconds <= 0 {
+		maxSeconds = MaxAudioSeconds
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxAudioBytes
+	}
+	if len(raw) > maxBytes {
 		return 0, ErrAudioTooLong
 	}
 	if len(raw) < 44 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WAVE" {
@@ -169,7 +195,7 @@ func ParseAndValidateWAV(raw []byte) (int, error) {
 	bytesPerSample := int(channels) * int(bitsPerSample/8)
 	samples := len(dataChunk) / bytesPerSample
 	durationSec := float64(samples) / float64(sampleRate)
-	if durationSec > MaxAudioSeconds+0.05 {
+	if durationSec > maxSeconds+0.05 {
 		return 0, ErrAudioTooLong
 	}
 	if durationSec < MinAudioSeconds {
@@ -342,13 +368,76 @@ Be fair to natural accents, but flag clear word substitutions, missing words, or
 	return parsed.OK, parsed.Issues, detail
 }
 
+// TranscribeLong validates long continuous learner speech (up to 65 s / 4 MiB), runs fast Whisper STT,
+// stores the private 30-day recording, and computes speaking rate (words per minute).
+func (a *Assessor) TranscribeLong(ctx context.Context, userID, lang, refID string, audio []byte, maxSeconds float64) (TranscribeLongResponse, error) {
+	if maxSeconds <= 0 || maxSeconds > MaxLongAudioSeconds {
+		maxSeconds = MaxLongAudioSeconds
+	}
+	durationMs, err := ParseAndValidateWAVWithLimit(audio, maxSeconds, MaxLongAudioBytes)
+	if err != nil {
+		return TranscribeLongResponse{}, err
+	}
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	if lang == "" {
+		lang = "en"
+	}
+	if a.AI == nil {
+		return TranscribeLongResponse{}, ai.ErrNoKey
+	}
+	model, ok := ai.ModelFor("idiomas-fala", lang)
+	if !ok {
+		return TranscribeLongResponse{}, ai.ErrNoKey
+	}
+	wCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	text, err := a.AI.Transcribe(wCtx, model, audio, lang)
+	if err != nil {
+		return TranscribeLongResponse{}, err
+	}
+	text = strings.TrimSpace(text)
+	words := normalizeSpeechWords(text)
+	wpm := 0
+	if len(words) > 0 && durationMs > 0 {
+		wpm = int(math.Round(float64(len(words)) * 60000.0 / float64(max(durationMs, 1000))))
+	}
+	var recID, recURL string
+	if userID != "" && a.DB != nil {
+		recID = newRecordingID()
+		r2Key := "lang/recordings/" + userID + "/" + recID + ".wav"
+		if a.Blobs != nil {
+			_ = a.Blobs.Put(ctx, r2Key, audio, "audio/wav", nil)
+		}
+		now := a.now()
+		expires := now.Add(RecordingKeepDays * 24 * time.Hour)
+		_, _ = a.DB.ExecContext(ctx, `INSERT INTO lang_recordings (id, user_id, language, card_id, r2_key, bytes, duration_ms, created_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			recID, userID, lang, refID, r2Key, len(audio), durationMs, recordingStamp(now), recordingStamp(expires))
+		recURL = "/v1/speech/recordings/" + recID
+	}
+	return TranscribeLongResponse{
+		Transcript:   text,
+		DurationMs:   durationMs,
+		WordCount:    len(words),
+		WPM:          wpm,
+		RecordingID:  recID,
+		RecordingURL: recURL,
+	}, nil
+}
+
 // Assess validates the audio, runs independent pronunciation proofs, saves the private recording for 30 days, and returns structured feedback.
 func (a *Assessor) Assess(ctx context.Context, req AssessRequest) (AssessResponse, error) {
 	expected := strings.TrimSpace(req.Expected)
 	if expected == "" {
 		return AssessResponse{}, ErrInvalidText
 	}
-	durationMs, err := ParseAndValidateWAV(req.Audio)
+	maxSec := MaxAudioSeconds
+	maxBytes := MaxAudioBytes
+	if req.MaxDurationSec > MaxAudioSeconds {
+		maxSec = min(req.MaxDurationSec, MaxLongAudioSeconds)
+		maxBytes = MaxLongAudioBytes
+	}
+	durationMs, err := ParseAndValidateWAVWithLimit(req.Audio, maxSec, maxBytes)
 	if err != nil {
 		return AssessResponse{}, err
 	}

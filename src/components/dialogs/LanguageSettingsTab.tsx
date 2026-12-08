@@ -192,7 +192,7 @@ export function LanguageSettingsTab() {
 
       {/* Stage 0 Fundação Mode (FR-001) */}
       <div className="field">
-        <span className="lab">Modo de prática da Fundação</span>
+        <span className="lab">Modo de prática</span>
         <div className="opts" role="radiogroup" aria-label="Modo da Fundação">
           <button
             type="button"
@@ -204,8 +204,8 @@ export function LanguageSettingsTab() {
           >
             <span className="radio" />
             <span>
-              <b>Misto (áudio + montagem de frase)</b>
-              <span>Permite alternar entre falar no microfone e montar a frase por toque quando estiver sem microfone.</span>
+              <b>Voz + teclado livre (sem múltipla escolha)</b>
+              <span>Permite falar com um toque ou digitar a frase completa do zero quando estiver em ambiente silencioso.</span>
             </span>
           </button>
           <button
@@ -218,11 +218,30 @@ export function LanguageSettingsTab() {
           >
             <span className="radio" />
             <span>
-              <b>Somente oral (foco em fala)</b>
-              <span>Abre cada frase guiada já pronta para resposta falada, estilo Callan direto.</span>
+              <b>Somente oral (foco total em fala)</b>
+              <span>Abre cada passo já pronto para resposta falada, estilo Callan direto.</span>
             </span>
           </button>
         </div>
+      </div>
+
+      {/* Hands-Free VAD Mode (Spec 014 FR-009) */}
+      <div className="field">
+        <span className="lab">Microfone inteligente</span>
+        <button
+          type="button"
+          className="opt"
+          role="switch"
+          aria-checked={Boolean(prefs.handsFree)}
+          disabled={loadingPrefs || saving}
+          onClick={() => void persist({ ...prefs, handsFree: !prefs.handsFree })}
+        >
+          <span className="radio" />
+          <span>
+            <b>Modo Mãos-livres (abertura automática)</b>
+            <span>Abre o microfone pré-aquecido logo após a fala do Tutor e encerra sozinho ao detectar silêncio.</span>
+          </span>
+        </button>
       </div>
 
       {savedMsg && (

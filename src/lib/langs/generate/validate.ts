@@ -51,6 +51,54 @@ const BARE_GAP_Q =
 const QUOTED_EXTRACT = /"([^"]+)"|“([^”]+)”|‘([^’]+)’|(?:^|[\s(\[—–:,;])'([^']+)'/g
 const MEANING_ASK = /\b(?:mean|means|meaning|definition|significa|quer\s+dizer|sentido|quiere\s+decir|signifie|bedeutet)\b/i
 
+const BANNED_CLOSED_CARD_TYPES = new Set(['mc', 'tf', 'order', 'match', 'odd', 'gap', 'listen_mc'])
+
+export function isBannedClosedCardType(type: string): boolean {
+  return BANNED_CLOSED_CARD_TYPES.has(type.trim().toLowerCase())
+}
+
+export function hasAnswerSpoiler(card: Card): boolean {
+  const qClean = ` ${clean(card.q ?? '')} `
+  const qEnClean = ` ${clean(card.qEn ?? '')} `
+  const containsPhrase = (phrase: string | undefined, minWords: number): boolean => {
+    const c = clean(phrase ?? '')
+    if (!c || c.split(/\s+/).filter(Boolean).length < minWords) return false
+    const needle = ` ${c} `
+    return qClean.includes(needle) || qEnClean.includes(needle)
+  }
+
+  switch (card.type) {
+    case 'order':
+      return containsPhrase(card.answer, 2)
+    case 'gap': {
+      const idx = typeof card.a === 'number' ? card.a : -1
+      const right = idx >= 0 && card.opts ? card.opts[idx]?.trim() : ''
+      if (right && card.text?.includes(BLANK)) {
+        const full = card.text.replace(BLANK, right)
+        if (containsPhrase(full, 3)) return true
+      }
+      if (right && card.qEn) {
+        for (const q of quotedPhrases(card.qEn)) {
+          if (clean(q) === clean(right) && clean(right)) return true
+        }
+      }
+      return false
+    }
+    case 'dictation':
+    case 'dictation_gap': {
+      const spoken = typeof card.say === 'string' ? card.say : ''
+      return containsPhrase(spoken, 2)
+    }
+    case 'speak':
+      if (card.mode !== 'repeat' && card.mode !== 'read' && card.mode !== 'shadow') {
+        return containsPhrase(card.target, 2)
+      }
+      return false
+    default:
+      return false
+  }
+}
+
 function quotedPhrases(s: string): string[] {
   const out: string[] = []
   for (const m of s.matchAll(QUOTED_EXTRACT)) {

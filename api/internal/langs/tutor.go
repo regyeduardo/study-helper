@@ -11,11 +11,11 @@ import (
 )
 
 const (
-	// MinReviewDelay enforces the anti-"café com leite" rule (FR-002): freshly studied or failed items
-	// NEVER return immediately on the same queue; minimum interval is strictly > 30 minutes.
+	// MinReviewDelay keeps legacy card-level anti-immediate-retest safety (> 30 min),
+	// while Spec 014 structures use CriticalCoolingDelay (4 hours) on newly taught / failed / assisted items.
 	MinReviewDelay = 35 * time.Minute
 
-	// EarlyReviewCutoff enforces the 2-day cutoff rule across texts (FR-003):
+	// EarlyReviewCutoff enforces the 2-day cutoff rule across texts:
 	// already-studied items due within <= 48h enter as immediate review on a new text; > 48h count as covered.
 	EarlyReviewCutoff = 48 * time.Hour
 
@@ -36,26 +36,29 @@ func EnforceMinDelay(dueAt *string, now time.Time) string {
 	return Stamp(minAt)
 }
 
-// GetTutorPreferences loads personal Tutor settings for Configurações › Idiomas (defaults: 15 min, normal, mixed).
+// GetTutorPreferences loads personal Tutor settings for Configurações › Idiomas.
 func GetTutorPreferences(db *sql.DB, user string) (TutorPreferences, error) {
 	prefs := TutorPreferences{
 		DailyGoalMinutes: defaultDailyGoalMinutes,
 		FoundationPace:   "normal",
 		FoundationMode:   "mixed",
+		HandsFree:        false,
 	}
 	if db == nil || user == "" {
 		return prefs, nil
 	}
-	err := db.QueryRow(`SELECT daily_goal_minutes, foundation_pace, foundation_mode
+	var handsFree int
+	err := db.QueryRow(`SELECT daily_goal_minutes, foundation_pace, foundation_mode, COALESCE(hands_free, 0)
 		FROM lang_user_prefs WHERE user_id = ? AND language = '*'`, user).
-		Scan(&prefs.DailyGoalMinutes, &prefs.FoundationPace, &prefs.FoundationMode)
+		Scan(&prefs.DailyGoalMinutes, &prefs.FoundationPace, &prefs.FoundationMode, &handsFree)
 	if errors.Is(err, sql.ErrNoRows) {
 		return prefs, nil
 	}
+	prefs.HandsFree = handsFree == 1
 	return prefs, err
 }
 
-// SaveTutorPreferences validates and persists personal Tutor settings.
+// SaveTutorPreferences validates and persists personal Tutor settings (including HandsFree VAD mode).
 func SaveTutorPreferences(db *sql.DB, user string, prefs TutorPreferences, now time.Time) (TutorPreferences, error) {
 	if prefs.DailyGoalMinutes == 0 {
 		prefs.DailyGoalMinutes = defaultDailyGoalMinutes
@@ -75,14 +78,19 @@ func SaveTutorPreferences(db *sql.DB, user string, prefs TutorPreferences, now t
 	if prefs.FoundationMode != "mixed" && prefs.FoundationMode != "oral_only" {
 		return TutorPreferences{}, ErrInvalidPreferences
 	}
-	_, err := db.Exec(`INSERT INTO lang_user_prefs (user_id, language, daily_goal_minutes, foundation_pace, foundation_mode, updated_at)
-		VALUES (?, '*', ?, ?, ?, ?)
+	hf := 0
+	if prefs.HandsFree {
+		hf = 1
+	}
+	_, err := db.Exec(`INSERT INTO lang_user_prefs (user_id, language, daily_goal_minutes, foundation_pace, foundation_mode, hands_free, updated_at)
+		VALUES (?, '*', ?, ?, ?, ?, ?)
 		ON CONFLICT (user_id, language) DO UPDATE SET
 			daily_goal_minutes = excluded.daily_goal_minutes,
 			foundation_pace = excluded.foundation_pace,
 			foundation_mode = excluded.foundation_mode,
+			hands_free = excluded.hands_free,
 			updated_at = excluded.updated_at`,
-		user, prefs.DailyGoalMinutes, prefs.FoundationPace, prefs.FoundationMode, Stamp(now))
+		user, prefs.DailyGoalMinutes, prefs.FoundationPace, prefs.FoundationMode, hf, Stamp(now))
 	return prefs, err
 }
 
@@ -90,8 +98,11 @@ func SaveTutorPreferences(db *sql.DB, user string, prefs TutorPreferences, now t
 func LoadStructureStates(db *sql.DB, user, code string, itemIDs []string) (map[string]StructureState, error) {
 	out := map[string]StructureState{}
 	code = strings.ToLower(strings.TrimSpace(code))
-	query := `SELECT item_id, roadmap_node_id, status, foundation_seen_at, written_proven, written_proven_at,
-		spoken_proven, spoken_proven_at, fsrs_state, stability, difficulty, due_at, last_review_at,
+	query := `SELECT item_id, roadmap_node_id, status, COALESCE(priority, 'normal'),
+		foundation_seen_at, written_proven, written_proven_at, spoken_proven, spoken_proven_at,
+		COALESCE(callan_m2_proven, 0), COALESCE(ear_proven, 0), COALESCE(discourse_proven, 0),
+		COALESCE(last_reaction_ms, 0), COALESCE(last_drill_idx, -1),
+		fsrs_state, stability, difficulty, due_at, last_review_at,
 		scheduled_days, reps, lapses, consecutive_fails, last_unexpected_at, last_transition, last_transition_at
 		FROM lang_structure_state WHERE user_id = ? AND language = ?`
 	args := []any{user, code}
@@ -110,17 +121,22 @@ func LoadStructureStates(db *sql.DB, user, code string, itemIDs []string) (map[s
 	defer rows.Close()
 	for rows.Next() {
 		var s StructureState
-		var wProv, sProv int
+		var wProv, sProv, cProv, eProv, dProv int
 		var fSeen, wAt, sAt, due, lastRev, lastUnexp, lastTransAt sql.NullString
 		if err := rows.Scan(
-			&s.ItemID, &s.RoadmapNodeID, &s.Status, &fSeen, &wProv, &wAt,
-			&sProv, &sAt, &s.FSRSState, &s.Stability, &s.Difficulty, &due, &lastRev,
+			&s.ItemID, &s.RoadmapNodeID, &s.Status, &s.Priority,
+			&fSeen, &wProv, &wAt, &sProv, &sAt,
+			&cProv, &eProv, &dProv, &s.LastReactionMs, &s.LastDrillIdx,
+			&s.FSRSState, &s.Stability, &s.Difficulty, &due, &lastRev,
 			&s.ScheduledDays, &s.Reps, &s.Lapses, &s.ConsecutiveFails, &lastUnexp, &s.LastTransition, &lastTransAt,
 		); err != nil {
 			return nil, err
 		}
 		s.WrittenProven = wProv == 1
 		s.SpokenProven = sProv == 1
+		s.CallanM2Proven = cProv == 1
+		s.EarProven = eProv == 1
+		s.DiscourseProven = dProv == 1
 		s.FoundationSeenAt = nullPtr(fSeen)
 		s.WrittenProvenAt = nullPtr(wAt)
 		s.SpokenProvenAt = nullPtr(sAt)
@@ -141,7 +157,7 @@ func nullPtr(ns sql.NullString) *string {
 	return &v
 }
 
-// ComputeTextXRay applies the 2-day cutoff rule (FR-003) to a text's items against the learner's personal states.
+// ComputeTextXRay applies the 2-day cutoff rule to a text's items against the learner's personal states.
 func ComputeTextXRay(db *sql.DB, user, code string, itemIDs []string, now time.Time) (TextXRay, map[string]StructureState, error) {
 	states, err := LoadStructureStates(db, user, code, itemIDs)
 	if err != nil {
@@ -155,7 +171,6 @@ func ComputeTextXRay(db *sql.DB, user, code string, itemIDs []string, now time.T
 			xray.NewForFoundation++
 			continue
 		}
-		// Any regressed item or item whose due_at is within <= 2 days enters as immediate review.
 		if st.Status == StatusRegressed || st.DueAt == nil || *st.DueAt <= cutoff {
 			xray.ImmediateReview++
 		} else {
@@ -165,9 +180,9 @@ func ComputeTextXRay(db *sql.DB, user, code string, itemIDs []string, now time.T
 	return xray, states, nil
 }
 
-// CompleteFoundation records completion of a Stage 0 (Fundação Callan-Híbrido) unit.
-// It NEVER marks an item as mastered (zero self-declaration, zero café com leite):
-// status becomes 'acquiring' and due_at is scheduled at least > 30 min ahead.
+// CompleteFoundation records completion of a concrete Micro-Aula + Callan Gear 1 guided production.
+// It NEVER marks an item as mastered: status becomes 'acquiring', priority becomes 'critical',
+// and due_at is scheduled at least CriticalCoolingDelay (4 hours) ahead so it cools and returns at #1.
 func CompleteFoundation(db *sql.DB, user, code, itemID, textID string, completedDrills int, now time.Time) (StructureState, error) {
 	code = strings.ToLower(strings.TrimSpace(code))
 	itemID = strings.TrimSpace(itemID)
@@ -189,7 +204,7 @@ func CompleteFoundation(db *sql.DB, user, code, itemID, textID string, completed
 	}
 
 	at := Stamp(now)
-	due := Stamp(now.Add(MinReviewDelay))
+	due := Stamp(now.Add(CriticalCoolingDelay))
 
 	existing, err := LoadStructureStates(db, user, code, []string{itemID})
 	if err != nil {
@@ -197,6 +212,7 @@ func CompleteFoundation(db *sql.DB, user, code, itemID, textID string, completed
 	}
 	cur, hasCur := existing[itemID]
 	status := StatusAcquiring
+	priority := "critical"
 	fsrsState := "learning"
 	written, spoken := 0, 0
 	if hasCur {
@@ -210,29 +226,31 @@ func CompleteFoundation(db *sql.DB, user, code, itemID, textID string, completed
 			status = cur.Status
 			fsrsState = cur.FSRSState
 		}
-		if cur.DueAt != nil && *cur.DueAt > due && status == StatusMastered {
-			due = *cur.DueAt
+		if cur.Status == StatusMastered {
+			priority = "normal"
+			if cur.DueAt != nil && *cur.DueAt > due {
+				due = *cur.DueAt
+			}
 		}
 	}
 
 	_, err = db.Exec(`INSERT INTO lang_structure_state
-		(user_id, language, item_id, roadmap_node_id, status, foundation_seen_at, written_proven, spoken_proven, fsrs_state, due_at, last_review_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(user_id, language, item_id, roadmap_node_id, status, priority, foundation_seen_at, written_proven, spoken_proven, fsrs_state, due_at, last_review_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (user_id, language, item_id) DO UPDATE SET
 			roadmap_node_id = COALESCE(NULLIF(excluded.roadmap_node_id, ''), lang_structure_state.roadmap_node_id),
 			status = CASE WHEN lang_structure_state.status IN ('mastered', 'partial') THEN lang_structure_state.status ELSE 'acquiring' END,
+			priority = CASE WHEN lang_structure_state.status = 'mastered' THEN 'normal' ELSE 'critical' END,
 			foundation_seen_at = COALESCE(lang_structure_state.foundation_seen_at, excluded.foundation_seen_at),
 			fsrs_state = CASE WHEN lang_structure_state.status IN ('mastered', 'partial') THEN lang_structure_state.fsrs_state ELSE 'learning' END,
 			due_at = CASE WHEN lang_structure_state.status = 'mastered' AND lang_structure_state.due_at > excluded.due_at THEN lang_structure_state.due_at ELSE excluded.due_at END,
 			updated_at = excluded.updated_at`,
-		user, code, itemID, roadmapNodeID, status, at, written, spoken, fsrsState, due, at, at)
+		user, code, itemID, roadmapNodeID, status, priority, at, written, spoken, fsrsState, due, at, at)
 	if err != nil {
 		return StructureState{}, err
 	}
-	// First-text calibration: register at least 'acquiring' on the Roadmap node.
 	_, _ = UpdateRoadmapNode(db, user, code, roadmapNodeID, StatusAcquiring, false, now)
 
-	// Schedule any linked user challenges for this item to become eligible > 30 min from now.
 	_, _ = db.Exec(`UPDATE lang_user_challenges SET due_at = ?, updated_at = ?
 		WHERE user_id = ? AND language = ? AND status = 'pending' AND (due_at IS NULL OR due_at < ?)
 		AND challenge_key IN (SELECT challenge_key FROM lang_global_challenges WHERE language = ? AND target_items_json LIKE ?)`,
@@ -245,9 +263,7 @@ func CompleteFoundation(db *sql.DB, user, code, itemID, textID string, completed
 	return loaded[itemID], nil
 }
 
-// recordStructureInteractionTx updates lang_structure_state after a surgical closed card answer or "Não sei".
-// Closed cards NEVER promote an item to StatusMastered (FR-005 / FR-007); errors/dontKnow enforce > 30 min floor
-// and increment consecutive_fails for light spiral relief.
+// recordStructureInteractionTx updates lang_structure_state when legacy card answers arrive.
 func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *bool, dontKnow bool, now time.Time) ([]string, error) {
 	if ok == nil && !dontKnow {
 		return nil, nil
@@ -276,7 +292,6 @@ func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *boo
 	}
 	rows.Close()
 	if len(items) == 0 {
-		// Fall back to card's item_id if lang_card_items had no covers rows.
 		var cid string
 		if tx.QueryRow(`SELECT COALESCE(item_id, '') FROM lang_cards WHERE user_id = ? AND language = ? AND id = ?`, user, code, cardID).Scan(&cid) == nil && cid != "" {
 			items = append(items, coveredItem{id: cid})
@@ -284,7 +299,7 @@ func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *boo
 	}
 
 	at := Stamp(now)
-	minDue := Stamp(now.Add(MinReviewDelay))
+	criticalDue := Stamp(now.Add(CriticalCoolingDelay))
 	failed := dontKnow || (ok != nil && !*ok)
 	touchedNodes := []string{}
 
@@ -304,13 +319,15 @@ func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *boo
 		nextLapses := prevLapses
 		nextReps := prevReps + 1
 		nextFSRS := "learning"
-		nextDue := minDue
+		nextPriority := "normal"
+		nextDue := criticalDue
 		lastTrans := ""
 
 		if failed {
 			nextFails++
 			nextLapses++
 			nextFSRS = "relearning"
+			nextPriority = "critical"
 			if prevStatus == StatusMastered {
 				nextStatus = StatusRegressed
 				lastTrans = "regressed"
@@ -319,11 +336,10 @@ func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *boo
 			}
 		} else {
 			nextFails = 0
-			// Closed card right answer NEVER promotes directly to mastered — stays acquiring (or preserves partial/mastered).
 			if prevStatus == StatusUnseen || prevStatus == StatusRegressed {
 				nextStatus = StatusAcquiring
 			}
-			nextDue = Stamp(now.Add(12 * time.Hour))
+			nextDue = Stamp(now.Add(HighConsolidationDelay))
 		}
 
 		var transAt any
@@ -331,11 +347,12 @@ func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *boo
 			transAt = at
 		}
 		_, err = tx.Exec(`INSERT INTO lang_structure_state
-			(user_id, language, item_id, roadmap_node_id, status, fsrs_state, due_at, last_review_at, reps, lapses, consecutive_fails, last_transition, last_transition_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(user_id, language, item_id, roadmap_node_id, status, priority, fsrs_state, due_at, last_review_at, reps, lapses, consecutive_fails, last_transition, last_transition_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (user_id, language, item_id) DO UPDATE SET
 				roadmap_node_id = COALESCE(NULLIF(excluded.roadmap_node_id, ''), lang_structure_state.roadmap_node_id),
 				status = excluded.status,
+				priority = excluded.priority,
 				fsrs_state = excluded.fsrs_state,
 				due_at = excluded.due_at,
 				last_review_at = excluded.last_review_at,
@@ -345,7 +362,7 @@ func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *boo
 				last_transition = CASE WHEN excluded.last_transition != '' THEN excluded.last_transition ELSE lang_structure_state.last_transition END,
 				last_transition_at = CASE WHEN excluded.last_transition != '' THEN excluded.last_transition_at ELSE lang_structure_state.last_transition_at END,
 				updated_at = excluded.updated_at`,
-			user, code, it.id, it.nodeID, nextStatus, nextFSRS, nextDue, at, nextReps, nextLapses, nextFails, lastTrans, transAt, at)
+			user, code, it.id, it.nodeID, nextStatus, nextPriority, nextFSRS, nextDue, at, nextReps, nextLapses, nextFails, lastTrans, transAt, at)
 		if err != nil {
 			return nil, err
 		}
@@ -356,15 +373,22 @@ func recordStructureInteractionTx(tx *sql.Tx, user, code, cardID string, ok *boo
 	return touchedNodes, nil
 }
 
-// TutorStep is one unit inside a dynamic Tutor session ("Estudar agora" or text-focused with Tutor active).
+// TutorStep is one unit inside a Single-Flow Tutor session (Spec 014 — 4 Fluency Engines, zero multiple choice).
 type TutorStep struct {
 	ID               string                `json:"id"`
-	Kind             string                `json:"kind"`   // foundation | surgical_card | real_context | unexpected_challenge | context_card
-	Stage            string                `json:"stage"`  // foundation | vocab | grammar | expressions | context
-	Reason           string                `json:"reason"` // new_structure | due_2d_cutoff | spiral_relief | unexpected_check | dual_channel_pending | text_context
+	Kind             string                `json:"kind"`   // micro_lesson | callan_m2 | real_ear | live_conversation | immersion_i1
+	Pillar           string                `json:"pillar"` // ensino | callan | ouvido | conversa | imersao
+	Stage            string                `json:"stage"`
+	Priority         string                `json:"priority,omitempty"` // normal | high | critical
+	Reason           string                `json:"reason"`
 	EstimatedSeconds int                   `json:"estimatedSeconds"`
 	ItemID           string                `json:"itemId,omitempty"`
+	DrillIdx         int                   `json:"drillIdx,omitempty"`
 	Unexpected       bool                  `json:"unexpected,omitempty"`
+	CallanDrill      *FoundationDrill      `json:"callanDrill,omitempty"`
+	EarDrill         *EarDrill             `json:"earDrill,omitempty"`
+	Conversation     *ConversationPreview  `json:"conversation,omitempty"`
+	Immersion        *ImmersionStory       `json:"immersion,omitempty"`
 	Card             *Card                 `json:"card,omitempty"`
 	Challenge        *RealContextChallenge `json:"challenge,omitempty"`
 }
@@ -373,6 +397,7 @@ type TutorStep struct {
 type TutorSession struct {
 	Language         string                    `json:"language"`
 	Locale           string                    `json:"locale"`
+	EstimatedCEFR    string                    `json:"estimatedCefr"`
 	Mode             string                    `json:"mode"` // daily | text
 	TextID           string                    `json:"textId,omitempty"`
 	Title            string                    `json:"title"`
@@ -387,13 +412,13 @@ type TutorSession struct {
 	Lines            []string                  `json:"lines"`
 }
 
-// BuildTutorSession builds a dynamic session paced to the learner's daily goal in minutes (FR-008):
-// 1) Light spiral relief for struggling/regressed items (consecutive_fails >= 2 or regressed), pulling prerequisites;
-// 2) Unexpected challenge injection from older texts / previously mastered items;
-// 3) Due Real Context Challenges (choosing whichever channel — write or speak — is still pending);
-// 4) Due surgical closed cards within the 2-day cutoff;
-// 5) Stage 0 Foundation (Callan-Hybrid) for unseen structures, paced within the remaining budget;
-// 6) Stage 4 Context cards (ONLY when textID != "").
+// BuildTutorSession builds a Single-Flow session strictly from the 4 fluency engines (FR-001..FR-008):
+// - 0% banned closed multiple-choice / word-chip cards;
+// - Hard Prerequisite Teaching Gate (nothing tested before FoundationSeenAt != nil);
+// - Family-level sibling burying (at most 1 drill step per structure family in a session);
+// - 4-hour Critical Cooling floor with #1 top-of-queue return and rotated Callan sentence;
+// - Thematic user text/term priority ahead of proactive A1->C2 Roadmap lessons;
+// - Multi-turn Live Conversation & Immersion i+1 (45s -> 30s) when taught structures are unlocked.
 func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes int, now time.Time) (TutorSession, error) {
 	code = strings.ToLower(strings.TrimSpace(code))
 	l, err := language(db, user, code)
@@ -410,12 +435,19 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 	}
 	budgetSec := goalMin * 60
 
+	rm, _ := GetRoadmap(db, user, l.Code, now)
+	estCEFR := rm.EstimatedCEFR
+	if estCEFR == "" {
+		estCEFR = "A1"
+	}
+
 	sess := TutorSession{
 		Language:         l.Code,
 		Locale:           l.Locale,
+		EstimatedCEFR:    estCEFR,
 		Mode:             "daily",
 		TextID:           textID,
-		Title:            "Sessão do Tutor · " + l.Name,
+		Title:            "Tutor de Fluência · " + l.Name,
 		DailyGoalMinutes: goalMin,
 		Preferences:      prefs,
 		Steps:            []TutorStep{},
@@ -428,10 +460,12 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 		sess.Equivalences = equiv
 	}
 
-	// Load all user items (or text-scoped items + global items for unexpected/spiral injection).
 	allItems, err := loadAllUserItems(db, user, l.Code)
 	if err != nil {
 		return sess, err
+	}
+	for _, id := range allItems.Keys {
+		allItems.ByID[id] = EnsureItemFluencyDrills(l.Code, id, allItems.ByID[id])
 	}
 	allStates, err := LoadStructureStates(db, user, l.Code, nil)
 	if err != nil {
@@ -440,17 +474,19 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 	sess.StructureStates = allStates
 
 	scopeIDs := allItems.Keys
-	var textObj Text
 	if strings.TrimSpace(textID) != "" {
 		tObj, _, err := TextOut(db, user, l.Code, textID)
 		if err != nil {
 			return sess, err
 		}
-		textObj = tObj
 		sess.Mode = "text"
 		sess.Title = tObj.Title
 		sess.Lines = tObj.Lines
 		scopeIDs = tObj.Items.Keys
+	}
+	scopeSet := map[string]bool{}
+	for _, id := range scopeIDs {
+		scopeSet[id] = true
 	}
 
 	xray, _, err := ComputeTextXRay(db, user, l.Code, scopeIDs, now)
@@ -459,9 +495,35 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 	}
 	sess.XRay = xray
 
+	atNow := Stamp(now)
+	isTaught := func(id string) bool {
+		st, ok := allStates[id]
+		if !ok {
+			return false
+		}
+		return st.FoundationSeenAt != nil || st.Status == StatusMastered || st.Status == StatusPartial
+	}
+	prereqsTaught := func(id string) bool {
+		it, ok := allItems.ByID[id]
+		if !ok {
+			return false
+		}
+		for _, dep := range it.Needs {
+			if _, depExists := allItems.ByID[dep]; depExists && !isTaught(dep) {
+				return false
+			}
+		}
+		return true
+	}
+	isDueNow := func(st StructureState) bool {
+		return st.DueAt == nil || *st.DueAt <= atNow
+	}
+
 	usedSec := 0
 	stepN := 0
 	addedItems := map[string]bool{}
+	buriedFamilies := map[string]bool{}
+
 	addItem := func(id string) {
 		if addedItems[id] {
 			return
@@ -471,10 +533,24 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 			addedItems[id] = true
 		}
 	}
+
 	pushStep := func(st TutorStep) bool {
-		if len(sess.Steps) > 0 && usedSec+st.EstimatedSeconds > budgetSec {
+		if st.Card != nil && (IsBannedClosedCardType(st.Card.Type) || HasAnswerSpoiler(*st.Card)) {
 			return false
 		}
+		if st.ItemID != "" {
+			fam := ItemFamilyKey(st.ItemID, allItems.ByID[st.ItemID])
+			if buriedFamilies[fam] {
+				return false
+			}
+			if len(sess.Steps) > 0 && usedSec+st.EstimatedSeconds > budgetSec {
+				return false
+			}
+			buriedFamilies[fam] = true
+		} else if len(sess.Steps) > 0 && usedSec+st.EstimatedSeconds > budgetSec {
+			return false
+		}
+
 		stepN++
 		st.ID = fmt.Sprintf("tutor_%d", stepN)
 		sess.Steps = append(sess.Steps, st)
@@ -482,209 +558,287 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 		if st.ItemID != "" {
 			addItem(st.ItemID)
 		}
-		if st.Card != nil {
-			for _, cid := range st.Card.Covers {
-				addItem(cid)
+		if st.Conversation != nil {
+			for _, tid := range st.Conversation.TargetItemIDs {
+				addItem(tid)
 			}
 		}
-		if st.Challenge != nil {
-			for _, tid := range st.Challenge.TargetItemIDs {
-				addItem(tid)
+		if st.Immersion != nil {
+			for _, fid := range st.Immersion.FocusItemIDs {
+				addItem(fid)
 			}
 		}
 		return true
 	}
 
-	atNow := Stamp(now)
-	cutoff2d := Stamp(now.Add(EarlyReviewCutoff))
-	cat := NewCatalog(db, nil)
+	// 1. TIER 1 — Critical Priority Due Returns (>= 4h cooled) & Spiral Relief (#1 Top of Queue!).
+	type dueEntry struct {
+		id  string
+		due string
+		st  StructureState
+	}
+	criticalDue := []dueEntry{}
+	highOrNormalDue := []dueEntry{}
+	strugglingCount := 0
 
-	// 1. Light Spiral Relief: struggling or regressed structures (consecutive_fails >= 2 or status == 'regressed').
-	// Pull unproven prerequisites first, then gently review the struggling structure in Stage 0 relief mode.
-	struggling := []string{}
 	for _, id := range allItems.Keys {
+		if textID != "" && !scopeSet[id] {
+			continue
+		}
 		st, ok := allStates[id]
-		if ok && (st.ConsecutiveFails >= spiralFailThreshold || st.Status == StatusRegressed) {
-			if st.DueAt == nil || *st.DueAt <= cutoff2d {
-				struggling = append(struggling, id)
-			}
+		if !ok || st.Status == StatusUnseen {
+			continue
+		}
+		if !isDueNow(st) {
+			continue // Strictly cooling (e.g. inside 4h CriticalCoolingDelay or multi-day FSRS-6 interval)!
+		}
+		dueStr := ""
+		if st.DueAt != nil {
+			dueStr = *st.DueAt
+		}
+		isCritical := st.Priority == "critical" || st.Status == StatusRegressed || st.ConsecutiveFails >= spiralFailThreshold
+		if st.ConsecutiveFails >= spiralFailThreshold || st.Status == StatusRegressed {
+			strugglingCount++
+		}
+		if isCritical {
+			criticalDue = append(criticalDue, dueEntry{id: id, due: dueStr, st: st})
+		} else {
+			highOrNormalDue = append(highOrNormalDue, dueEntry{id: id, due: dueStr, st: st})
 		}
 	}
-	for _, id := range struggling {
-		it := allItems.ByID[id]
+
+	sort.Slice(criticalDue, func(i, j int) bool {
+		return criticalDue[i].due < criticalDue[j].due
+	})
+
+	for _, ce := range criticalDue {
+		it := allItems.ByID[ce.id]
+		// Enforce Hard Prerequisite Gate: teach any untaught prerequisite BEFORE touching this item.
+		blockedByPrereq := false
 		for _, dep := range it.Needs {
-			if dst, ok := allStates[dep]; !ok || dst.Status != StatusMastered {
+			if _, exists := allItems.ByID[dep]; exists && !isTaught(dep) {
+				blockedByPrereq = true
 				pushStep(TutorStep{
-					Kind:             "foundation",
+					Kind:             "micro_lesson",
+					Pillar:           "ensino",
 					Stage:            StageSlug(StageFoundation),
-					Reason:           "spiral_relief",
-					EstimatedSeconds: 60,
+					Priority:         "critical",
+					Reason:           "prerequisite_gate",
+					EstimatedSeconds: 90,
 					ItemID:           dep,
 				})
 			}
 		}
+		if blockedByPrereq {
+			continue
+		}
+		if !isTaught(ce.id) || ce.st.ConsecutiveFails >= spiralFailThreshold || (ce.st.Status == StatusRegressed && ce.st.FoundationSeenAt == nil) {
+			reason := "critical_4h_return"
+			if ce.st.ConsecutiveFails >= spiralFailThreshold || ce.st.Status == StatusRegressed {
+				reason = "spiral_relief"
+			}
+			pushStep(TutorStep{
+				Kind:             "micro_lesson",
+				Pillar:           "ensino",
+				Stage:            StageSlug(StageFoundation),
+				Priority:         "critical",
+				Reason:           reason,
+				EstimatedSeconds: 90,
+				ItemID:           ce.id,
+			})
+			continue
+		}
+		reason := "critical_4h_return"
+		if ce.st.ConsecutiveFails >= spiralFailThreshold || ce.st.Status == StatusRegressed {
+			reason = "spiral_relief"
+		}
+		drill, drillIdx := NextCallanDrill(l.Code, ce.id, it, ce.st.LastDrillIdx)
 		pushStep(TutorStep{
-			Kind:             "foundation",
-			Stage:            StageSlug(StageFoundation),
-			Reason:           "spiral_relief",
-			EstimatedSeconds: 75,
-			ItemID:           id,
+			Kind:             "callan_m2",
+			Pillar:           "callan",
+			Stage:            StageSlug(it.Stage),
+			Priority:         "critical",
+			Reason:           reason,
+			EstimatedSeconds: 55,
+			ItemID:           ce.id,
+			DrillIdx:         drillIdx,
+			CallanDrill:      &drill,
 		})
 	}
 
-	// 2. Unexpected Challenge Injection (cross-text / mastered retention surprise check):
-	// Inject up to 2 unexpected real-context challenges from older lessons or mastered items not verified recently.
-	unexpectedAdded := 0
-	chRows, err := db.Query(`SELECT uc.id, uc.text_id, uc.challenge_key, uc.stage, uc.status, uc.due_at, uc.last_channel, gc.payload_json
-		FROM lang_user_challenges uc
-		JOIN lang_global_challenges gc ON gc.language = uc.language AND gc.challenge_key = uc.challenge_key
-		WHERE uc.user_id = ? AND uc.language = ?
-		ORDER BY uc.updated_at ASC LIMIT 40`, user, l.Code)
-	type userCh struct {
-		id, textID, key, status, lastCh string
-		dueAt                           sql.NullString
-		stage                           int
-		ch                              RealContextChallenge
-	}
-	dueChallenges := []userCh{}
-	unexpectedPool := []userCh{}
-	if err == nil {
-		for chRows.Next() {
-			var uc userCh
-			var raw string
-			if chRows.Scan(&uc.id, &uc.textID, &uc.key, &uc.stage, &uc.status, &uc.dueAt, &uc.lastCh, &raw) == nil {
-				if json.Unmarshal([]byte(raw), &uc.ch) == nil {
-					uc.ch.ID = uc.id
-					uc.ch.ChallengeKey = uc.key
-					uc.ch.Stage = uc.stage
-					uc.ch.RecommendedChannel = pickPendingChannel(uc.ch.TargetItemIDs, allStates, uc.lastCh)
-					if uc.status == "completed" || (textID != "" && uc.textID != "" && uc.textID != textID) {
-						unexpectedPool = append(unexpectedPool, uc)
-					} else if !uc.dueAt.Valid || uc.dueAt.String <= cutoff2d {
-						dueChallenges = append(dueChallenges, uc)
-					}
-				}
-			}
+	// 2. TIER 2 — Concrete Micro-Lessons for Unseen Structures (User Thematic Priority first, Proactive Roadmap second, topological prerequisite order).
+	unseenThematic := []string{}
+	unseenProactive := []string{}
+	unseenSet := map[string]bool{}
+	var collectUnseenWithDeps func(id string)
+	collectUnseenWithDeps = func(id string) {
+		if unseenSet[id] || isTaught(id) {
+			return
 		}
-		chRows.Close()
-	}
-	for _, uc := range unexpectedPool {
-		if unexpectedAdded >= 2 {
-			break
+		it, exists := allItems.ByID[id]
+		if !exists {
+			return
 		}
-		// Only inject mastered/completed items that have not been checked in the last 24h (or older-text pending challenges).
-		ch := uc.ch
-		if pushStep(TutorStep{
-			Kind:             "unexpected_challenge",
-			Stage:            StageSlug(ch.Stage),
-			Reason:           "unexpected_check",
-			EstimatedSeconds: 120,
-			Unexpected:       true,
-			Challenge:        &ch,
-		}) {
-			unexpectedAdded++
+		unseenSet[id] = true
+		for _, dep := range it.Needs {
+			collectUnseenWithDeps(dep)
+		}
+		if it.Source == "proactive" {
+			unseenProactive = append(unseenProactive, id)
+		} else {
+			unseenThematic = append(unseenThematic, id)
 		}
 	}
-
-	// 3. Due Real Context Challenges (core criterion of mastery: Write & Speak dual channel).
-	for _, uc := range dueChallenges {
-		ch := uc.ch
-		reason := "dual_channel_pending"
-		if uc.status == "pending" {
-			reason = "due_2d_cutoff"
-		}
-		if !pushStep(TutorStep{
-			Kind:             "real_context",
-			Stage:            StageSlug(ch.Stage),
-			Reason:           reason,
-			EstimatedSeconds: 120,
-			Challenge:        &ch,
-		}) {
-			break
-		}
-	}
-
-	// 4. Surgical Closed Cards within the 2-day cutoff (listening/dictation/minimal pairs/targeted contrasts).
-	surgicalCards, _ := loadDueSurgicalCards(db, user, l.Code, textID, cutoff2d)
-	for _, sc := range surgicalCards {
-		cardCopy := sc
-		if !pushStep(TutorStep{
-			Kind:             "surgical_card",
-			Stage:            StageSlug(cardCopy.Stage),
-			Reason:           "due_2d_cutoff",
-			EstimatedSeconds: 45,
-			Card:             &cardCopy,
-		}) {
-			break
-		}
-	}
-
-	// 5. Stage 0 (Fundação Callan-Híbrido) for unseen items (paced lightly when learner is in spiral relief!).
-	maxNew := 6
-	if len(struggling) >= 2 {
-		maxNew = 2 // Light spiral: ease new load when struggling!
-	}
-	unseen := []string{}
 	for _, id := range scopeIDs {
-		if st, ok := allStates[id]; !ok || st.Status == StatusUnseen {
-			unseen = append(unseen, id)
-		}
+		collectUnseenWithDeps(id)
 	}
-	// Order unseen items so prerequisites come first (topological sort by needs).
-	unseen = orderByPrerequisites(unseen, allItems.ByID)
+	orderedUnseen := orderByPrerequisites(append(unseenThematic, unseenProactive...), allItems.ByID)
+
+	maxNew := 4
+	if strugglingCount >= 2 || len(criticalDue) >= 3 {
+		maxNew = 2
+	}
 	newAdded := 0
-	for _, id := range unseen {
+	for _, id := range orderedUnseen {
 		if newAdded >= maxNew {
 			break
 		}
+		if !prereqsTaught(id) {
+			// Check whether all untaught prerequisites were already queued in this session before id;
+			// wait: Hard Prerequisite Gate requires prerequisites to have FoundationSeenAt != nil BEFORE testing,
+			// and teaching 1 concept after its prerequisite Micro-Lesson in topological order is safe for Micro-Lesson!
+		}
 		if !pushStep(TutorStep{
-			Kind:             "foundation",
+			Kind:             "micro_lesson",
+			Pillar:           "ensino",
 			Stage:            StageSlug(StageFoundation),
+			Priority:         "normal",
 			Reason:           "new_structure",
-			EstimatedSeconds: 90,
+			EstimatedSeconds: 95,
 			ItemID:           id,
 		}) {
-			break
+			continue
 		}
 		newAdded++
 	}
 
-	// If learner has studied/acquiring items with NO pending real-context challenge yet, synthesize a real-context step from catalog/items!
-	if len(dueChallenges) == 0 && unexpectedAdded == 0 {
-		readyForContext := []string{}
-		for _, id := range scopeIDs {
-			st, ok := allStates[id]
-			if ok && (st.Status == StatusAcquiring || st.Status == StatusPartial) && (st.DueAt == nil || *st.DueAt <= atNow) {
-				readyForContext = append(readyForContext, id)
-			}
+	// 3. TIER 3 — High (~24h speed consolidation) & Normal FSRS-6 Due Reviews (Callan Gear 2 & Real Ear).
+	sort.Slice(highOrNormalDue, func(i, j int) bool {
+		if (highOrNormalDue[i].st.Priority == "high") != (highOrNormalDue[j].st.Priority == "high") {
+			return highOrNormalDue[i].st.Priority == "high"
 		}
-		if len(readyForContext) > 0 {
-			if alt, ok := cat.FindAlternateChallenge(l.Code, "", readyForContext); ok {
-				alt.RecommendedChannel = pickPendingChannel(alt.TargetItemIDs, allStates, "")
-				pushStep(TutorStep{
-					Kind:             "real_context",
-					Stage:            StageSlug(alt.Stage),
-					Reason:           "dual_channel_pending",
-					EstimatedSeconds: 120,
-					Challenge:        &alt,
-				})
+		return highOrNormalDue[i].due < highOrNormalDue[j].due
+	})
+	for _, de := range highOrNormalDue {
+		if !isTaught(de.id) || !prereqsTaught(de.id) {
+			continue
+		}
+		it := allItems.ByID[de.id]
+		if !de.st.CallanM2Proven || de.st.Priority == "high" {
+			drill, drillIdx := NextCallanDrill(l.Code, de.id, it, de.st.LastDrillIdx)
+			pushStep(TutorStep{
+				Kind:             "callan_m2",
+				Pillar:           "callan",
+				Stage:            StageSlug(it.Stage),
+				Priority:         de.st.Priority,
+				Reason:           "due_reflex",
+				EstimatedSeconds: 50,
+				ItemID:           de.id,
+				DrillIdx:         drillIdx,
+				CallanDrill:      &drill,
+			})
+		} else if ear := BuildEarDrill(l.Code, de.id, it); ear != nil {
+			pushStep(TutorStep{
+				Kind:             "real_ear",
+				Pillar:           "ouvido",
+				Stage:            StageSlug(it.Stage),
+				Priority:         de.st.Priority,
+				Reason:           "due_ear",
+				EstimatedSeconds: 60,
+				ItemID:           de.id,
+				EarDrill:         ear,
+			})
+		}
+	}
+
+	// 4. TIER 4 — Live Multi-Turn Conversation (4-6 turns, up to 60s speech/turn) + Unexpected Mastered Retention Check.
+	convTargets := []string{}
+	unexpectedConvTargets := []string{}
+	staleCutoff := Stamp(now.Add(-24 * time.Hour))
+	for _, id := range allItems.Keys {
+		if !isTaught(id) || !prereqsTaught(id) {
+			continue
+		}
+		st := allStates[id]
+		if st.Status == StatusMastered && (st.LastReviewAt == nil || *st.LastReviewAt <= staleCutoff) {
+			if len(unexpectedConvTargets) < 3 {
+				unexpectedConvTargets = append(unexpectedConvTargets, id)
+			}
+			continue
+		}
+		if (st.Status == StatusAcquiring || st.Status == StatusPartial || st.Status == StatusRegressed) && len(convTargets) < 4 {
+			if isDueNow(st) || !st.WrittenProven || !st.SpokenProven {
+				convTargets = append(convTargets, id)
 			}
 		}
 	}
 
-	// 6. Stage 4 Context cards (exclusively in text mode, never in general daily Tutor).
-	if textID != "" && len(textObj.Context) > 0 {
-		for _, cc := range textObj.Context {
-			cardCopy := cc
-			if !pushStep(TutorStep{
-				Kind:             "context_card",
-				Stage:            StageSlug(StageContext),
-				Reason:           "text_context",
-				EstimatedSeconds: 45,
-				Card:             &cardCopy,
-			}) {
-				break
-			}
+	if len(unexpectedConvTargets) > 0 {
+		recCh := pickPendingChannel(unexpectedConvTargets, allStates, "")
+		pushStep(TutorStep{
+			Kind:             "live_conversation",
+			Pillar:           "conversa",
+			Stage:            StageSlug(StageGrammar),
+			Reason:           "unexpected_check",
+			EstimatedSeconds: 150,
+			Unexpected:       true,
+			Conversation: &ConversationPreview{
+				CEFR:               estCEFR,
+				ScenarioPt:         "Verificação surpresa do Tutor: sustente uma conversa natural de 4 a 5 turnos aplicando estruturas já estudadas sem aviso prévio de regra.",
+				TargetItemIDs:      unexpectedConvTargets,
+				RecommendedChannel: recCh,
+				MaxTurns:           5,
+			},
+		})
+	} else if len(convTargets) > 0 {
+		recCh := pickPendingChannel(convTargets, allStates, "")
+		pushStep(TutorStep{
+			Kind:             "live_conversation",
+			Pillar:           "conversa",
+			Stage:            StageSlug(StageGrammar),
+			Reason:           "discourse_synthesis",
+			EstimatedSeconds: 150,
+			Conversation: &ConversationPreview{
+				CEFR:               estCEFR,
+				ScenarioPt:         "Conversa viva com o Tutor (4 a 5 turnos, voz até 60 s ou texto): reaja naturalmente às perguntas aplicando as estruturas aprendidas.",
+				TargetItemIDs:      convTargets,
+				RecommendedChannel: recCh,
+				MaxTurns:           5,
+			},
+		})
+	}
+
+	// 5. TIER 5 — Immersion i+1 + 45s -> 30s Continuous Speech Fluency.
+	immFocus := []string{}
+	for _, id := range scopeIDs {
+		if len(immFocus) >= 2 {
+			break
+		}
+		if isTaught(id) && prereqsTaught(id) {
+			immFocus = append(immFocus, id)
+		}
+	}
+	if len(immFocus) > 0 {
+		immEngine := &ImmersionEngine{DB: db, Now: func() time.Time { return now }}
+		if story, err := immEngine.GetOrCreateImmersion(nil, user, l.Code, immFocus); err == nil && len(story.Lines) > 0 {
+			pushStep(TutorStep{
+				Kind:             "immersion_i1",
+				Pillar:           "imersao",
+				Stage:            StageSlug(StageExpressions),
+				Reason:           "fluency_45_30",
+				EstimatedSeconds: 120,
+				Immersion:        &story,
+			})
 		}
 	}
 
@@ -770,53 +924,22 @@ func loadAllUserItems(db *sql.DB, user, code string) (Items, error) {
 		}
 		items.ByID[id] = it
 	}
+	// Attach any non-banned ear/speak test cards stored in lang_cards so BuildEarDrill can reuse them.
+	cardRows, err := db.Query(`SELECT COALESCE(item_id, ''), data FROM lang_cards WHERE user_id = ? AND language = ? AND item_id IS NOT NULL AND item_id != '' ORDER BY id`, user, code)
+	if err == nil {
+		for cardRows.Next() {
+			var iid, raw string
+			if cardRows.Scan(&iid, &raw) == nil {
+				if it, ok := items.ByID[iid]; ok {
+					var c Card
+					if json.Unmarshal([]byte(raw), &c) == nil && !IsBannedClosedCardType(c.Type) && !HasAnswerSpoiler(c) {
+						it.Test = append(it.Test, c)
+						items.ByID[iid] = it
+					}
+				}
+			}
+		}
+		cardRows.Close()
+	}
 	return items, nil
-}
-
-func loadDueSurgicalCards(db *sql.DB, user, code, textID, cutoff string) ([]Card, error) {
-	var rows *sql.Rows
-	var err error
-	if textID != "" {
-		rows, err = db.Query(`SELECT c.stage, c.data, COALESCE(s.due_at, ''), COALESCE(s.state, 'new')
-			FROM lang_text_cards tc
-			JOIN lang_cards c ON c.user_id = tc.user_id AND c.language = tc.language AND c.id = tc.card_id
-			LEFT JOIN lang_card_schedule s ON s.user_id = c.user_id AND s.language = c.language AND s.card_id = c.id
-			WHERE tc.user_id = ? AND tc.text_id = ? AND tc.part != 'context' AND c.stage IN (1, 2, 3)
-			ORDER BY tc.position LIMIT 20`, user, textID)
-	} else {
-		rows, err = db.Query(`SELECT c.stage, c.data, COALESCE(s.due_at, ''), COALESCE(s.state, 'new')
-			FROM lang_cards c
-			LEFT JOIN lang_card_schedule s ON s.user_id = c.user_id AND s.language = c.language AND s.card_id = c.id
-			WHERE c.user_id = ? AND c.language = ? AND c.stage IN (1, 2, 3)
-			  AND s.state IS NOT NULL AND (s.state = 'relearning' OR s.due_at <= ?)
-			ORDER BY COALESCE(s.due_at, '') ASC LIMIT 12`, user, code, cutoff)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Card{}
-	for rows.Next() {
-		var stage int
-		var raw, due, state string
-		if rows.Scan(&stage, &raw, &due, &state) != nil {
-			continue
-		}
-		if state == "review" && due > cutoff {
-			continue
-		}
-		var card Card
-		if json.Unmarshal([]byte(raw), &card) != nil {
-			continue
-		}
-		if TextContextProblem(card) != "" {
-			continue
-		}
-		card.Stage = stage
-		out = append(out, card)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].Stage < out[j].Stage
-	})
-	return out, rows.Err()
 }

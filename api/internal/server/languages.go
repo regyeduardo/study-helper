@@ -76,12 +76,21 @@ func (srv *Server) startLanguages() {
 				return
 			}
 			stage := "langs_generate"
-			if op == "terms" {
+			switch op {
+			case "terms":
 				stage = "langs_terms"
-			} else if op == "speech_assess" {
+			case "speech_assess":
 				stage = "langs_speech"
-			} else if op == "context_assess" {
+			case "context_assess":
 				stage = "langs_context_assess"
+			case "proactive_node":
+				stage = "langs_proactive_node"
+			case "conversation_turn":
+				stage = "langs_conversation"
+			case "conversation_eval":
+				stage = "langs_conversation_eval"
+			case "immersion":
+				stage = "langs_immersion"
 			}
 			status := "ok"
 			errCode, errMsg := "", ""
@@ -147,13 +156,28 @@ func (srv *Server) startLanguages() {
 		HTTP:        httpClient,
 		Now:         srv.cfg.Now,
 	}
+	models := append([]ai.Model{first}, ai.Ladder("idiomas-gerar")...)
 	srv.contextAssessor = &langs.ContextAssessor{
 		DB:      srv.db,
 		AI:      writer,
-		Models:  append([]ai.Model{first}, ai.Ladder("idiomas-gerar")...),
+		Models:  models,
 		Speech:  srv.assessor,
 		Catalog: langs.NewCatalog(srv.db, srv.cfg.Blobs),
 		Now:     srv.cfg.Now,
+	}
+	srv.conversationEngine = &langs.ConversationEngine{
+		DB:     srv.db,
+		AI:     writer,
+		Models: models,
+		Speech: srv.assessor,
+		Now:    srv.cfg.Now,
+	}
+	srv.immersionEngine = &langs.ImmersionEngine{
+		DB:     srv.db,
+		AI:     writer,
+		Models: models,
+		Speech: srv.assessor,
+		Now:    srv.cfg.Now,
 	}
 }
 
@@ -527,7 +551,7 @@ func (srv *Server) putTutorPreferences(w http.ResponseWriter, r *http.Request, s
 func (srv *Server) getTutorSession(w http.ResponseWriter, r *http.Request, s *Session) {
 	q := r.URL.Query()
 	minutes, _ := strconv.Atoi(q.Get("minutes"))
-	sess, err := langs.BuildTutorSession(srv.db, s.User.ID, r.PathValue("code"), strings.TrimSpace(q.Get("textId")), minutes, srv.cfg.Now())
+	sess, err := srv.generator.BuildProactiveTutorSession(r.Context(), s.User.ID, r.PathValue("code"), strings.TrimSpace(q.Get("textId")), minutes, srv.cfg.Now())
 	if err != nil {
 		languageFail(w, err)
 		return
@@ -605,4 +629,223 @@ func (srv *Server) getRoadmap(w http.ResponseWriter, r *http.Request, s *Session
 		return
 	}
 	writeJSON(w, http.StatusOK, view)
+}
+
+// --- Spec 014: 4 Fluency Engines (Callan Gear 2, Real Ear, Live Multi-Turn Conversation 60s, Immersion i+1 45s->30s) ---
+
+func (srv *Server) answerCallan(w http.ResponseWriter, r *http.Request, s *Session) {
+	var req langs.CallanAttemptRequest
+	var audio []byte
+	code := r.PathValue("code")
+
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(speech.MaxAudioBytes + (256 << 10)); err != nil {
+			fail(w, http.StatusRequestEntityTooLarge, "audio_too_long", nil)
+			return
+		}
+		if file, _, err := r.FormFile("audio"); err == nil {
+			defer file.Close()
+			raw, err := io.ReadAll(io.LimitReader(file, speech.MaxAudioBytes+1))
+			if err != nil {
+				fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+				return
+			}
+			audio = raw
+		}
+		req.ItemID = r.FormValue("itemId")
+		req.DrillIdx, _ = strconv.Atoi(r.FormValue("drillIdx"))
+		req.Channel = r.FormValue("channel")
+		if req.Channel == "" {
+			req.Channel = "speak"
+		}
+		req.Response = r.FormValue("response")
+		req.ReactionMs, _ = strconv.Atoi(r.FormValue("reactionMs"))
+		req.UsedHelp = r.FormValue("usedHelp") == "true" || r.FormValue("usedHelp") == "1"
+	} else {
+		var body struct {
+			langs.CallanAttemptRequest
+			Audio string `json:"audio"`
+		}
+		if !readJSONLimit(r, &body, 6<<20) {
+			fail(w, http.StatusBadRequest, "invalid_body", nil)
+			return
+		}
+		req = body.CallanAttemptRequest
+		if strings.TrimSpace(body.Audio) != "" {
+			decoded, err := base64.StdEncoding.DecodeString(body.Audio)
+			if err != nil {
+				fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+				return
+			}
+			audio = decoded
+		}
+	}
+
+	if len(audio) > 0 && strings.TrimSpace(req.Response) == "" {
+		tr, err := srv.assessor.TranscribeLong(langs.WithContextMeta(r.Context(), s.User.ID, "speech_assess"), s.User.ID, code, req.ItemID, audio, 15.0)
+		if err != nil {
+			languageFail(w, err)
+			return
+		}
+		req.Response = tr.Transcript
+		if req.Channel == "" {
+			req.Channel = "speak"
+		}
+	}
+
+	res, err := langs.RecordCallanAttempt(srv.db, s.User.ID, code, req, srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (srv *Server) answerEar(w http.ResponseWriter, r *http.Request, s *Session) {
+	var req langs.EarAttemptRequest
+	if !readJSON(r, &req) {
+		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	res, err := langs.RecordEarAttempt(srv.db, s.User.ID, r.PathValue("code"), req, srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (srv *Server) startConversation(w http.ResponseWriter, r *http.Request, s *Session) {
+	var body struct {
+		TargetItemIDs []string `json:"targetItemIds"`
+		Channel       string   `json:"channel"`
+	}
+	if r.ContentLength > 0 && !readJSON(r, &body) {
+		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	conv, err := srv.conversationEngine.StartConversation(r.Context(), s.User.ID, r.PathValue("code"), body.TargetItemIDs, body.Channel)
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, conv)
+}
+
+func (srv *Server) submitConversationTurn(w http.ResponseWriter, r *http.Request, s *Session) {
+	req := langs.ConversationTurnRequest{
+		UserID:         s.User.ID,
+		Language:       r.PathValue("code"),
+		ConversationID: r.PathValue("id"),
+	}
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(speech.MaxLongAudioBytes + (256 << 10)); err != nil {
+			fail(w, http.StatusRequestEntityTooLarge, "audio_too_long", nil)
+			return
+		}
+		if file, _, err := r.FormFile("audio"); err == nil {
+			defer file.Close()
+			audio, err := io.ReadAll(io.LimitReader(file, speech.MaxLongAudioBytes+1))
+			if err != nil {
+				fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+				return
+			}
+			req.Audio = audio
+		}
+		req.Channel = r.FormValue("channel")
+		if req.Channel == "" {
+			req.Channel = "speak"
+		}
+		req.Text = r.FormValue("text")
+		req.Finish = r.FormValue("finish") == "true" || r.FormValue("finish") == "1"
+	} else {
+		var body struct {
+			Channel string `json:"channel"`
+			Text    string `json:"text"`
+			Finish  bool   `json:"finish"`
+			Audio   string `json:"audio"`
+		}
+		if !readJSONLimit(r, &body, 6<<20) {
+			fail(w, http.StatusBadRequest, "invalid_body", nil)
+			return
+		}
+		req.Channel = body.Channel
+		req.Text = body.Text
+		req.Finish = body.Finish
+		if strings.TrimSpace(body.Audio) != "" {
+			decoded, err := base64.StdEncoding.DecodeString(body.Audio)
+			if err != nil {
+				fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+				return
+			}
+			req.Audio = decoded
+		}
+	}
+
+	conv, err := srv.conversationEngine.SubmitTurn(r.Context(), req)
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, conv)
+}
+
+func (srv *Server) assessImmersion(w http.ResponseWriter, r *http.Request, s *Session) {
+	req := langs.ImmersionAssessRequest{
+		UserID:   s.User.ID,
+		Language: r.PathValue("code"),
+	}
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(speech.MaxLongAudioBytes + (256 << 10)); err != nil {
+			fail(w, http.StatusRequestEntityTooLarge, "audio_too_long", nil)
+			return
+		}
+		if file, _, err := r.FormFile("audio"); err == nil {
+			defer file.Close()
+			audio, err := io.ReadAll(io.LimitReader(file, speech.MaxLongAudioBytes+1))
+			if err != nil {
+				fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+				return
+			}
+			req.Audio = audio
+		}
+		req.ImmersionKey = r.FormValue("immersionKey")
+		req.Round, _ = strconv.Atoi(r.FormValue("round"))
+		req.PreviousWPM, _ = strconv.Atoi(r.FormValue("previousWpm"))
+		req.Transcript = r.FormValue("transcript")
+	} else {
+		var body struct {
+			ImmersionKey string `json:"immersionKey"`
+			Round        int    `json:"round"`
+			PreviousWPM  int    `json:"previousWpm"`
+			Transcript   string `json:"transcript"`
+			Audio        string `json:"audio"`
+		}
+		if !readJSONLimit(r, &body, 6<<20) {
+			fail(w, http.StatusBadRequest, "invalid_body", nil)
+			return
+		}
+		req.ImmersionKey = body.ImmersionKey
+		req.Round = body.Round
+		req.PreviousWPM = body.PreviousWPM
+		req.Transcript = body.Transcript
+		if strings.TrimSpace(body.Audio) != "" {
+			decoded, err := base64.StdEncoding.DecodeString(body.Audio)
+			if err != nil {
+				fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+				return
+			}
+			req.Audio = decoded
+		}
+	}
+
+	res, err := srv.immersionEngine.AssessRound(r.Context(), req)
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }

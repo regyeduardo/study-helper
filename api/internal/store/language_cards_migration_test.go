@@ -23,6 +23,11 @@ func migrateUntil(t *testing.T, db *sql.DB, stop string) {
 		if name >= stop {
 			return
 		}
+		var done int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE name = ?`, name).Scan(&done)
+		if done > 0 {
+			continue
+		}
 		body, _ := migrations.Files.ReadFile(name)
 		if _, err := db.Exec(string(body)); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -73,9 +78,8 @@ func TestLanguageCardsMigration(t *testing.T) {
 	exec(`INSERT INTO lang_answers (user_id, text_id, card_id, stage, prompt_lang, ok, retry, created_at) VALUES ('u1', 't2', 'p1', 'practice', 'native', NULL, 0, ?)`, now)
 	exec(`INSERT INTO lang_knowledge (user_id, language, item_id, skill, status, interval_days, streak, due_at, last_ok, last_at) VALUES ('u1', 'en', 'give_up', 'recognize', 'learning', 1, 1, ?, 1, ?)`, now, now)
 
-	if err := Migrate(db); err != nil {
-		t.Fatal(err)
-	}
+	// Migrate up through 0012 to verify 0005's card transformation (migration 0013 intentionally resets legacy personal cards per Spec 014).
+	migrateUntil(t, db, "0013")
 
 	var gone int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'lang_knowledge'`).Scan(&gone)

@@ -28,6 +28,125 @@ export const MIN_REVIEW_DELAY_MS = 35 * 60 * 1000
 /** Spec 013 FR-003: 2-day early-review cutoff across texts (<= 48h enters immediate review; > 48h covered). */
 export const EARLY_CUTOFF_MS = 48 * 60 * 60 * 1000
 
+/** Spec 014 FR-008: 4-hour Critical Priority cooling floor for newly taught, failed, or help-assisted structures. */
+export const CRITICAL_REVIEW_DELAY_MS = 4 * 60 * 60 * 1000
+/** Spec 014 FR-008: ~24-hour High Priority consolidation for accurate-but-slow (mentally translated) responses. */
+export const HIGH_REVIEW_DELAY_MS = 24 * 60 * 60 * 1000
+export const FAST_SPEAK_REFLEX_MS = 4_500
+export const FAST_WRITE_REFLEX_MS = 14_000
+export const DESIRED_FLUENCY_RETENTION = 0.92
+
+export type FluencyRating = 'again' | 'hard' | 'good'
+export type FluencyPriority = 'normal' | 'high' | 'critical'
+
+/** Speed-aware Callan / fluency rating: prevents mental translation from being scored as automatic mastery. */
+export function rateFluencyAttempt(params: {
+  accurate: boolean
+  usedHelp: boolean
+  reactionMs: number
+  channel: 'speak' | 'write'
+}): FluencyRating {
+  if (!params.accurate || params.usedHelp) return 'again'
+  const threshold = params.channel === 'write' ? FAST_WRITE_REFLEX_MS : FAST_SPEAK_REFLEX_MS
+  return params.reactionMs > threshold ? 'hard' : 'good'
+}
+
+/** Structure-level FSRS-6 (92% retention) state update mirroring api/internal/langs/fluency.go. */
+export function reviewStructureFSRS6(
+  prev: { stability: number; difficulty: number; scheduledDays: number; reps: number; lapses: number },
+  rating: FluencyRating,
+  now: Date,
+): {
+  priority: FluencyPriority
+  fsrsState: 'learning' | 'review' | 'relearning'
+  stability: number
+  difficulty: number
+  scheduledDays: number
+  reps: number
+  lapses: number
+  dueAt: string
+} {
+  let difficulty = prev.difficulty >= 1 && prev.difficulty <= 10 ? prev.difficulty : 5.0
+  const reps = prev.reps + 1
+
+  if (rating === 'again') {
+    difficulty = Math.min(10, difficulty + 0.4)
+    const stability = Math.max(0.5, prev.stability * 0.5)
+    return {
+      priority: 'critical',
+      fsrsState: 'relearning',
+      stability,
+      difficulty,
+      scheduledDays: 0,
+      reps,
+      lapses: prev.lapses + 1,
+      dueAt: new Date(now.getTime() + CRITICAL_REVIEW_DELAY_MS).toISOString(),
+    }
+  }
+
+  if (rating === 'hard') {
+    const stability = Math.max(1.2, prev.stability * 1.2)
+    return {
+      priority: 'high',
+      fsrsState: 'learning',
+      stability,
+      difficulty,
+      scheduledDays: 1,
+      reps,
+      lapses: prev.lapses,
+      dueAt: new Date(now.getTime() + HIGH_REVIEW_DELAY_MS).toISOString(),
+    }
+  }
+
+  difficulty = Math.max(1, Math.min(10, difficulty - 0.15))
+  if (prev.stability < 1 || reps <= 1) {
+    return {
+      priority: 'normal',
+      fsrsState: 'review',
+      stability: 2.6,
+      difficulty,
+      scheduledDays: 2,
+      reps,
+      lapses: prev.lapses,
+      dueAt: new Date(now.getTime() + 2 * 86_400_000).toISOString(),
+    }
+  }
+
+  const growth = Math.max(1.55, 2.35 - (difficulty - 1) * 0.08)
+  const stability = Math.min(365 / 0.72, prev.stability * growth)
+  let scheduledDays = Math.round(stability * 0.77)
+  if (scheduledDays <= prev.scheduledDays) scheduledDays = prev.scheduledDays + 2
+  scheduledDays = Math.max(2, Math.min(365, scheduledDays))
+
+  return {
+    priority: 'normal',
+    fsrsState: 'review',
+    stability,
+    difficulty,
+    scheduledDays,
+    reps,
+    lapses: prev.lapses,
+    dueAt: new Date(now.getTime() + scheduledDays * 86_400_000).toISOString(),
+  }
+}
+
+/** Normalizes an item ID to its canonical structure/family root (`present_continuous__2` -> `present_continuous`). */
+export function itemFamilyKey(itemId: string): string {
+  const clean = itemId.trim().toLowerCase()
+  const idx = clean.indexOf('__')
+  return idx > 0 ? clean.slice(0, idx) : clean
+}
+
+/** Immediately purges any remaining sibling activity of the touched structure family after `activeIndex` (FR-008 / SC-002). */
+export function burySiblingSteps<T extends { id: string; itemId?: string }>(steps: T[], activeIndex: number, touchedItemId: string): T[] {
+  if (!touchedItemId) return steps
+  const targetFamily = itemFamilyKey(touchedItemId)
+  return steps.filter((step, index) => {
+    if (index <= activeIndex || !step.itemId) return true
+    return itemFamilyKey(step.itemId) !== targetFamily
+  })
+}
+
 let scheduler: ReturnType<typeof DefaultScheduler> | null = null
 const get = () =>
   (scheduler ??= DefaultScheduler({

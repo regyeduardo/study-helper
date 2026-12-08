@@ -28,7 +28,11 @@ func fail(w http.ResponseWriter, status int, code string, data map[string]any) {
 }
 
 func readJSON(r *http.Request, into any) bool {
-	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
+	return readJSONLimit(r, into, 1<<20)
+}
+
+func readJSONLimit(r *http.Request, into any, maxBytes int64) bool {
+	r.Body = http.MaxBytesReader(nil, r.Body, maxBytes)
 	return json.NewDecoder(r.Body).Decode(into) == nil
 }
 

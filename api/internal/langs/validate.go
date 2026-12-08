@@ -60,6 +60,61 @@ func quotedPhrases(s string) []string {
 	return out
 }
 
+var bannedClosedCardTypes = set("mc", "tf", "order", "match", "odd", "gap", "listen_mc")
+
+// IsBannedClosedCardType returns true for closed multiple-choice or word-chip cards banned in Spec 014 (FR-001).
+func IsBannedClosedCardType(cardType string) bool {
+	return bannedClosedCardTypes[strings.ToLower(strings.TrimSpace(cardType))]
+}
+
+// HasAnswerSpoiler returns true when a card's visible question (q or qEn) literally leaks the target answer
+// (e.g. Arrange: "I don't know your name." when answer is "I don't know your name.", or Complete to say "I don't know how to do this" when text+option gives that exact sentence).
+func HasAnswerSpoiler(card Card) bool {
+	qClean := " " + Clean(card.Q) + " "
+	qEnClean := " " + Clean(card.QEn) + " "
+	containsPhrase := func(phrase string, minWords int) bool {
+		c := Clean(phrase)
+		if c == "" || len(strings.Fields(c)) < minWords {
+			return false
+		}
+		needle := " " + c + " "
+		return strings.Contains(qClean, needle) || strings.Contains(qEnClean, needle)
+	}
+
+	switch card.Type {
+	case "order":
+		if containsPhrase(card.Answer, 2) {
+			return true
+		}
+	case "gap":
+		if a, ok := index(card.A); ok && a >= 0 && a < len(card.Opts) {
+			right := strings.TrimSpace(card.Opts[a])
+			if right != "" && strings.Contains(card.Text, blank) {
+				full := strings.Replace(card.Text, blank, right, 1)
+				if containsPhrase(full, 3) {
+					return true
+				}
+			}
+			for _, q := range quotedPhrases(card.QEn) {
+				if Clean(q) == Clean(right) && Clean(right) != "" {
+					return true
+				}
+			}
+		}
+	case "dictation", "dictation_gap":
+		if containsPhrase(card.SayText(), 2) {
+			return true
+		}
+	case "speak":
+		if card.Mode != "repeat" && card.Mode != "read" && card.Mode != "shadow" {
+			if containsPhrase(card.Target, 2) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // TautologicalTargetOptions returns true when an "mc" card's right option in optsEn
 // literally repeats the quoted word/phrase being asked about in qEn
 // (e.g. qEn: "What does 'both of us' mean?" with optsEn[a] = "both of us").
@@ -252,8 +307,8 @@ func Validate(c Content, base map[string][]string) []string {
 				add("%s: needs %s, which is not an item of the text nor of the base", id, need)
 			}
 		}
-		if len(it.Test) == 0 {
-			add("%s: no test card (2 or 3 closed cards that prove the item)", id)
+		if len(it.Test) == 0 && len(it.FoundationDrills) == 0 {
+			add("%s: no test card or foundation drills", id)
 		}
 	}
 	if cycle := needsCycle(c, base); cycle != "" {
@@ -262,6 +317,11 @@ func Validate(c Content, base map[string][]string) []string {
 
 	cardIDs := map[string]bool{}
 	covered := map[string]bool{}
+	for _, id := range c.Items.Keys {
+		if len(c.Items.ByID[id].FoundationDrills) > 0 {
+			covered[id] = true
+		}
+	}
 	check := func(card Card, part, owner string) {
 		if card.ID == "" {
 			add("a card without id in %s", part)
@@ -399,6 +459,9 @@ func checkCard(card Card, groups [][]string) []string {
 	}
 	if strings.TrimSpace(card.Q) == "" {
 		bad("q (the question in Portuguese) is empty")
+	}
+	if HasAnswerSpoiler(card) {
+		bad("question q/qEn leaks the target answer inside the prompt (remove the answer spoiler from q/qEn)")
 	}
 	if choice[card.Type] {
 		if len(card.Opts) != optionCount {
@@ -713,8 +776,8 @@ func Repair(c *Content, base map[string][]string) []string {
 					tests = append(tests, card)
 				}
 			}
-			if !fine || len(tests) == 0 {
-				dropped = append(dropped, id+": item without a valid test card")
+			if !fine || (len(tests) == 0 && len(it.FoundationDrills) == 0) {
+				dropped = append(dropped, id+": item without a valid test card or foundation drills")
 				delete(c.Items.ByID, id)
 				changed = true
 				continue

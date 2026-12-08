@@ -12,11 +12,26 @@ function audioUrl(text: string, locale: string): Promise<string> {
   const key = `${locale}|${text}`
   let url = urls.get(key)
   if (!url) {
-    url = speechAudio(text, locale).then(blob => URL.createObjectURL(blob))
+    url = speechAudio(text, locale).then(blob => (typeof URL.createObjectURL === 'function' ? URL.createObjectURL(blob) : ''))
     url.catch(() => urls.delete(key))
     urls.set(key, url)
   }
   return url
+}
+
+/**
+ * Pre-warms TTS audio blobs in background for upcoming Tutor steps so active playback has zero network delay (Spec 014 FR-009).
+ */
+export function prefetchVoice(texts: string[], locale: string): void {
+  if (!locale) return
+  const seen = new Set<string>()
+  for (const raw of texts) {
+    const clean = raw?.trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    void audioUrl(clean, locale).catch(() => undefined)
+    if (seen.size >= 6) break
+  }
 }
 
 function pickBrowserVoice(synth: SpeechSynthesis, locale: string): SpeechSynthesisVoice | null {

@@ -71,7 +71,7 @@ func TestBuildTutorSessionRespectsDailyGoalSpiralReliefAndUnexpected(t *testing.
 		if st.Kind == "unexpected_challenge" || st.Unexpected {
 			sawUnexpected = true
 		}
-		if st.Kind == "foundation" {
+		if st.Kind == "foundation" || st.Kind == "micro_lesson" {
 			sawFoundation = true
 		}
 	}

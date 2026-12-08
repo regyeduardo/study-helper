@@ -94,6 +94,7 @@ type Detail struct {
 	Regressed        int                  `json:"regressed"`
 	DailyGoalMinutes int                  `json:"dailyGoalMinutes"`
 	TutorDue         int                  `json:"tutorDue"`
+	CriticalDue      int                  `json:"criticalDue"`
 	Stages           []StageInfo          `json:"stages"`
 	Areas            map[string]AreaCount `json:"areas"`
 	Texts            []TextRow            `json:"texts"`
@@ -296,7 +297,7 @@ func LanguageDetail(db *sql.DB, user, code string, now time.Time) (Detail, error
 		d.DailyGoalMinutes = defaultDailyGoalMinutes
 	}
 	if structStates, err := LoadStructureStates(db, user, l.Code, nil); err == nil {
-		cutoff := Stamp(now.Add(EarlyReviewCutoff))
+		atNow := Stamp(now)
 		for _, st := range structStates {
 			switch st.Status {
 			case StatusMastered:
@@ -308,8 +309,11 @@ func LanguageDetail(db *sql.DB, user, code string, now time.Time) (Detail, error
 			case StatusRegressed:
 				d.Regressed++
 			}
-			if st.Status == StatusRegressed || (st.DueAt != nil && *st.DueAt <= cutoff) {
+			if st.DueAt == nil || *st.DueAt <= atNow {
 				d.TutorDue++
+				if st.Priority == "critical" || st.Status == StatusRegressed {
+					d.CriticalDue++
+				}
 			}
 		}
 		if unseenCount := d.Items - len(structStates); unseenCount > 0 {

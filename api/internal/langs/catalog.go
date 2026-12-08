@@ -116,8 +116,12 @@ func (c *Catalog) PutItem(ctx context.Context, code, id string, item Item, model
 	if term == "" {
 		term = normTerm(strings.ReplaceAll(id, "_", " "))
 	}
-	_, err = c.DB.Exec(`INSERT INTO lang_global_items (language, item_id, stage, area, kind, axis, subcategory, roadmap_node_id, term, display_term, payload_json, r2_key, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	schemaVer := 1
+	if len(item.FoundationDrills) > 0 {
+		schemaVer = 2
+	}
+	_, err = c.DB.Exec(`INSERT INTO lang_global_items (language, item_id, stage, area, kind, axis, subcategory, roadmap_node_id, term, display_term, payload_json, r2_key, schema_version, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (language, item_id) DO UPDATE SET
 			stage = excluded.stage,
 			area = excluded.area,
@@ -129,13 +133,16 @@ func (c *Catalog) PutItem(ctx context.Context, code, id string, item Item, model
 			display_term = excluded.display_term,
 			payload_json = excluded.payload_json,
 			r2_key = excluded.r2_key,
+			schema_version = MAX(lang_global_items.schema_version, excluded.schema_version),
 			updated_at = excluded.updated_at`,
-		code, id, stage, item.Area, item.Kind, item.Axis, item.Subcategory, item.RoadmapNodeID, term, item.Label, string(raw), r2Key, stamp, stamp)
+		code, id, stage, item.Area, item.Kind, item.Axis, item.Subcategory, item.RoadmapNodeID, term, item.Label, string(raw), r2Key, schemaVer, stamp, stamp)
 	if err != nil {
 		return err
 	}
 	for _, card := range item.Test {
-		_, _ = c.PutCard(ctx, code, id, stage, card, now)
+		if !IsBannedClosedCardType(card.Type) {
+			_, _ = c.PutCard(ctx, code, id, stage, card, now)
+		}
 	}
 	return nil
 }
@@ -252,7 +259,7 @@ func (c *Catalog) GetItems(code string, ids []string) map[string]CachedItem {
 			if json.Unmarshal([]byte(raw), &ci) == nil && ci.ID != "" {
 				ci.Item.Stage = stage
 				ci.Item.Test = filterReusableCards(ci.Item.Test)
-				if len(ci.Item.Test) > 0 {
+				if len(ci.Item.Test) > 0 || len(ci.Item.FoundationDrills) > 0 {
 					out[id] = ci
 				}
 			}
@@ -289,10 +296,39 @@ func (c *Catalog) FindByTerm(ctx context.Context, code, term string) (CatalogMat
 	}
 	ci.Item.Stage = stage
 	ci.Item.Test = filterReusableCards(ci.Item.Test)
-	if len(ci.Item.Test) == 0 {
+	if len(ci.Item.Test) == 0 && len(ci.Item.FoundationDrills) == 0 {
 		return CatalogMatch{}, nil
 	}
 	return CatalogMatch{Found: true, ItemID: id, Stage: stage, Item: ci.Item}, nil
+}
+
+// ItemsForRoadmapNode loads reusable Schema v2 items already generated for a canonical Roadmap node (0 AI tokens for all subsequent users).
+func (c *Catalog) ItemsForRoadmapNode(code, nodeID string) Items {
+	out := Items{ByID: map[string]Item{}}
+	if c == nil || c.DB == nil || strings.TrimSpace(nodeID) == "" {
+		return out
+	}
+	rows, err := c.DB.Query(`SELECT item_id, stage, payload_json FROM lang_global_items
+		WHERE language = ? AND roadmap_node_id = ? AND schema_version >= 2
+		ORDER BY created_at ASC, item_id ASC LIMIT 6`, strings.ToLower(strings.TrimSpace(code)), strings.TrimSpace(nodeID))
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, raw string
+		var stage int
+		if rows.Scan(&id, &stage, &raw) != nil {
+			continue
+		}
+		var ci CachedItem
+		if json.Unmarshal([]byte(raw), &ci) == nil && ci.ID != "" {
+			ci.Item.Stage = stage
+			ci.Item.RoadmapNodeID = nodeID
+			out.Add(id, ci.Item)
+		}
+	}
+	return out
 }
 
 func filterReusableCards(cards []Card) []Card {

@@ -7,6 +7,11 @@ import { ListenCard } from '@/components/langs/cards/ListenCard'
 import { READ_TYPES, ReadCard } from '@/components/langs/cards/ReadCard'
 import { RealContextCard } from '@/components/langs/cards/RealContextCard'
 import { SpeakCard } from '@/components/langs/cards/SpeakCard'
+import { CallanGear2View } from '@/components/langs/fluency/CallanGear2View'
+import { ImmersionFluencyView } from '@/components/langs/fluency/ImmersionFluencyView'
+import { LiveConversationView } from '@/components/langs/fluency/LiveConversationView'
+import { MicroLessonView } from '@/components/langs/fluency/MicroLessonView'
+import { RealEarView } from '@/components/langs/fluency/RealEarView'
 import { ReportDialog } from '@/components/langs/ReportDialog'
 import { Icon } from '@/components/ui/Icon'
 import { ApiError } from '@/controllers/api.controller'
@@ -28,6 +33,7 @@ import {
   langsMessage,
   recordAnswer,
   saveProgress,
+  saveTutorPreferences,
   type SpeechAssessment,
   type TutorPreferences,
   type TutorSession,
@@ -35,10 +41,10 @@ import {
 } from '@/controllers/langs.controller'
 import { areaText } from '@/lib/langs/area'
 import { useLangsPlace } from '@/lib/langs/browser'
-import { newSchedule, rate, review } from '@/lib/langs/fsrs'
+import { burySiblingSteps, newSchedule, rate, review } from '@/lib/langs/fsrs'
 import { stripDuplicateGapText } from '@/lib/langs/generate/validate'
 import { type Answer, choices, grade, newSlot, ready, type Result, type Slot } from '@/lib/langs/listen'
-import type { RecordedAudio } from '@/lib/langs/recorder'
+import type { RecordedAudio, WarmMicSession } from '@/lib/langs/recorder'
 import { STAGE_META, taxonomyKicker } from '@/lib/langs/stage'
 import {
   answer as answered,
@@ -60,7 +66,7 @@ import {
   summaryOf,
   taught,
 } from '@/lib/langs/study'
-import { stop } from '@/lib/langs/voice'
+import * as voice from '@/lib/langs/voice'
 import { paths } from '@/lib/paths'
 import { useUiStore } from '@/stores/ui'
 import '@/styles/langs.css'
@@ -87,6 +93,29 @@ const AREA: Record<string, string> = {
 }
 
 const DEFAULT_PREFS: TutorPreferences = { dailyGoalMinutes: 15, foundationPace: 'normal', foundationMode: 'mixed' }
+const stop = () => voice.stop()
+
+function pillarLabel(step: TutorStep): string {
+  switch (step.pillar ?? step.kind) {
+    case 'ensino':
+    case 'micro_lesson':
+      return 'Ensino'
+    case 'callan':
+    case 'callan_m2':
+      return 'Callan'
+    case 'ouvido':
+    case 'real_ear':
+      return 'Ouvido Real'
+    case 'conversa':
+    case 'live_conversation':
+      return 'Conversa Viva'
+    case 'imersao':
+    case 'immersion_i1':
+      return 'Imersão i+1'
+    default:
+      return 'Tutor'
+  }
+}
 
 function itemTaxonomy(item: Item | undefined): string | undefined {
   if (!item) return undefined
@@ -106,14 +135,28 @@ function kicker(now: Extract<Current, { kind: 'card' }>, text: LanguageText, lan
 
 function reasonBadge(reason: string): string {
   switch (reason) {
+    case 'critical_4h_return':
+      return 'Prioridade crítica (4 h)'
+    case 'prerequisite_gate':
+      return 'Pré-requisito obrigatório'
+    case 'new_structure':
+    case 'foundation_new':
+      return 'Estrutura nova'
+    case 'due_reflex':
+      return 'Reflexo espaçado'
+    case 'due_ear':
+      return 'Fala conectada'
+    case 'discourse_synthesis':
+      return 'Síntese em conversa'
+    case 'fluency_45_30':
+      return 'Compressão 45 s → 30 s'
     case 'spiral_relief':
       return 'Espiral leve'
+    case 'unexpected_check':
     case 'unexpected_test':
       return 'Teste inesperado do Tutor'
     case 'early_cutoff_review':
       return 'Revisão (corte de 2 dias)'
-    case 'foundation_new':
-      return 'Fundação (estrutura nova)'
     case 'mastery_challenge':
       return 'Prova de contexto real'
     case 'due_review':
@@ -147,6 +190,26 @@ export default function StudyPage() {
   const [tutorTeachId, setTutorTeachId] = useState<string | null>(null)
   const [tutorSlot, setTutorSlot] = useState<Slot>({})
   const [tutorStats, setTutorStats] = useState({ done: 0, passedChallenges: 0, foundations: 0 })
+  const [warmMic, setWarmMic] = useState<WarmMicSession | null>(null)
+  const warmMicRef = useRef<WarmMicSession | null>(null)
+
+  const registerWarmMic = (session: WarmMicSession) => {
+    warmMicRef.current = session
+    setWarmMic(session)
+  }
+
+  useEffect(() => {
+    return () => {
+      warmMicRef.current?.release()
+      warmMicRef.current = null
+    }
+  }, [])
+
+  const handleHandsFreeChange = (enabled: boolean) => {
+    const nextPrefs = { ...prefs, handsFree: enabled }
+    setPrefs(nextPrefs)
+    void saveTutorPreferences(nextPrefs).catch(() => undefined)
+  }
 
   // Text / Review / Area state
   const [text, setText] = useState<LanguageText | null>(null)
@@ -260,13 +323,33 @@ export default function StudyPage() {
     }
   }, [code, textId, area, isTutorRoute, tutorTextId, isReviewRoute, reviewSource, reviewStage, round, placeReady, place])
 
-  // Sync slot when Tutor step changes
+  // Sync slot & background TTS prefetch when Tutor step changes (Spec 014 FR-009)
   const activeTutorStep: TutorStep | null = isTutorRoute && tutorSession ? tutorSession.steps[tutorPos] ?? null : null
   useEffect(() => {
     if (activeTutorStep?.card) {
       setTutorSlot(newSlot(activeTutorStep.card))
     }
-  }, [activeTutorStep?.id])
+    if (isTutorRoute && tutorSession) {
+      const upcoming = tutorSession.steps.slice(tutorPos + 1, tutorPos + 4)
+      const preloadTexts: string[] = []
+      for (const st of upcoming) {
+        if (st.callanDrill) {
+          if (st.callanDrill.promptTarget) preloadTexts.push(st.callanDrill.promptTarget)
+          if (st.callanDrill.target) preloadTexts.push(st.callanDrill.target)
+        }
+        if (st.earDrill?.say) preloadTexts.push(st.earDrill.say)
+        if (st.itemId && tutorSession.items[st.itemId]?.say) {
+          preloadTexts.push(tutorSession.items[st.itemId].say!)
+        }
+        if (st.immersion?.lines?.length) {
+          preloadTexts.push(st.immersion.lines[0].text)
+        }
+      }
+      if (preloadTexts.length > 0) {
+        voice.prefetchVoice?.(preloadTexts, tutorSession.locale)
+      }
+    }
+  }, [activeTutorStep?.id, isTutorRoute, tutorPos, tutorSession])
 
   const keep = (next: StudyState) => {
     setState(next)
@@ -324,13 +407,16 @@ export default function StudyPage() {
       .catch(() => toast('Não deu para guardar a resposta. Confira a internet.'))
   }
 
-  // Advance Tutor step helper
-  const advanceTutorStep = (extraStats: Partial<typeof tutorStats> = {}) => {
+  // Advance Tutor step helper (immediately buries any sibling steps of the touched structure family!)
+  const advanceTutorStep = (extraStats: Partial<typeof tutorStats> = {}, touchedItemId?: string) => {
     stop()
     setTutorTeachId(null)
     setReply(null)
     setResult(null)
     clearSpeakState()
+    if (touchedItemId) {
+      setTutorSession(prev => (prev ? { ...prev, steps: burySiblingSteps(prev.steps, tutorPos, touchedItemId) } : prev))
+    }
     setTutorStats(prev => ({
       done: prev.done + (extraStats.done ?? 1),
       passedChallenges: prev.passedChallenges + (extraStats.passedChallenges ?? 0),
@@ -573,12 +659,9 @@ export default function StudyPage() {
 
         <div className="lg-tutor-strip">
           <span className="lg-tutor-pill">Meta diária: {tutorSession.dailyGoalMinutes} min</span>
-          {activeTutorStep && <span className={`lg-reason-pill r-${activeTutorStep.reason}`}>{reasonBadge(activeTutorStep.reason)}</span>}
-          {tutorSession.xray.newForFoundation > 0 && (
-            <span className="faint">
-              {tutorSession.xray.freshCovered} cobertas · {tutorSession.xray.immediateReview} revisão ≤ 2d · {tutorSession.xray.newForFoundation} novas
-            </span>
-          )}
+          {activeTutorStep && !isFinished && <span className="lg-cefr-pill">{pillarLabel(activeTutorStep)}</span>}
+          {activeTutorStep && !isFinished && <span className={`lg-reason-pill r-${activeTutorStep.reason}`}>{reasonBadge(activeTutorStep.reason)}</span>}
+          {tutorSession.estimatedCefr && <span className="faint">Nível {tutorSession.estimatedCefr}</span>}
         </div>
 
         {isFinished ? (
@@ -587,7 +670,7 @@ export default function StudyPage() {
               <h1 className="lg-title">{totalSteps === 0 ? 'Tudo em dia com o seu Tutor' : 'Meta do dia concluída!'}</h1>
               {totalSteps === 0 ? (
                 <p>
-                  Não há estruturas pendentes agora. O que você acabou de estudar volta após o intervalo mínimo de 30 min para fixação real. Adicione um novo texto ou tópico específico se quiser avançar.
+                  Suas estruturas recém-vistas estão em período de resfriamento (mínimo de 4 horas para prioridade crítica) para consolidação real na memória. Volte mais tarde ou adicione um texto/tópico específico.
                 </p>
               ) : (
                 <>
@@ -598,15 +681,15 @@ export default function StudyPage() {
                     </div>
                     <div>
                       <b>{tutorStats.passedChallenges}</b>
-                      <span>desafios reais aprovados</span>
+                      <span>conversas e discursos aprovados</span>
                     </div>
                     <div>
                       <b>{tutorStats.foundations}</b>
-                      <span>estruturas na Fundação</span>
+                      <span>micro-aulas concluídas</span>
                     </div>
                   </div>
                   <p className="faint">
-                    O Tutor atualizou seu Roadmap A1–C2 automaticamente (consulte em Configurações › Idiomas). Estruturas novas ou com erro voltam após 30 min em novos contextos.
+                    O Tutor atualizou seu Roadmap A1–C2 automaticamente (consulte em Configurações › Idiomas). Estruturas novas ou em prioridade crítica retornam após 4 horas no topo da fila em novas frases.
                   </p>
                 </>
               )}
@@ -625,7 +708,7 @@ export default function StudyPage() {
             <div className="lg-stage">
               <p className="lg-kicker">Revisar estrutura · {itemTaxonomy(teachItem)}</p>
               <LearnCard item={teachItem} labels={tutorLabels} facets={[]} locale={tutorSession.locale} language={tutorSession.language} />
-              <p className="faint">Esta estrutura foi reagendada para voltar após 30 min em um novo momento (sem reteste imediato).</p>
+              <p className="faint">Esta estrutura foi reagendada em prioridade crítica para retornar após 4 horas em nova frase.</p>
             </div>
             <footer className="lg-foot">
               <button className="btn primary lg-go" onClick={() => advanceTutorStep()} autoFocus>
@@ -633,6 +716,85 @@ export default function StudyPage() {
               </button>
             </footer>
           </>
+        ) : activeTutorStep?.kind === 'micro_lesson' && activeTutorStep.itemId && tutorSession.items[activeTutorStep.itemId] ? (
+          <div className="lg-stage" key={focusKey}>
+            <MicroLessonView
+              code={code}
+              language={tutorSession.language}
+              locale={tutorSession.locale}
+              item={tutorSession.items[activeTutorStep.itemId]}
+              equivalences={tutorSession.equivalences}
+              preferences={prefs}
+              warmMic={warmMic}
+              onWarmMicReady={registerWarmMic}
+              onHandsFreeChange={handleHandsFreeChange}
+              onComplete={drills => {
+                const touched = activeTutorStep.itemId!
+                void completeFoundation(code, { itemId: touched, textId: tutorSession.textId, completedDrills: drills }).catch(() => undefined)
+                advanceTutorStep({ foundations: 1 }, touched)
+              }}
+            />
+          </div>
+        ) : activeTutorStep?.kind === 'callan_m2' && activeTutorStep.itemId && activeTutorStep.callanDrill ? (
+          <div className="lg-stage" key={focusKey}>
+            <CallanGear2View
+              code={code}
+              language={tutorSession.language}
+              locale={tutorSession.locale}
+              itemId={activeTutorStep.itemId}
+              item={tutorSession.items[activeTutorStep.itemId]}
+              drillIdx={activeTutorStep.drillIdx ?? 0}
+              drill={activeTutorStep.callanDrill}
+              equivalences={tutorSession.equivalences}
+              preferences={prefs}
+              warmMic={warmMic}
+              onWarmMicReady={registerWarmMic}
+              onHandsFreeChange={handleHandsFreeChange}
+              onComplete={() => advanceTutorStep({}, activeTutorStep.itemId)}
+            />
+          </div>
+        ) : activeTutorStep?.kind === 'real_ear' && activeTutorStep.itemId && activeTutorStep.earDrill ? (
+          <div className="lg-stage" key={focusKey}>
+            <RealEarView
+              code={code}
+              language={tutorSession.language}
+              locale={tutorSession.locale}
+              itemId={activeTutorStep.itemId}
+              item={tutorSession.items[activeTutorStep.itemId]}
+              earDrill={activeTutorStep.earDrill}
+              onComplete={() => advanceTutorStep({}, activeTutorStep.itemId)}
+            />
+          </div>
+        ) : activeTutorStep?.kind === 'live_conversation' && activeTutorStep.conversation ? (
+          <div className="lg-stage" key={focusKey}>
+            <LiveConversationView
+              code={code}
+              language={tutorSession.language}
+              locale={tutorSession.locale}
+              preview={activeTutorStep.conversation}
+              items={tutorSession.items}
+              unexpected={Boolean(activeTutorStep.unexpected)}
+              preferences={prefs}
+              warmMic={warmMic}
+              onWarmMicReady={registerWarmMic}
+              onHandsFreeChange={handleHandsFreeChange}
+              onComplete={summary => advanceTutorStep({ passedChallenges: summary.pass ? 1 : 0 })}
+            />
+          </div>
+        ) : activeTutorStep?.kind === 'immersion_i1' && activeTutorStep.immersion ? (
+          <div className="lg-stage" key={focusKey}>
+            <ImmersionFluencyView
+              code={code}
+              language={tutorSession.language}
+              locale={tutorSession.locale}
+              story={activeTutorStep.immersion}
+              preferences={prefs}
+              warmMic={warmMic}
+              onWarmMicReady={registerWarmMic}
+              onHandsFreeChange={handleHandsFreeChange}
+              onComplete={res => advanceTutorStep({ passedChallenges: res.pass ? 1 : 0 })}
+            />
+          </div>
         ) : activeTutorStep?.kind === 'foundation' && activeTutorStep.itemId && tutorSession.items[activeTutorStep.itemId] ? (
           <div className="lg-stage">
             <FoundationCard

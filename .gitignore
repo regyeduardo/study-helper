@@ -34,3 +34,5 @@ docs/*
 .specify/**
 specs/**
 /.env.server
+/.env.local-server
+/api/data/**

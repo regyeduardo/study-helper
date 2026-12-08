@@ -53,14 +53,11 @@ func TestGlobalCatalogCrossUserReuse(t *testing.T) {
 		Expl:    "Verbo frasal muito comum.",
 		Test: []Card{
 			{
-				ID:     "take_off_mc",
-				Type:   "mc",
-				Skill:  "read",
-				Q:      "O que significa 'take off'?",
-				QEn:    "What does 'take off' mean?",
-				Opts:   []string{"decolar", "pousar", "correr", "dormir", "cantar"},
-				OptsEn: []string{"to leave the ground", "to land", "to run", "to sleep", "to sing"},
-				A:      json.RawMessage("0"),
+				ID:     "take_off_dict",
+				Type:   "dictation",
+				Skill:  "listen",
+				Q:      "Ouça a fala conectada e digite a frase completa:",
+				Say:    json.RawMessage(`"We take off at dawn."`),
 				Covers: []string{"take_off"},
 			},
 			{

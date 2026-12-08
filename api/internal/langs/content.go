@@ -164,15 +164,79 @@ type ItemMold struct {
 	TrapPtBr      string        `json:"trapPtBr,omitempty"`
 }
 
-// FoundationDrill is one guided full-sentence Callan-Hybrid drill inside Stage 0 (Fundação).
+// FoundationDrill is one guided full-sentence Callan drill:
+// Gear 1 (inside Micro-Aula) shows StarterCue to guide first mouth feel;
+// Gear 2 (spaced returns) is ear-only 2x spoken prompt with measured reaction latency.
 type FoundationDrill struct {
-	Kind         string   `json:"kind"` // repeat | answer | contrast
+	Gear         int      `json:"gear,omitempty"`        // 1 = guided inside Micro-Aula, 2 = spaced ear-only reflex
+	Kind         string   `json:"kind"`                  // repeat | answer | contrast
+	DirectionPt  string   `json:"directionPt,omitempty"` // e.g. "Negativa", "Afirmativa"
+	StarterCue   string   `json:"starterCue,omitempty"`  // e.g. "No, she isn't..."
 	PromptPt     string   `json:"promptPt"`
 	PromptTarget string   `json:"promptTarget,omitempty"`
 	Cue          string   `json:"cue,omitempty"`
 	Target       string   `json:"target"`
 	Accept       []string `json:"accept,omitempty"`
 	Tokens       []string `json:"tokens,omitempty"`
+}
+
+// EarDrill powers Engine 2 (Ouvido Real): connected-speech dictation typed from scratch or surgical minimal-pair contrast.
+type EarDrill struct {
+	Kind            string   `json:"kind"` // dictation | contrast
+	Say             string   `json:"say"`
+	Accept          []string `json:"accept,omitempty"`
+	ConnectedNotePt string   `json:"connectedNotePt,omitempty"`
+	Pair            []string `json:"pair,omitempty"`
+	TargetWord      string   `json:"targetWord,omitempty"`
+	PhoneticTipPt   string   `json:"phoneticTipPt,omitempty"`
+}
+
+// EarWordDiff represents word-level feedback on a connected-speech dictation.
+type EarWordDiff struct {
+	Word     string `json:"word"`
+	Expected string `json:"expected,omitempty"`
+	Status   string `json:"status"` // ok | wrong | missing | extra
+}
+
+// ConversationTurn is one message inside a Live Multi-Turn Tutor Conversation (4-6 turns, up to 60 s audio/turn).
+type ConversationTurn struct {
+	Role         string `json:"role"` // tutor | learner
+	Text         string `json:"text"`
+	AudioText    string `json:"audioText,omitempty"`
+	Channel      string `json:"channel,omitempty"` // speak | write
+	DurationMs   int    `json:"durationMs,omitempty"`
+	WPM          int    `json:"wpm,omitempty"`
+	RecordingURL string `json:"recordingUrl,omitempty"`
+	CreatedAt    string `json:"createdAt"`
+}
+
+// ConversationPreview describes a scheduled Live Multi-Turn Conversation step inside TutorSession.
+type ConversationPreview struct {
+	CEFR               string   `json:"cefr"`
+	ScenarioPt         string   `json:"scenarioPt"`
+	TargetItemIDs      []string `json:"targetItemIds"`
+	RecommendedChannel string   `json:"recommendedChannel"` // speak | write
+	MaxTurns           int      `json:"maxTurns"`
+}
+
+// ImmersionLine is one spoken line inside an i+1 continuous dialogue or micro-story.
+type ImmersionLine struct {
+	Speaker       string `json:"speaker,omitempty"`
+	Text          string `json:"text"`
+	TranslationPt string `json:"translationPt"`
+}
+
+// ImmersionStory powers Engine 4 (Imersão i+1 + Fala Contínua 45s -> 30s).
+type ImmersionStory struct {
+	ImmersionKey   string          `json:"immersionKey"`
+	CEFR           string          `json:"cefr"`
+	Title          string          `json:"title"`
+	KnownRatio     float64         `json:"knownRatio"`
+	FocusItemIDs   []string        `json:"focusItemIds"`
+	Lines          []ImmersionLine `json:"lines"`
+	RetellPromptPt string          `json:"retellPromptPt"`
+	Round1Seconds  int             `json:"round1Seconds"`
+	Round2Seconds  int             `json:"round2Seconds"`
 }
 
 // RealContextChallenge is an authentic everyday communicative scenario provoking 3-5 target structures
@@ -192,16 +256,22 @@ type RealContextChallenge struct {
 	SampleAnswer       string   `json:"sampleAnswer,omitempty"`
 }
 
-// StructureState tracks honest dual-channel mastery (Write AND Speak in real context) and spiral relief.
+// StructureState tracks honest dual-channel mastery (Write AND Speak in real context), 4h Critical Priority, and FSRS-6 state.
 type StructureState struct {
 	ItemID           string  `json:"itemId"`
 	RoadmapNodeID    string  `json:"roadmapNodeId,omitempty"`
-	Status           string  `json:"status"` // unseen | acquiring | partial | mastered | regressed
+	Status           string  `json:"status"`             // unseen | acquiring | partial | mastered | regressed
+	Priority         string  `json:"priority,omitempty"` // normal | high | critical
 	FoundationSeenAt *string `json:"foundationSeenAt,omitempty"`
 	WrittenProven    bool    `json:"writtenProven"`
 	WrittenProvenAt  *string `json:"writtenProvenAt,omitempty"`
 	SpokenProven     bool    `json:"spokenProven"`
 	SpokenProvenAt   *string `json:"spokenProvenAt,omitempty"`
+	CallanM2Proven   bool    `json:"callanM2Proven"`
+	EarProven        bool    `json:"earProven"`
+	DiscourseProven  bool    `json:"discourseProven"`
+	LastReactionMs   int     `json:"lastReactionMs,omitempty"`
+	LastDrillIdx     int     `json:"lastDrillIdx"`
 	FSRSState        string  `json:"fsrsState"`
 	Stability        float64 `json:"stability"`
 	Difficulty       float64 `json:"difficulty"`
@@ -221,6 +291,7 @@ type TutorPreferences struct {
 	DailyGoalMinutes int    `json:"dailyGoalMinutes"`
 	FoundationPace   string `json:"foundationPace"` // normal | fast_2x
 	FoundationMode   string `json:"foundationMode"` // mixed | oral_only
+	HandsFree        bool   `json:"handsFree"`
 }
 
 // TextXRay summarizes the 2-day cutoff classification of a text's structures against the learner's history.

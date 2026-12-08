@@ -99,7 +99,7 @@ func mustContent(t *testing.T, raw string) Content {
 
 func TestGeneratePromptRules(t *testing.T) {
 	prompt := Prompt("Inglês", "en", []string{"Hello"}, nil, nil, 1, 1)
-	for _, want := range []string{"exactly 5 options", "distractors", "never", "rhyme", "verse", "chorus", "Portuguese", "formIsTopic", "JSON"} {
+	for _, want := range []string{"foundationDrills", "BANNED TYPES", "NO ANSWER SPOILERS", "never", "rhyme", "verse", "chorus", "Portuguese", "JSON"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("the prompt says %q", want)
 		}
@@ -514,7 +514,7 @@ func (f *fakeSystemAI) ChatSystem(_ context.Context, model ai.Model, system, use
 func TestGenerateSystemUserPromptSeparation(t *testing.T) {
 	sys := SystemPrompt()
 	usr := UserPrompt("Inglês", "en", []string{"Hello world"}, nil, nil, 1, 1)
-	if !strings.Contains(sys, "exactly 5 options") || !strings.Contains(sys, "formIsTopic") {
+	if !strings.Contains(sys, "foundationDrills") || !strings.Contains(sys, "NO ANSWER SPOILERS") {
 		t.Fatalf("SystemPrompt missing static rules")
 	}
 	if strings.Contains(sys, "THE PIECE:") || strings.Contains(sys, "Hello world") {
@@ -523,7 +523,7 @@ func TestGenerateSystemUserPromptSeparation(t *testing.T) {
 	if !strings.Contains(usr, "THE PIECE:") || !strings.Contains(usr, "Hello world") {
 		t.Fatalf("UserPrompt missing piece data")
 	}
-	if strings.Contains(usr, "exactly 5 options") || strings.Contains(usr, "formIsTopic") {
+	if strings.Contains(usr, "STRICT VALIDATION RULES:") || strings.Contains(usr, "NO ANSWER SPOILERS:") {
 		t.Fatalf("UserPrompt must not duplicate static rules")
 	}
 

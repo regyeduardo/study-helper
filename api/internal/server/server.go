@@ -113,11 +113,13 @@ type Server struct {
 	screenIndexes *screenIndexState
 	// the short access tokens, JWT (T210)
 	tokens *accessTokens
-	// the languages mode (spec 004 / spec 011 / spec 013)
-	generator       *langs.Generator
-	tts             *speech.TTS
-	assessor        *speech.Assessor
-	contextAssessor *langs.ContextAssessor
+	// the languages mode (spec 004 / spec 011 / spec 013 / spec 014)
+	generator          *langs.Generator
+	tts                *speech.TTS
+	assessor           *speech.Assessor
+	contextAssessor    *langs.ContextAssessor
+	conversationEngine *langs.ConversationEngine
+	immersionEngine    *langs.ImmersionEngine
 	// Google Drive client used exclusively on the server (spec 008, FR-018)
 	drive *drive.Client
 	// Spec 009: shared tuned AI HTTP client, in-memory model catalog cache, cached aiChoice, and generation metrics recorder
@@ -234,6 +236,11 @@ func (srv *Server) Handler() http.Handler {
 	route("GET /v1/languages/{code}", appOn, false, srv.getLanguage)
 	route("GET /v1/languages/{code}/tutor", appOn, false, srv.getTutorSession)
 	route("POST /v1/languages/{code}/foundation/complete", appOn, false, srv.completeFoundation)
+	route("POST /v1/languages/{code}/callan/answer", appOn, false, srv.answerCallan)
+	route("POST /v1/languages/{code}/ear/answer", appOn, false, srv.answerEar)
+	route("POST /v1/languages/{code}/conversations", appOn, false, srv.startConversation)
+	route("POST /v1/languages/{code}/conversations/{id}/turn", appOn, false, srv.submitConversationTurn)
+	route("POST /v1/languages/{code}/immersion/assess", appOn, false, srv.assessImmersion)
 	route("POST /v1/languages/{code}/assess-context", appOn, false, srv.assessContext)
 	route("GET /v1/languages/{code}/roadmap", appOn, false, srv.getRoadmap)
 	route("GET /v1/languages/{code}/review", appOn, false, srv.getReview)

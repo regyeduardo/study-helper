@@ -47,27 +47,32 @@ function TutorHero({ code, detail }: { code: string; detail: LanguageDetail }) {
   const navigate = useNavigate()
   const ui = useUiStore()
   const hasContent = detail.texts.some(t => t.status === 'ready') || (detail.standalone?.length ?? 0) > 0 || detail.items > 0
-  if (!hasContent) return null
 
   const tutorDue = detail.tutorDue ?? detail.due
+  const criticalDue = detail.criticalDue ?? 0
   const goalMin = detail.dailyGoalMinutes ?? 15
   const hasHonestStats = (detail.mastered ?? 0) + (detail.partial ?? 0) + (detail.acquiring ?? 0) + (detail.regressed ?? 0) > 0
 
   return (
-    <section className="lg-tutor-hero" aria-label="Tutor dinâmico">
+    <section className="lg-tutor-hero" aria-label="Tutor proativo de fluência">
       <div className="lg-tutor-hero-main">
         <div className="lg-tutor-hero-head">
-          <span className="lg-tutor-badge">Seu Tutor</span>
-          {detail.estimatedCefr && <span className="lg-cefr-pill">Nível estimado: {detail.estimatedCefr}</span>}
+          <span className="lg-tutor-badge">Tutor Proativo</span>
+          <span className="lg-cefr-pill">Nível: {detail.estimatedCefr || 'A1'}</span>
+          {criticalDue > 0 && <span className="lg-due-pill">{criticalDue} em prioridade crítica</span>}
           <span className="faint">Meta diária: {goalMin} min</span>
         </div>
         <h3>
-          {tutorDue > 0
-            ? `${tutorDue} ${tutorDue === 1 ? 'estrutura pronta' : 'estruturas prontas'} para praticar agora`
-            : 'Sessão guiada disponível para reforço e fluência'}
+          {!hasContent
+            ? 'Comece agora pelo currículo A1–C2 guiado pelo Tutor'
+            : tutorDue > 0
+              ? `${tutorDue} ${tutorDue === 1 ? 'estrutura pronta' : 'estruturas prontas'} para praticar agora`
+              : 'Sessão guiada disponível para avançar no Roadmap A1–C2'}
         </h3>
         <p className="lg-tutor-hero-desc">
-          Combina Fundação ativa, espiral leve e desafios em situações reais na ordem ideal para você.
+          {!hasContent
+            ? 'Mesmo sem enviar textos, o Tutor ensina cada conceito antes de cobrar e conduz você pelos 4 pilares de fluência (Ensino + Callan, Ouvido Real, Conversa Viva e Imersão).'
+            : 'Ensina antes de cobrar, treina reflexo falado e auditivo sem múltipla escolha e prioriza os textos e tópicos que você adicionar.'}
         </p>
 
         {hasHonestStats && (

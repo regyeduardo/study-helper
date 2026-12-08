@@ -126,13 +126,118 @@ export interface ItemMold {
 }
 
 export interface FoundationDrill {
+  gear?: 1 | 2 | number
   kind: 'repeat' | 'answer' | 'contrast' | string
+  directionPt?: string
+  starterCue?: string
   promptPt: string
   promptTarget?: string
   cue?: string
   target: string
   accept?: string[]
   tokens?: string[]
+}
+
+export interface EarDrill {
+  kind: 'dictation' | 'contrast'
+  say: string
+  accept?: string[]
+  connectedNotePt?: string
+  pair?: string[]
+  targetWord?: string
+  phoneticTipPt?: string
+}
+
+export interface EarWordDiff {
+  word: string
+  expected?: string
+  status: 'ok' | 'wrong' | 'missing' | 'extra'
+}
+
+export interface ConversationTurn {
+  role: 'tutor' | 'learner'
+  text: string
+  audioText?: string
+  channel?: 'speak' | 'write'
+  durationMs?: number
+  wpm?: number
+  recordingUrl?: string
+  createdAt: string
+}
+
+export interface ConversationPreview {
+  cefr: string
+  scenarioPt: string
+  targetItemIds: string[]
+  recommendedChannel: 'write' | 'speak'
+  maxTurns: number
+}
+
+export interface ConversationSession {
+  id: string
+  language: string
+  cefr: string
+  scenarioPt: string
+  targetItemIds: string[]
+  recommendedChannel: 'write' | 'speak'
+  turns: ConversationTurn[]
+  turnCount: number
+  maxTurns: number
+  status: 'active' | 'completed'
+  summary?: AssessContextResponse
+}
+
+export interface ImmersionLine {
+  speaker?: string
+  text: string
+  translationPt: string
+}
+
+export interface ImmersionStory {
+  immersionKey: string
+  cefr: string
+  title: string
+  knownRatio: number
+  focusItemIds: string[]
+  lines: ImmersionLine[]
+  retellPromptPt: string
+  round1Seconds: number
+  round2Seconds: number
+}
+
+export interface ImmersionAssessResponse {
+  round: number
+  pass: boolean
+  transcript: string
+  durationMs: number
+  wordCount: number
+  wpm: number
+  wpmDelta: number
+  recordingUrl?: string
+  feedbackPt: string
+  naturalModel?: string
+  usedFocusItemIds: string[]
+}
+
+export interface CallanAttemptResponse {
+  pass: boolean
+  rating: 'again' | 'hard' | 'good'
+  channel: 'speak' | 'write'
+  transcript: string
+  needsImmediateRepeat: boolean
+  modelSentence: string
+  feedbackPt: string
+  reactionMs: number
+  state: StructureState
+}
+
+export interface EarAttemptResponse {
+  pass: boolean
+  expected: string
+  wordDiff: EarWordDiff[]
+  connectedNotePt: string
+  feedbackPt: string
+  state: StructureState
 }
 
 export interface RealContextChallenge {
@@ -154,11 +259,17 @@ export interface StructureState {
   itemId: string
   roadmapNodeId?: string
   status: StructureStatus
+  priority?: 'normal' | 'high' | 'critical'
   foundationSeenAt?: string | null
   writtenProven: boolean
   writtenProvenAt?: string | null
   spokenProven: boolean
   spokenProvenAt?: string | null
+  callanM2Proven?: boolean
+  earProven?: boolean
+  discourseProven?: boolean
+  lastReactionMs?: number
+  lastDrillIdx?: number
   fsrsState: string
   stability: number
   difficulty: number
@@ -177,6 +288,7 @@ export interface TutorPreferences {
   dailyGoalMinutes: number
   foundationPace: 'normal' | 'fast_2x'
   foundationMode: 'mixed' | 'oral_only'
+  handsFree?: boolean
 }
 
 export interface TextXRay {
@@ -185,14 +297,33 @@ export interface TextXRay {
   newForFoundation: number
 }
 
+export type TutorStepKind =
+  | 'micro_lesson'
+  | 'callan_m2'
+  | 'real_ear'
+  | 'live_conversation'
+  | 'immersion_i1'
+  | 'foundation'
+  | 'surgical_card'
+  | 'real_context'
+  | 'unexpected_challenge'
+  | 'context_card'
+
 export interface TutorStep {
   id: string
-  kind: 'foundation' | 'surgical_card' | 'real_context' | 'unexpected_challenge' | 'context_card'
+  kind: TutorStepKind
+  pillar?: 'ensino' | 'callan' | 'ouvido' | 'conversa' | 'imersao'
+  priority?: 'normal' | 'high' | 'critical'
   stage: 'foundation' | 'vocab' | 'grammar' | 'expressions' | 'context'
   reason: string
   estimatedSeconds: number
   itemId?: string
+  drillIdx?: number
   unexpected?: boolean
+  callanDrill?: FoundationDrill
+  earDrill?: EarDrill
+  conversation?: ConversationPreview
+  immersion?: ImmersionStory
   card?: Card
   challenge?: RealContextChallenge
 }
@@ -200,6 +331,7 @@ export interface TutorStep {
 export interface TutorSession {
   language: string
   locale: string
+  estimatedCefr?: string
   mode: 'daily' | 'text'
   textId?: string
   title: string
@@ -303,6 +435,7 @@ export interface LanguageDetail extends Counts {
   regressed?: number
   dailyGoalMinutes?: number
   tutorDue?: number
+  criticalDue?: number
   stages?: StageInfo[]
   areas: Partial<Record<Area, { total: number; seen: number; fixed: number }>>
   texts: TextRow[]
@@ -350,7 +483,7 @@ export interface Item {
   subcategory?: string
   roadmapNodeId?: string
   stage?: 1 | 2 | 3
-  source?: 'text' | 'standalone'
+  source?: 'text' | 'standalone' | 'proactive'
   label: string
   say?: string
   meaning: string
@@ -654,6 +787,147 @@ export function getRoadmap(code: string): Promise<RoadmapView> {
   return call<RoadmapView>('GET', `${at(code)}/roadmap`)
 }
 
+// --- Spec 014: 4 Fluency Engines API Client ---
+
+async function postMultipartOrJson<T>(path: string, formBuilder: (() => FormData) | null, jsonBody: unknown): Promise<T> {
+  if (formBuilder) {
+    let response: Response
+    try {
+      response = await fetch(`${env.apiUrl}${path}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Estudo': '1' },
+        body: formBuilder(),
+      })
+    } catch {
+      throw new ApiError(0, 'offline')
+    }
+    const answer = (await response.json().catch(() => ({}))) as Record<string, unknown>
+    if (!response.ok) {
+      const { error, ...data } = answer
+      throw new ApiError(response.status, typeof error === 'string' ? error : 'internal_error', data)
+    }
+    return answer as T
+  }
+  return call<T>('POST', path, jsonBody)
+}
+
+export function submitCallanAnswer(
+  code: string,
+  params: {
+    itemId: string
+    drillIdx: number
+    channel: 'speak' | 'write'
+    response?: string
+    audio?: Blob
+    reactionMs: number
+    usedHelp: boolean
+  },
+): Promise<CallanAttemptResponse> {
+  const path = `${at(code)}/callan/answer`
+  if (params.channel === 'speak' && params.audio) {
+    return postMultipartOrJson<CallanAttemptResponse>(
+      path,
+      () => {
+        const form = new FormData()
+        form.append('audio', params.audio!, 'callan.wav')
+        form.append('itemId', params.itemId)
+        form.append('drillIdx', String(params.drillIdx))
+        form.append('channel', 'speak')
+        form.append('reactionMs', String(params.reactionMs))
+        if (params.usedHelp) form.append('usedHelp', 'true')
+        if (params.response) form.append('response', params.response)
+        return form
+      },
+      null,
+    )
+  }
+  return call<CallanAttemptResponse>('POST', path, {
+    itemId: params.itemId,
+    drillIdx: params.drillIdx,
+    channel: params.channel,
+    response: params.response ?? '',
+    reactionMs: params.reactionMs,
+    usedHelp: params.usedHelp,
+  })
+}
+
+export function submitEarAnswer(
+  code: string,
+  params: {
+    itemId: string
+    kind: 'dictation' | 'contrast'
+    expected: string
+    accept?: string[]
+    response: string
+    usedHelp?: boolean
+  },
+): Promise<EarAttemptResponse> {
+  return call<EarAttemptResponse>('POST', `${at(code)}/ear/answer`, params)
+}
+
+export function startConversation(
+  code: string,
+  params: { targetItemIds?: string[]; channel?: 'speak' | 'write' } = {},
+): Promise<ConversationSession> {
+  return call<ConversationSession>('POST', `${at(code)}/conversations`, params)
+}
+
+export function submitConversationTurn(
+  code: string,
+  conversationId: string,
+  params: { channel: 'speak' | 'write'; text?: string; audio?: Blob; finish?: boolean },
+): Promise<ConversationSession> {
+  const path = `${at(code)}/conversations/${encodeURIComponent(conversationId)}/turn`
+  if (params.channel === 'speak' && params.audio) {
+    return postMultipartOrJson<ConversationSession>(
+      path,
+      () => {
+        const form = new FormData()
+        form.append('audio', params.audio!, 'conversa.wav')
+        form.append('channel', 'speak')
+        if (params.text) form.append('text', params.text)
+        if (params.finish) form.append('finish', 'true')
+        return form
+      },
+      null,
+    )
+  }
+  return call<ConversationSession>('POST', path, {
+    channel: params.channel,
+    text: params.text ?? '',
+    finish: Boolean(params.finish),
+  })
+}
+
+export function assessImmersionRound(
+  code: string,
+  params: { immersionKey: string; round: 1 | 2; previousWpm?: number; transcript?: string; audio?: Blob },
+): Promise<ImmersionAssessResponse> {
+  const path = `${at(code)}/immersion/assess`
+  if (params.audio) {
+    return postMultipartOrJson<ImmersionAssessResponse>(
+      path,
+      () => {
+        const form = new FormData()
+        form.append('audio', params.audio!, `imersao_r${params.round}.wav`)
+        form.append('immersionKey', params.immersionKey)
+        form.append('round', String(params.round))
+        if (params.previousWpm) form.append('previousWpm', String(params.previousWpm))
+        if (params.transcript) form.append('transcript', params.transcript)
+        return form
+      },
+      null,
+    )
+  }
+  return call<ImmersionAssessResponse>('POST', path, {
+    immersionKey: params.immersionKey,
+    round: params.round,
+    previousWpm: params.previousWpm ?? 0,
+    transcript: params.transcript ?? '',
+  })
+}
+
 /** The model voice saying a sentence (mp3, cached on the server). */
 export async function speechAudio(text: string, locale: string): Promise<Blob> {
   // in the Drive and in this browser there is no server voice: the browser's voice says it
@@ -712,7 +986,7 @@ export function langsMessage(error: unknown): string {
     case 'invalid_terms':
       return 'Digite entre 1 e 50 palavras ou termos (um por linha).'
     case 'audio_too_long':
-      return 'A gravação passou de 10 segundos. Tente falar a frase de forma mais direta.'
+      return 'A gravação passou do limite de tempo permitido. Tente falar de forma mais direta.'
     case 'audio_invalid':
       return 'Não consegui ouvir som claro na gravação. Fale perto do microfone e tente de novo.'
     case 'recording_expired':

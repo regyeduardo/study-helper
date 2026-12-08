@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -23,11 +25,66 @@ func Open(path string) (*sql.DB, error) {
 	}
 	// SQLite writes one at a time: one connection avoids "database is locked" between writers.
 	db.SetMaxOpenConns(1)
+	if err := backupBefore0013IfNeeded(db, path); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err := Migrate(db); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// backupBefore0013IfNeeded creates a verified VACUUM INTO snapshot in <dir>/copias/ before applying
+// 0013_languages_fluency_v2.sql whenever the database already contains legacy language rows (CLAUDE.md rule).
+func backupBefore0013IfNeeded(db *sql.DB, path string) error {
+	cleanPath := strings.TrimSpace(path)
+	if cleanPath == "" || cleanPath == ":memory:" || strings.HasPrefix(cleanPath, "file::memory:") {
+		return nil
+	}
+	var hasMigrationsTable int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'`).Scan(&hasMigrationsTable); err != nil || hasMigrationsTable == 0 {
+		return nil
+	}
+	var applied int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE name = '0013_languages_fluency_v2.sql'`).Scan(&applied); err != nil || applied > 0 {
+		return nil
+	}
+	totalRows := 0
+	for _, tbl := range []string{"lang_texts", "lang_items", "lang_cards", "lang_answers"} {
+		var exists int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, tbl).Scan(&exists); err != nil || exists == 0 {
+			continue
+		}
+		var n int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM ` + tbl).Scan(&n); err == nil {
+			totalRows += n
+		}
+	}
+	if totalRows == 0 {
+		return nil
+	}
+
+	backupDir := filepath.Join(filepath.Dir(cleanPath), "copias")
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		return fmt.Errorf("create pre-0013 backup dir: %w", err)
+	}
+	backupFile := filepath.Join(backupDir, fmt.Sprintf("estudo-pre-0013-%s.db", time.Now().UTC().Format("20060102-150405.000000000Z")))
+	escaped := strings.ReplaceAll(backupFile, "'", "''")
+	if _, err := db.Exec(`VACUUM INTO '` + escaped + `'`); err != nil {
+		return fmt.Errorf("pre-0013 vacuum into backup: %w", err)
+	}
+	bdb, err := sql.Open("sqlite", backupFile)
+	if err != nil {
+		return fmt.Errorf("open pre-0013 backup for verification: %w", err)
+	}
+	defer bdb.Close()
+	var check string
+	if err := bdb.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		return fmt.Errorf("pre-0013 backup integrity_check failed: %q (%v)", check, err)
+	}
+	return nil
 }
 
 // OpenRead opens the same database for reading only (spec 007, research R5): up to 4 connections that never write, so reads do not wait
