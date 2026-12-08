@@ -57,6 +57,9 @@ export interface StandaloneTerm {
   stage: 1 | 2 | 3
   area: Area
   kind: string
+  axis?: string
+  subcategory?: string
+  status?: StructureStatus
   cardCount: number
   due: boolean
   known: boolean
@@ -69,6 +72,8 @@ export interface AddedTerm {
   stage: 1 | 2 | 3
   area: Area
   kind: string
+  axis?: string
+  subcategory?: string
   reused: boolean
   cardCount: number
 }
@@ -80,10 +85,224 @@ export interface AddTermsResult {
   items: AddedTerm[]
 }
 
+export type StructureStatus = 'unseen' | 'acquiring' | 'partial' | 'mastered' | 'regressed'
+
+export interface VerbParadigm {
+  base?: string
+  past?: string
+  participle?: string
+  ing?: string
+  thirdPerson?: string
+}
+
+export interface TenseMatrix {
+  affirmative?: string
+  negative?: string
+  question?: string
+}
+
+export interface ContrastItem {
+  other: string
+  difference: string
+}
+
+export interface DecisionMap {
+  useWhen?: string
+  contrastWith?: ContrastItem[]
+}
+
+export interface ItemMold {
+  classLabel?: string
+  subcategory?: string
+  ruleShort?: string
+  paradigm?: VerbParadigm
+  matrix?: TenseMatrix
+  decisionMap?: DecisionMap
+  regency?: string
+  morphology?: string
+  position?: string
+  registerLevel?: string
+  trapPtBr?: string
+}
+
+export interface FoundationDrill {
+  kind: 'repeat' | 'answer' | 'contrast' | string
+  promptPt: string
+  promptTarget?: string
+  cue?: string
+  target: string
+  accept?: string[]
+  tokens?: string[]
+}
+
+export interface RealContextChallenge {
+  id?: string
+  challengeKey?: string
+  variantGroup?: string
+  stage?: 1 | 2 | 3
+  cefr?: string
+  recommendedChannel?: 'write' | 'speak'
+  situationPt: string
+  promptText: string
+  promptAudio?: string
+  targetItemIds: string[]
+  expectedConcepts?: string[]
+  sampleAnswer?: string
+}
+
+export interface StructureState {
+  itemId: string
+  roadmapNodeId?: string
+  status: StructureStatus
+  foundationSeenAt?: string | null
+  writtenProven: boolean
+  writtenProvenAt?: string | null
+  spokenProven: boolean
+  spokenProvenAt?: string | null
+  fsrsState: string
+  stability: number
+  difficulty: number
+  dueAt?: string | null
+  lastReviewAt?: string | null
+  scheduledDays: number
+  reps: number
+  lapses: number
+  consecutiveFails: number
+  lastUnexpectedAt?: string | null
+  lastTransition?: string
+  lastTransitionAt?: string | null
+}
+
+export interface TutorPreferences {
+  dailyGoalMinutes: number
+  foundationPace: 'normal' | 'fast_2x'
+  foundationMode: 'mixed' | 'oral_only'
+}
+
+export interface TextXRay {
+  freshCovered: number
+  immediateReview: number
+  newForFoundation: number
+}
+
+export interface TutorStep {
+  id: string
+  kind: 'foundation' | 'surgical_card' | 'real_context' | 'unexpected_challenge' | 'context_card'
+  stage: 'foundation' | 'vocab' | 'grammar' | 'expressions' | 'context'
+  reason: string
+  estimatedSeconds: number
+  itemId?: string
+  unexpected?: boolean
+  card?: Card
+  challenge?: RealContextChallenge
+}
+
+export interface TutorSession {
+  language: string
+  locale: string
+  mode: 'daily' | 'text'
+  textId?: string
+  title: string
+  dailyGoalMinutes: number
+  estimatedMinutes: number
+  preferences: TutorPreferences
+  xray: TextXRay
+  steps: TutorStep[]
+  items: Record<string, Item>
+  structureStates: Record<string, StructureState>
+  equivalences: string[][]
+  lines: string[]
+}
+
+export interface ContextItemResult {
+  itemId: string
+  passed: boolean
+  avoided: boolean
+  feedbackPt: string
+  newStatus: StructureStatus
+  writtenProven: boolean
+  spokenProven: boolean
+  dueAt: string
+}
+
+export interface RoadmapChange {
+  nodeId: string
+  from: StructureStatus
+  to: StructureStatus
+  delta: 'progressed' | 'regressed' | 'unchanged'
+}
+
+export interface AssessContextResponse {
+  pass: boolean
+  channel: 'write' | 'speak'
+  transcript: string
+  overallFeedbackPt: string
+  correction: string
+  itemResults: ContextItemResult[]
+  fireCredited: string[]
+  roadmapChanges: RoadmapChange[]
+  remediationItemIds: string[]
+  speech?: SpeechAssessment | null
+}
+
+export interface RoadmapNodeView {
+  id: string
+  cefr: string
+  axis: string
+  category: string
+  title: string
+  description: string
+  prerequisites: string[]
+  status: StructureStatus
+  evidenceCount: number
+  lastDelta?: 'progressed' | 'regressed'
+  lastDeltaAt?: string | null
+}
+
+export interface RoadmapLevelView {
+  cefr: string
+  label: string
+  mastered: number
+  partial: number
+  total: number
+  nodes: RoadmapNodeView[]
+}
+
+export interface RoadmapEvent {
+  nodeId: string
+  title: string
+  cefr: string
+  at: string
+}
+
+export interface RoadmapView {
+  language: string
+  estimatedCefr: string
+  calibrated: boolean
+  summary: {
+    total: number
+    mastered: number
+    partial: number
+    acquiring: number
+    regressed: number
+    unseen: number
+  }
+  recentProgressions: RoadmapEvent[]
+  recentRegressions: RoadmapEvent[]
+  levels: RoadmapLevelView[]
+}
+
 export interface LanguageDetail extends Counts {
   code: string
   name: string
   locale: string
+  estimatedCefr?: string
+  mastered?: number
+  partial?: number
+  acquiring?: number
+  regressed?: number
+  dailyGoalMinutes?: number
+  tutorDue?: number
   stages?: StageInfo[]
   areas: Partial<Record<Area, { total: number; seen: number; fixed: number }>>
   texts: TextRow[]
@@ -127,6 +346,9 @@ export interface Card {
 export interface Item {
   area: Area
   kind: string
+  axis?: string
+  subcategory?: string
+  roadmapNodeId?: string
   stage?: 1 | 2 | 3
   source?: 'text' | 'standalone'
   label: string
@@ -139,6 +361,8 @@ export interface Item {
   ex?: string[]
   needs?: string[]
   facets?: Record<string, string>
+  mold?: ItemMold
+  foundationDrills?: FoundationDrill[]
   test: Card[]
 }
 
@@ -152,12 +376,17 @@ export interface LanguageText {
   equivalences: string[][]
   items: Record<string, Item>
   practice: Card[]
+  challenges?: RealContextChallenge[]
   context: Card[]
   facets: { id: string; area: string; name: string }[]
   /** What the text's items need and came from other texts (tested and taught after a wrong answer; never the text's own items). */
   needed?: Record<string, Item>
   /** FSRS state of each card of the text the person has answered (spec 004, 24/11: "é por card"); the others are new. */
   schedules?: Record<string, Schedule>
+  /** Honest dual-channel mastery state per item (Spec 013). */
+  structureStates?: Record<string, StructureState>
+  /** 2-day cutoff summary for this text (Spec 013). */
+  xray?: TextXRay
 }
 
 export interface ReviewSession extends LanguageText {
@@ -199,11 +428,12 @@ export interface SpeechAssessment {
 export interface AnswerBody {
   textId: string
   cardId: string
-  stage: 'test' | 'practice' | 'context' | 'vocab' | 'grammar' | 'expressions' | 'review'
+  stage: 'foundation' | 'test' | 'practice' | 'context' | 'vocab' | 'grammar' | 'expressions' | 'review' | 'tutor'
   promptLang: 'native' | 'target'
   answer: string
   ok: boolean | null
   retry: boolean
+  dontKnow?: boolean
   recordingId?: string
   proofs?: ProofResult[]
   /** The card's FSRS state after this answer (none when skipped). */
@@ -321,6 +551,109 @@ export async function assessSpeech(params: { audio: Blob; expected: string; lang
 
 export const recordingUrl = (id: string) => `${env.apiUrl}/v1/speech/recordings/${encodeURIComponent(id)}`
 
+// --- Spec 013: Tutor Dinâmico, Etapa 0 (Fundação), Desafios de Situação Real, Roadmap A1–C2 e Preferências ---
+
+const DEFAULT_PREFS: TutorPreferences = { dailyGoalMinutes: 15, foundationPace: 'normal', foundationMode: 'mixed' }
+
+export async function getTutorPreferences(): Promise<TutorPreferences> {
+  if (inBrowser()) {
+    try {
+      const raw = localStorage.getItem('estudo:tutor-prefs')
+      if (raw) return { ...DEFAULT_PREFS, ...(JSON.parse(raw) as Partial<TutorPreferences>) }
+    } catch {
+      /* ignore */
+    }
+    return DEFAULT_PREFS
+  }
+  return call<TutorPreferences>('GET', '/v1/languages/preferences')
+}
+
+export async function saveTutorPreferences(prefs: TutorPreferences): Promise<TutorPreferences> {
+  if (inBrowser()) {
+    try {
+      localStorage.setItem('estudo:tutor-prefs', JSON.stringify(prefs))
+    } catch {
+      /* ignore */
+    }
+    return prefs
+  }
+  return call<TutorPreferences>('PUT', '/v1/languages/preferences', prefs)
+}
+
+export function getTutorSession(code: string, opts: { textId?: string; minutes?: number } = {}): Promise<TutorSession> {
+  const qs = new URLSearchParams()
+  if (opts.textId) qs.set('textId', opts.textId)
+  if (opts.minutes) qs.set('minutes', String(opts.minutes))
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return call<TutorSession>('GET', `${at(code)}/tutor${suffix}`)
+}
+
+export function completeFoundation(code: string, body: { itemId: string; textId?: string; completedDrills?: number }): Promise<StructureState> {
+  if (inBrowser()) {
+    const due = new Date(Date.now() + 35 * 60 * 1000).toISOString()
+    return Promise.resolve({
+      itemId: body.itemId,
+      status: 'acquiring',
+      foundationSeenAt: new Date().toISOString(),
+      writtenProven: false,
+      spokenProven: false,
+      fsrsState: 'learning',
+      stability: 0,
+      difficulty: 5,
+      dueAt: due,
+      scheduledDays: 0,
+      reps: 0,
+      lapses: 0,
+      consecutiveFails: 0,
+    })
+  }
+  return call<StructureState>('POST', `${at(code)}/foundation/complete`, body)
+}
+
+export async function assessContext(
+  code: string,
+  params: { challengeId?: string; challengeKey?: string; channel: 'write' | 'speak'; response?: string; audio?: Blob; unexpected?: boolean },
+): Promise<AssessContextResponse> {
+  if (langPlace() !== 'app') throw new ApiError(0, 'speech_requires_app')
+  if (params.channel === 'speak' && params.audio) {
+    const form = new FormData()
+    form.append('audio', params.audio, 'contexto.wav')
+    form.append('channel', 'speak')
+    if (params.challengeId) form.append('challengeId', params.challengeId)
+    if (params.challengeKey) form.append('challengeKey', params.challengeKey)
+    if (params.response) form.append('response', params.response)
+    if (params.unexpected) form.append('unexpected', 'true')
+    let response: Response
+    try {
+      response = await fetch(`${env.apiUrl}${at(code)}/assess-context`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Estudo': '1' },
+        body: form,
+      })
+    } catch {
+      throw new ApiError(0, 'offline')
+    }
+    const answer = (await response.json().catch(() => ({}))) as Record<string, unknown>
+    if (!response.ok) {
+      const { error, ...data } = answer
+      throw new ApiError(response.status, typeof error === 'string' ? error : 'internal_error', data)
+    }
+    return answer as unknown as AssessContextResponse
+  }
+  return call<AssessContextResponse>('POST', `${at(code)}/assess-context`, {
+    challengeId: params.challengeId,
+    challengeKey: params.challengeKey,
+    channel: params.channel,
+    response: params.response ?? '',
+    unexpected: Boolean(params.unexpected),
+  })
+}
+
+export function getRoadmap(code: string): Promise<RoadmapView> {
+  return call<RoadmapView>('GET', `${at(code)}/roadmap`)
+}
+
 /** The model voice saying a sentence (mp3, cached on the server). */
 export async function speechAudio(text: string, locale: string): Promise<Blob> {
   // in the Drive and in this browser there is no server voice: the browser's voice says it
@@ -384,8 +717,12 @@ export function langsMessage(error: unknown): string {
       return 'Não consegui ouvir som claro na gravação. Fale perto do microfone e tente de novo.'
     case 'recording_expired':
       return 'Esta gravação passou de 30 dias e não está mais disponível.'
+    case 'response_required':
+      return 'Escreva ou grave sua resposta antes de enviar.'
+    case 'invalid_preferences':
+      return 'Escolha uma meta entre 5 e 120 minutos.'
     case 'speech_requires_app':
-      return 'A prova de pronúncia usa a estrutura do app. Você pode clicar em "Pular (não conta)" ou ligar em Configurações › Outros.'
+      return 'A avaliação de contexto real e pronúncia usa a estrutura do app. Ligue em Configurações › Outros.'
     default:
       return apiMessage(error)
   }

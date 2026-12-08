@@ -5,16 +5,28 @@ import { Icon } from '@/components/ui/Icon'
 import { type Answer, choices, type Result, type Slot, spoken } from '@/lib/langs/listen'
 import { sayAll, stop } from '@/lib/langs/voice'
 
-/** "Ouvir" and "Devagar": the model voice says the card's sentences; the first time it plays by itself. */
-export function Player({ texts, locale, autoPlay = true }: { texts: string[]; locale: string; autoPlay?: boolean }) {
+/** "Ouvir" and "Devagar": the model voice says the card's sentences; supports Callan fast 2× mode in Stage 0. */
+export function Player({
+  texts,
+  locale,
+  autoPlay = true,
+  fast = false,
+  repeatTwice = false,
+}: {
+  texts: string[]
+  locale: string
+  autoPlay?: boolean
+  fast?: boolean
+  repeatTwice?: boolean
+}) {
   const [playing, setPlaying] = useState<'normal' | 'slow' | null>(null)
   const alive = useRef(true)
   const run = async (slow: boolean) => {
     setPlaying(slow ? 'slow' : 'normal')
-    await sayAll(texts, locale, { slow })
+    await sayAll(texts, locale, { slow, fast: !slow && fast, repeatTwice: !slow && repeatTwice })
     if (alive.current) setPlaying(null)
   }
-  const key = texts.join('|')
+  const key = `${texts.join('|')}:${fast ? '1' : '0'}:${repeatTwice ? '2' : '1'}`
   useEffect(() => {
     alive.current = true
     const timer = autoPlay ? setTimeout(() => void run(false), 250) : null
@@ -29,7 +41,7 @@ export function Player({ texts, locale, autoPlay = true }: { texts: string[]; lo
     <div className="lg-play">
       <button type="button" className="btn lg-play-main" onClick={() => void run(false)} aria-pressed={playing === 'normal'}>
         <Icon name="play" />
-        {playing === 'normal' ? 'Tocando…' : 'Ouvir'}
+        {playing === 'normal' ? 'Tocando…' : fast && repeatTwice ? 'Ouvir (2× rápido)' : 'Ouvir'}
       </button>
       <button type="button" className="btn quiet" onClick={() => void run(true)} aria-pressed={playing === 'slow'}>
         Devagar

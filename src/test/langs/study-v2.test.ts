@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { Card, LanguageText } from '@/controllers/langs.controller'
 import { fixBlanks, gapAmbiguityProblem, stripDuplicateGapText, tautologicalTargetOptions, textContextProblem } from '@/lib/langs/generate/validate'
-import { answer, currentOf, goTo, type Knowledge, langOf, partLeft, PARTS, prune, SHOWN, startStudy, type StudyState, taught } from '@/lib/langs/study'
+import { answer, currentOf, goTo, type Knowledge, langOf, partLeft, PARTS, prune, SHOWN, skipFoundation, startStudy, type StudyState, taught } from '@/lib/langs/study'
 import { cardStage, stageOf, stageSlug } from '@/lib/langs/stage'
 
 const mc = (id: string, extra: Partial<Card> = {}): Card => ({
@@ -53,33 +53,39 @@ function makeText(): LanguageText {
   }
 }
 
-describe('Idiomas v2 — 4 etapas, speak habilitado e idioma-alvo progressivo', () => {
-  it('mapeia área/tipo deterministicamente para etapas 1, 2 e 3', () => {
+describe('Idiomas Tutor (Spec 013) — 5 etapas, speak habilitado e idioma-alvo progressivo', () => {
+  it('mapeia área/tipo deterministicamente para etapas 0..4', () => {
     expect(stageOf('lexico', 'word')).toBe(1)
     expect(stageOf('gramatica', 'structure')).toBe(2)
     expect(stageOf('fonologia', 'linking')).toBe(2)
     expect(stageOf('lexico', 'phrasal_verb')).toBe(3)
     expect(stageOf('semantica', 'sense')).toBe(3)
+    expect(stageSlug(0)).toBe('foundation')
     expect(stageSlug(1)).toBe('vocab')
     expect(stageSlug(2)).toBe('grammar')
     expect(stageSlug(3)).toBe('expressions')
     expect(stageSlug(4)).toBe('context')
   })
 
-  it('habilita speak em SHOWN e organiza o estudo nas 4 etapas clicáveis', () => {
+  it('habilita speak em SHOWN e organiza o estudo nas 5 etapas clicáveis (com Fundação pulável)', () => {
     expect(SHOWN).toContain('speak')
-    expect(PARTS).toEqual(['vocab', 'grammar', 'expressions', 'context'])
+    expect(PARTS).toEqual(['foundation', 'vocab', 'grammar', 'expressions', 'context'])
 
     const t = makeText()
     const state = startStudy(t, {}, NOW, none)
-    expect(state.step).toBe('vocab')
+    expect(state.step).toBe('foundation')
+    expect(partLeft(state, 'foundation')).toBe(3)
     expect(partLeft(state, 'vocab')).toBe(2) // item rain + practice p_vocab
     expect(partLeft(state, 'grammar')).toBe(1) // item used_to
     expect(partLeft(state, 'expressions')).toBe(2) // item take_off + practice p_expr_speak
     expect(partLeft(state, 'context')).toBe(1) // c1
 
+    // Skipping Fundação moves straight to Vocabulário
+    const skipped = skipFoundation(state)
+    expect(skipped.step).toBe('vocab')
+
     // Switching stages preserves position independently
-    const inExpr = goTo(state, 'expressions')
+    const inExpr = goTo(skipped, 'expressions')
     expect(inExpr.step).toBe('expressions')
     const curExpr = currentOf(inExpr, t)
     expect(curExpr.kind).toBe('card')
@@ -91,20 +97,21 @@ describe('Idiomas v2 — 4 etapas, speak habilitado e idioma-alvo progressivo', 
     expect(partLeft(backToVocab, 'vocab')).toBe(2)
   })
 
-  it('errou um item -> ensina e testa de novo dentro da etapa até concluir todas as 4 etapas', () => {
+  it('errou um item -> mostra LearnCard e segue adiante SEM reteste imediato (piso > 30 min)', () => {
     const t = makeText()
-    let state = startStudy(t, {}, NOW, none)
+    let state = skipFoundation(startStudy(t, {}, NOW, none))
     state = answer(state, t, {}, false, 'native')
     const teachCur = currentOf(state, t)
     expect(teachCur.kind).toBe('teach')
     state = taught(state)
-    const retryCur = currentOf(state, t)
-    expect(retryCur.kind === 'card' && retryCur.card.id).toBe('rain_2')
+    const nextCur = currentOf(state, t)
+    // Moves to next distinct card (p_vocab), NOT rain_2 immediate retry!
+    expect(nextCur.kind === 'card' && nextCur.card.id).toBe('p_vocab')
   })
 
   it('começa em português para item novo e passa para o idioma estudado conforme domínio (recuando após 2 erros seguidos)', () => {
     const t = makeText()
-    const state = startStudy(t, {}, NOW, none)
+    const state = skipFoundation(startStudy(t, {}, NOW, none))
     const rainCard = t.items.rain.test[0]
 
     // Brand-new item without knowledge starts in native PT

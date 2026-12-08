@@ -87,11 +87,18 @@ type TextRow struct {
 type Detail struct {
 	Language
 	Counts
-	Stages          []StageInfo          `json:"stages"`
-	Areas           map[string]AreaCount `json:"areas"`
-	Texts           []TextRow            `json:"texts"`
-	Standalone      []StandaloneTerm     `json:"standalone"`
-	StandaloneCount int                  `json:"standaloneCount"`
+	EstimatedCEFR    string               `json:"estimatedCefr,omitempty"`
+	Mastered         int                  `json:"mastered"`
+	Partial          int                  `json:"partial"`
+	Acquiring        int                  `json:"acquiring"`
+	Regressed        int                  `json:"regressed"`
+	DailyGoalMinutes int                  `json:"dailyGoalMinutes"`
+	TutorDue         int                  `json:"tutorDue"`
+	Stages           []StageInfo          `json:"stages"`
+	Areas            map[string]AreaCount `json:"areas"`
+	Texts            []TextRow            `json:"texts"`
+	Standalone       []StandaloneTerm     `json:"standalone"`
+	StandaloneCount  int                  `json:"standaloneCount"`
 }
 
 // AddLanguage makes a language for the account. A known code comes with its name and voice; another needs a name.
@@ -282,6 +289,35 @@ func LanguageDetail(db *sql.DB, user, code string, now time.Time) (Detail, error
 	if terms, err := ListStandaloneTerms(db, user, l.Code, now); err == nil {
 		d.Standalone = terms
 		d.StandaloneCount = len(terms)
+	}
+	if prefs, err := GetTutorPreferences(db, user); err == nil {
+		d.DailyGoalMinutes = prefs.DailyGoalMinutes
+	} else {
+		d.DailyGoalMinutes = defaultDailyGoalMinutes
+	}
+	if structStates, err := LoadStructureStates(db, user, l.Code, nil); err == nil {
+		cutoff := Stamp(now.Add(EarlyReviewCutoff))
+		for _, st := range structStates {
+			switch st.Status {
+			case StatusMastered:
+				d.Mastered++
+			case StatusPartial:
+				d.Partial++
+			case StatusAcquiring:
+				d.Acquiring++
+			case StatusRegressed:
+				d.Regressed++
+			}
+			if st.Status == StatusRegressed || (st.DueAt != nil && *st.DueAt <= cutoff) {
+				d.TutorDue++
+			}
+		}
+		if unseenCount := d.Items - len(structStates); unseenCount > 0 {
+			d.TutorDue += unseenCount
+		}
+	}
+	if rm, err := GetRoadmap(db, user, l.Code, now); err == nil {
+		d.EstimatedCEFR = rm.EstimatedCEFR
 	}
 	return d, nil
 }
@@ -544,13 +580,17 @@ type Text struct {
 	Locale   string  `json:"locale"`
 	Title    string  `json:"title"`
 	Status   string  `json:"status"`
-	Content          // lines, items, practice, context, equivalences
+	Content          // lines, items, practice, challenges, context, equivalences
 	Facets   []Facet `json:"facets"`
 	// Needed: what the text's items need (to the end) that came from other texts, with their test cards; the study tests and teaches
 	// them when an item of the text is answered wrong (US3/AC1). Never part of the text's own items.
 	Needed Items `json:"needed"`
 	// Schedules: the FSRS state of each card of the text (and of the needed items) the person has answered; the others are new.
 	Schedules map[string]Schedule `json:"schedules"`
+	// StructureStates holds honest dual-channel mastery state per item (Spec 013).
+	StructureStates map[string]StructureState `json:"structureStates,omitempty"`
+	// XRay summarizes the 2-day cutoff classification of this text's structures.
+	XRay *TextXRay `json:"xray,omitempty"`
 }
 
 type textRow struct {

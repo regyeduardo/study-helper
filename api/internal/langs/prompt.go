@@ -52,20 +52,21 @@ THE PIECE:
 	return b.String()
 }
 
-// TermsPrompt builds a single compact batched prompt for standalone words/terms (Constitution Principle VI: 1 AI call for N terms).
+// TermsPrompt builds a single compact batched prompt for standalone words, expressions OR specific grammar topics
+// (Spec 013 FR-010 + Constitution Principle VI: 1 AI call for N terms/topics).
 func TermsPrompt(languageName, code string, terms []string, known []BaseItem) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, `You write standalone study items for a Brazilian learning %s (code "%s").
-The learner added the following words, phrases, phrasal verbs, collocations or grammar structures (one per line).
-Create ONE item in "items" for EACH term listed below — classify each accurately with "area" and "kind" (Stage 1 = word; Stage 2 = structure/contraction/spoken_form/sound/stress/linking/spelling/register; Stage 3 = phrasal_verb/collocation/idiom/fixed_expression/sense/function/discourse).
-Each item MUST have 2 or 3 test cards exercising DIFFERENT senses (mix of reading/writing, listening, and speaking with type="speak"), using natural generic standalone sentences of %s (NEVER reference any source text, song, author or plot; NO "dp").
-STRICT LANGUAGE LOCK: All target-language fields ("label", "say", "text", "answer", "tokens", "target", "qEn", "optsEn") MUST be in %s — NEVER English unless %s IS English ("qEn"/"optsEn" are legacy key names for %s).
-ALWAYS include "qEn" (in %s) and "optsEn" when appropriate. Keep "practice": [] and "context": [].
+	fmt.Fprintf(&b, `You are an expert language tutor creating reusable study material for a Brazilian learning %s (code "%s").
+The learner requested the following specific words, expressions, OR grammar topics (one per line, e.g. "Present Perfect vs Past Simple", "accuse someone of", "fuss"):
+Create ONE rich item in "items" for EACH requested entry — classified with the exact 2-level taxonomy ("axis" + "subcategory"), class-specific "mold" (verbs: full paradigm + regency; verb tenses: affirmative/negative/question matrix + SCOBA decisionMap "useWhen" & "contrastWith"; nouns/adjectives/adverbs/prepositions/pronouns: morphology/position/trapPtBr), 2–3 Callan-Hybrid "foundationDrills" (repeat/answer/contrast full-sentence drills), translated examples ("Target. = Português."), and 1–2 surgical test cards (listening/contrast/speak).
+Also include 1–2 "challenges" (Real Context Challenges: everyday communicative scenarios in %s provoking these target structures WITHOUT telling the learner which grammar rule to use).
+STRICT LANGUAGE LOCK: All target-language fields ("label", "say", "text", "answer", "tokens", "target", "qEn", "optsEn", "promptText", "sampleAnswer") MUST be strictly in %s — NEVER English unless %s IS English.
+Keep "practice": [] and "context": [].
 
-TERMS TO CREATE:
+SPECIFIC TERMS OR TOPICS TO CREATE:
 %s
 
-`, languageName, code, languageName, languageName, languageName, languageName, languageName, strings.Join(terms, "\n"))
+`, languageName, code, languageName, languageName, languageName, strings.Join(terms, "\n"))
 	if len(known) > 0 {
 		b.WriteString("EXISTING ITEM IDS (reuse id if identical, or reference in \"needs\"):\n")
 		for _, item := range known {
@@ -88,21 +89,50 @@ const promptRules = `ANSWER with ONE JSON object only (no text around it), with 
   "reuse": ["give_up"],              // ids of READY ITEMS this piece uses (not written again)
   "items": {
     "<id>": {                        // id: lower case letters, digits and _ ("give_up", "mind_v"); the same thing in another text has the same id
-      "area": "lexico",              // lexico | gramatica | semantica | fonologia | ortografia | registro | pragmatica
-      "kind": "phrasal_verb",        // word | fixed_expression | phrasal_verb | idiom | collocation | structure | contraction | spoken_form | sense | sound | stress | linking | spelling | register | function | discourse
-      "label": "give up",            // how it shows in the card
-      "say": "give up",              // optional: what the voice says, when different from label
-      "meaning": "desistir",         // in Portuguese
-      "word": "give", "pattern": "give up + -ing", "core": "...",   // REQUIRED when kind is "sense": the mother word, the pattern that identifies the sense, the central sense that links the others
-      "expl": "...",                 // concise explanation in Portuguese
-      "ex": ["Don't give up! = Não desista!"],
-      "needs": ["give", "up"],       // ids it needs to be known before (no cycles)
-      "facets": {"spoken": "...", "written": "...", "parts": "...", "meaning": "...", "senses": "...", "associations": "...", "grammar": "...", "collocations": "...", "use": "..."},  // only the ones that matter
-      "test": [ 2 or 3 closed cards of DIFFERENT senses (mix read/write, listen, and speak). They are shared with ALL learners in Stages 1–3: use clear generic everyday sentences of the studied language, NEVER reference the piece/song/singer/author/plot, NO "dp" ]
+      "area": "gramatica",           // legacy compatibility: lexico | gramatica | semantica | fonologia | ortografia | registro | pragmatica
+      "kind": "structure",           // word | fixed_expression | phrasal_verb | idiom | collocation | structure | contraction | spoken_form | sense | sound | stress | linking | spelling | register | function | discourse
+      "axis": "sistema_verbal",      // REQUIRED 2-level taxonomy (NEVER generic "lexico"): Stage 1 = verbo | substantivo | adjetivo | adverbio | pronome | determinante | conjuncao; Stage 2 = sistema_verbal | sintaxe | preposicao_regencia | sons_escrita; Stage 3 = phrasal_verb | collocation | expressao_fixa | polissemia | registro_pragmatica
+      "subcategory": "Present Continuous", // REQUIRED specific Brazilian Portuguese subcategory (e.g. "Verbo irregular", "Present Continuous", "Regência verbal", "Advérbio de frequência", "Vocativo informal")
+      "label": "be + -ing (Present Continuous)", // how it shows in Stage 0 and cards
+      "say": "She is staring at the window.",    // optional: what the voice says, when different from label
+      "meaning": "ação em andamento agora",      // in Portuguese
+      "word": "give", "pattern": "give up + -ing", "core": "...",   // REQUIRED when kind is "sense"
+      "expl": "...",                 // concise, crystal-clear explanation in Portuguese (15-second micro-rule)
+      "ex": ["I'm waiting for the bus. = Estou esperando o ônibus.", "She isn't working today. = Ela não está trabalhando hoje."], // ALWAYS everyday sentences with Portuguese translation ("Target. = Português.")
+      "needs": ["verb_to_be"],       // ids it needs to be known before (no cycles)
+      "mold": {                      // REQUIRED class-specific pedagogical blueprint:
+        "ruleShort": "Usa am/is/are + verbo-ing para o que acontece agora ou temporariamente.",
+        "paradigm": {"base": "lose", "past": "lost", "participle": "lost", "ing": "losing", "thirdPerson": "loses"}, // REQUIRED for verbs!
+        "matrix": {"affirmative": "She is working.", "negative": "She isn't working.", "question": "Is she working?"}, // REQUIRED for verb tenses/aspects & syntax!
+        "decisionMap": {"useWhen": "Ação acontecendo agora ou fase temporária.", "contrastWith": [{"other": "Present Simple (She works)", "difference": "Present Simple indica rotina/hábito; Present Continuous indica agora/temporário."}]}, // REQUIRED for tenses, prepositions, modals & tricky contrasts!
+        "regency": "accuse + pessoa + of + verbo-ing", // REQUIRED when verb/adjective demands a preposition
+        "morphology": "Contável/incontável, plural irregular, comparativo, etc.",
+        "trapPtBr": "Erro típico de brasileiros neste item."
+      },
+      "foundationDrills": [          // 2 or 3 Callan-Hybrid guided full-sentence drills for Stage 0 (Fundação):
+        {"kind": "repeat", "promptPt": "Ouça e repita em frase completa:", "target": "She is waiting outside.", "tokens": ["She", "is", "waiting", "outside."]},
+        {"kind": "answer", "promptPt": "Responda na negativa em frase completa:", "promptTarget": "Is she sleeping right now?", "cue": "No, she isn't ...", "target": "No, she isn't sleeping right now.", "accept": ["No, she is not sleeping right now."], "tokens": ["No,", "she", "isn't", "sleeping", "right", "now."]},
+        {"kind": "contrast", "promptPt": "Monte contrastando rotina vs agora (Todo dia ele corre, mas agora está descansando):", "target": "Every day he runs, but right now he is resting.", "tokens": ["Every", "day", "he", "runs,", "but", "right", "now", "he", "is", "resting."]}
+      ],
+      "facets": {"spoken": "...", "written": "...", "parts": "...", "meaning": "...", "senses": "...", "associations": "...", "grammar": "...", "collocations": "...", "use": "..."},
+      "test": [ 1 or 2 SURGICAL closed cards ONLY (prefer listen_mc, dictation_gap, find_diff, minimal_pair, stress, speak, or high-value situational contrast — cut obvious translation mc/tf bloat!). Every gap MUST carry an explicit Portuguese meaning clue in "q". NEVER introduce untaught external words as surprise distractors (e.g. never test "lose" using untaught "loose"). ]
     }
   },
-  "practice": [ closed cards practicing the LANGUAGE STRUCTURES from the piece across ALL senses (read, listen, write/order/dictation_gap, speak) using clear, natural, generic standalone sentences of the studied language — NEVER anchored to the plot, characters, singer, author, narrator or content of the piece; NO "dp" ],
-  "context":  [ the ONLY place for comprehension cards about the piece's content/story (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao; vary senses (mc, tf, listen_mc, gap, speak) ]
+  "practice": [ 2 to 5 SURGICAL closed cards across listening/dictation/minimal_pair/stress/situational contrast using everyday standalone sentences — NO repetitive bloat, NO text plot, NO "dp" ],
+  "challenges": [ 1 to 3 Real Context Challenges (everyday communicative scenarios OUTSIDE the song/text plot, each provoking 3 to 5 target item ids naturally WITHOUT telling the learner which grammar rule/tense to use):
+    {
+      "variantGroup": "v1",
+      "stage": 2,
+      "cefr": "A2",
+      "situationPt": "Um amigo mandou áudio perguntando por que o casal não se fala hoje. Explique que nenhum dos dois está ouvindo o outro agora porque ela o acusou de mentir.",
+      "promptText": "Hey, why aren't Mark and Sarah talking to each other today?",
+      "promptAudio": "Hey, why aren't Mark and Sarah talking to each other today?",
+      "targetItemIds": ["present_continuous", "accuse_of", "neither"],
+      "expectedConcepts": ["Present Continuous para agora", "accuse + pessoa + of + -ing", "neither of + verbo singular"],
+      "sampleAnswer": "Neither of them is listening right now because she accused him of lying."
+    }
+  ],
+  "context":  [ the ONLY place for comprehension cards about the piece's content/story (Day & Park), each with "dp": literal | reorganizacao | inferencia | previsao | avaliacao; vary senses ]
 }
 
 CARD: common fields "id" (unique in the whole answer), "type", "skill" (read | listen | speak), "q" (question in Portuguese), "qEn" (same question in the studied language), "covers" (item ids the card trains), "needs" (item ids needed to understand the question in the studied language), "expl" (shown after answering).

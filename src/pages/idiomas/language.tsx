@@ -18,18 +18,19 @@ import {
   type TextRow,
 } from '@/controllers/langs.controller'
 import { langPlace, useLangsPlace } from '@/lib/langs/browser'
-import { stageLabel } from '@/lib/langs/stage'
+import { stageLabel, taxonomyKicker } from '@/lib/langs/stage'
 import { paths } from '@/lib/paths'
 import { useLangsStore } from '@/stores/langs'
 import { useUiStore } from '@/stores/ui'
 import '@/styles/langs.css'
 
 /**
- * The page of a language (spec 011 / Idiomas v2):
- * - Unified general review banner ("Revisar agora (N)") pulling stages 1–3 (never context)
- * - 3 reusable stage overview cards (Vocabulário, Gramática, Expressões) + detailed CEFR areas table
- * - Standalone words & terms ("Palavras e termos avulsos") with instant catalog reuse & study
- * - Texts list with aligned action buttons and fixed "você já sabe X%"
+ * The page of a language (Spec 013 — Tutor Dinâmico para Fluência e Confiança):
+ * - Primary Tutor CTA ("Estudar agora") directing the learner based on daily goal, 2-day cutoff,
+ *   light spiral, and unexpected Real Context Challenges (no manual Roadmap node picking).
+ * - Honest mastery breakdown (Dominados [Escrita + Fala] · Parciais · Em aquisição · Precisa reforço)
+ *   + discreet link to Configurações › Idiomas for daily goal & read-only A1–C2 Roadmap.
+ * - Direct text cards (with Tutor active inside) + "+ Termo ou tópico" (words, expressions AND grammar topics).
  */
 
 export const AREAS: [Area, string][] = [
@@ -42,14 +43,83 @@ export const AREAS: [Area, string][] = [
   ['pragmatica', 'Uso e discurso'],
 ]
 
+function TutorHero({ code, detail }: { code: string; detail: LanguageDetail }) {
+  const navigate = useNavigate()
+  const ui = useUiStore()
+  const hasContent = detail.texts.some(t => t.status === 'ready') || (detail.standalone?.length ?? 0) > 0 || detail.items > 0
+  if (!hasContent) return null
+
+  const tutorDue = detail.tutorDue ?? detail.due
+  const goalMin = detail.dailyGoalMinutes ?? 15
+  const hasHonestStats = (detail.mastered ?? 0) + (detail.partial ?? 0) + (detail.acquiring ?? 0) + (detail.regressed ?? 0) > 0
+
+  return (
+    <section className="lg-tutor-hero" aria-label="Tutor dinâmico">
+      <div className="lg-tutor-hero-main">
+        <div className="lg-tutor-hero-head">
+          <span className="lg-tutor-badge">Seu Tutor</span>
+          {detail.estimatedCefr && <span className="lg-cefr-pill">Nível estimado: {detail.estimatedCefr}</span>}
+          <span className="faint">Meta diária: {goalMin} min</span>
+        </div>
+        <h3>
+          {tutorDue > 0
+            ? `${tutorDue} ${tutorDue === 1 ? 'estrutura pronta' : 'estruturas prontas'} para praticar agora`
+            : 'Sessão guiada disponível para reforço e fluência'}
+        </h3>
+        <p className="lg-tutor-hero-desc">
+          Combina Fundação ativa, espiral leve e desafios em situações reais na ordem ideal para você.
+        </p>
+
+        {hasHonestStats && (
+          <div className="lg-mastery-strip" aria-label="Domínio real das estruturas">
+            <span className="lg-m-chip mastered">
+              <b>{detail.mastered ?? 0}</b> dominados (Escrita + Fala)
+            </span>
+            <span className="lg-m-chip partial">
+              <b>{detail.partial ?? 0}</b> parciais
+            </span>
+            <span className="lg-m-chip acquiring">
+              <b>{detail.acquiring ?? 0}</b> em aquisição
+            </span>
+            {(detail.regressed ?? 0) > 0 && (
+              <span className="lg-m-chip regressed">
+                <b>{detail.regressed}</b> precisam reforço
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="lg-tutor-hero-actions">
+        <button className="btn primary lg-tutor-cta" onClick={() => navigate(paths.languageTutor(code))}>
+          <Icon name="play" />
+          Estudar agora
+        </button>
+        <button type="button" className="btn quiet lg-roadmap-link" onClick={() => ui.open({ kind: 'settings', tab: 'languages' })}>
+          Meta e Roadmap A1–C2
+        </button>
+      </div>
+    </section>
+  )
+}
+
 function StagesStrip({ code, detail }: { code: string; detail: LanguageDetail }) {
+  const navigate = useNavigate()
   const stages = detail.stages?.filter(s => s.total > 0) ?? []
   if (!stages.length) return null
   return (
     <section className="blk lg-stages" aria-labelledby="lg-stages-h">
-      <h3 className="blk-h" id="lg-stages-h">
-        Etapas de estudo <span>1 a 3 · entram na revisão</span>
-      </h3>
+      <div className="lg-sec-head">
+        <h3 className="blk-h" id="lg-stages-h">
+          Etapas de estudo <span>1 a 3 · entram na revisão</span>
+        </h3>
+        {detail.due > 0 && (
+          <button className="btn quiet lg-quick-review" onClick={() => navigate(paths.languageReview(code))}>
+            <Icon name="play" />
+            Revisar cards ({detail.due})
+          </button>
+        )}
+      </div>
       <div className="lg-stage-grid">
         {stages.map(s => {
           const pct = s.total > 0 ? Math.round((s.seen * 100) / s.total) : 0
@@ -136,8 +206,8 @@ function StandaloneSection({ code, terms, onAdd, onChanged }: { code: string; te
   const remove = (term: StandaloneTerm) =>
     ui.open({
       kind: 'confirm',
-      title: 'Remover da lista de avulsos?',
-      text: `“${term.term}” sai da sua lista de avulsos. O histórico de revisões e o catálogo compartilhado são preservados.`,
+      title: 'Remover da lista de termos e tópicos?',
+      text: `“${term.term}” sai da sua lista. O histórico de revisões e o catálogo compartilhado são preservados.`,
       ok: 'Remover',
       danger: true,
       onConfirm: async () => {
@@ -154,7 +224,7 @@ function StandaloneSection({ code, terms, onAdd, onChanged }: { code: string; te
     <section className="blk lg-terms-sec" aria-labelledby="lg-terms-h">
       <div className="lg-sec-head">
         <h3 className="blk-h" id="lg-terms-h">
-          Palavras e termos avulsos <span>{terms.length}</span>
+          Termos e tópicos específicos <span>{terms.length}</span>
         </h3>
         <div className="lg-sec-actions">
           {terms.length > 0 && (
@@ -176,21 +246,25 @@ function StandaloneSection({ code, terms, onAdd, onChanged }: { code: string; te
               <div className="lg-term-main">
                 <span className="lg-term-title">
                   <b lang={code}>{term.term}</b>
-                  <span className={`lg-stage-tag s${term.stage}`}>{stageLabel(term.stage)}</span>
+                  <span className={`lg-stage-tag s${term.stage}`}>
+                    {term.axis || term.subcategory ? taxonomyKicker(term.axis, term.subcategory) : stageLabel(term.stage)}
+                  </span>
                 </span>
                 <span className="lg-text-sub">
                   {term.meaning}
                   {term.due ? ' · revisão pendente' : term.known ? ' · em dia' : ''}
                 </span>
               </div>
-              <button className="ibtn" aria-label={`Remover “${term.term}”`} title="Remover da lista de avulsos" onClick={() => remove(term)}>
+              <button className="ibtn" aria-label={`Remover “${term.term}”`} title="Remover da lista" onClick={() => remove(term)}>
                 <Icon name="trash" />
               </button>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="lg-terms-empty">Adicione palavras, phrasal verbs, expressões ou estruturas avulsas sem precisar colar um texto inteiro.</p>
+        <p className="lg-terms-empty">
+          Estude palavras, phrasal verbs, expressões ou tópicos de gramática (ex.: “Present Perfect vs Past Simple”) sem precisar colar um texto inteiro.
+        </p>
       )}
     </section>
   )
@@ -297,7 +371,7 @@ export default function LanguagePage() {
     const parts: string[] = []
     if (res.reused > 0) parts.push(`${res.reused} ${res.reused === 1 ? 'reaproveitado do catálogo' : 'reaproveitados do catálogo'}`)
     if (res.generated > 0) parts.push(`${res.generated} ${res.generated === 1 ? 'gerado' : 'gerados'}`)
-    ui.toast(parts.length ? `Adicionados: ${parts.join(', ')}.` : 'Termos adicionados.')
+    ui.toast(parts.length ? `Adicionados: ${parts.join(', ')}.` : 'Itens adicionados.')
     void open(code)
   }
 
@@ -313,7 +387,7 @@ export default function LanguagePage() {
             <div className="lg-head-actions">
               <button className="btn" onClick={() => setAddingTerms(true)}>
                 <Icon name="plus" />
-                Palavra ou termo
+                Termo ou tópico
               </button>
               <button className="btn primary" onClick={() => setWriting(true)}>
                 <Icon name="plus" />
@@ -336,20 +410,7 @@ export default function LanguagePage() {
           )
         ) : (
           <div className="libbody lg-page">
-            {detail.due > 0 && (
-              <section className="lg-review-banner" aria-label="Revisão geral">
-                <div className="lg-review-banner-text">
-                  <b>Revisão geral disponível</b>
-                  <span>
-                    {detail.due} {detail.due === 1 ? 'item vencido' : 'itens vencidos'} nas etapas 1 a 3 (textos e termos avulsos · sem contexto)
-                  </span>
-                </div>
-                <button className="btn primary" onClick={() => navigate(paths.languageReview(code))}>
-                  <Icon name="play" />
-                  Revisar agora ({detail.due})
-                </button>
-              </section>
-            )}
+            <TutorHero code={code} detail={detail} />
 
             <StagesStrip code={code} detail={detail} />
 
@@ -365,7 +426,7 @@ export default function LanguagePage() {
                 </ul>
               ) : (
                 <div className="lg-empty small">
-                  <p>Mande um texto que você quer entender: uma música, um artigo, um diálogo. Ele vira estudo em 4 etapas (Vocabulário, Gramática, Expressões e Contexto).</p>
+                  <p>Mande um texto que você quer entender: uma música, um artigo, um diálogo. Ele já calibra seu nível automaticamente e cria o estudo em 5 etapas (Fundação, Vocabulário, Gramática, Expressões e Contexto).</p>
                   <button className="btn primary" onClick={() => setWriting(true)}>
                     <Icon name="plus" />
                     Novo texto

@@ -32,7 +32,7 @@ function pickBrowserVoice(synth: SpeechSynthesis, locale: string): SpeechSynthes
   )
 }
 
-function browserVoice(text: string, locale: string, slow: boolean): Promise<void> {
+function browserVoice(text: string, locale: string, rate: number): Promise<void> {
   return new Promise(resolve => {
     const synth = typeof speechSynthesis === 'undefined' ? null : speechSynthesis
     if (!synth || typeof SpeechSynthesisUtterance === 'undefined') return resolve()
@@ -40,7 +40,7 @@ function browserVoice(text: string, locale: string, slow: boolean): Promise<void
     utterance.lang = locale
     const matched = pickBrowserVoice(synth, locale)
     if (matched) utterance.voice = matched
-    utterance.rate = slow ? 0.7 : 1
+    utterance.rate = rate
     utterance.onend = () => resolve()
     utterance.onerror = () => resolve()
     synth.cancel()
@@ -48,29 +48,31 @@ function browserVoice(text: string, locale: string, slow: boolean): Promise<void
   })
 }
 
-/** Says the sentence and resolves when it ends (or could not be said). */
-export async function say(text: string, locale: string, { slow = false }: { slow?: boolean } = {}): Promise<void> {
+/** Says the sentence and resolves when it ends (or could not be said). Supports slow (0.7×) and Callan fast (1.2×) paces. */
+export async function say(text: string, locale: string, { slow = false, fast = false }: { slow?: boolean; fast?: boolean } = {}): Promise<void> {
   stop()
+  const rate = slow ? 0.7 : fast ? 1.2 : 1
   let url: string
   try {
     url = await audioUrl(text, locale)
   } catch {
-    return browserVoice(text, locale, slow)
+    return browserVoice(text, locale, rate)
   }
   await new Promise<void>(resolve => {
     const audio = new Audio(url)
     current = audio
-    audio.playbackRate = slow ? 0.7 : 1
+    audio.playbackRate = rate
     audio.onended = () => resolve()
     audio.onerror = () => resolve()
     audio.play().catch(() => resolve())
   })
 }
 
-/** Says each sentence in turn, with a short pause between them. */
-export async function sayAll(texts: string[], locale: string, options: { slow?: boolean } = {}): Promise<void> {
-  for (const [n, text] of texts.entries()) {
-    if (n > 0) await new Promise(resolve => setTimeout(resolve, 350))
+/** Says each sentence in turn, with a short pause between them (or double delivery when Callan fast_2x is active). */
+export async function sayAll(texts: string[], locale: string, options: { slow?: boolean; fast?: boolean; repeatTwice?: boolean } = {}): Promise<void> {
+  const queue = options.repeatTwice ? texts.flatMap(t => [t, t]) : texts
+  for (const [n, text] of queue.entries()) {
+    if (n > 0) await new Promise(resolve => setTimeout(resolve, options.fast ? 200 : 350))
     await say(text, locale, options)
   }
 }

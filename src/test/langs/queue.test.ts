@@ -1,11 +1,12 @@
-// Spec 011 (Idiomas v2): 4 clickable stages (vocab, grammar, expressions, context),
+// Spec 013 (Idiomas Tutor v4): 5 clickable stages (foundation, vocab, grammar, expressions, context),
 // all senses including speak, Anki/FSRS priority ordering inside each stage,
-// prerequisite descent + learn card + max 3 tries, progressive target language with silent fallback.
+// zero immediate retest after error (shows LearnCard + prerequisites; FSRS > 30 min governs retest),
+// progressive target language with silent fallback.
 import { describe, expect, it } from 'vitest'
 
 import type { Card, LanguageText } from '@/controllers/langs.controller'
 import type { Schedule } from '@/lib/langs/fsrs'
-import { answer, currentOf, fitsStudy, goTo, type Knowledge, langOf, partLeft, PARTS, prune, SHOWN, startStudy, type StudyState, summaryOf, taught } from '@/lib/langs/study'
+import { answer, completeFoundationStep, currentOf, fitsStudy, goTo, type Knowledge, langOf, partLeft, PARTS, prune, SHOWN, skipFoundation, startStudy, type StudyState, summaryOf, taught } from '@/lib/langs/study'
 
 const mc = (id: string, extra: Partial<Card> = {}): Card => ({ id, type: 'mc', skill: 'read', q: `Pergunta ${id}`, opts: ['a', 'b', 'c', 'd', 'e'], a: 0, ...extra })
 
@@ -36,8 +37,8 @@ const schedule = (state: Schedule['state'], dueAt: string): Schedule => ({
 })
 const due = schedule('review', '2026-11-30T08:00:00.000Z')
 const notDue = schedule('review', '2026-12-03T08:00:00.000Z')
-const learning = schedule('learning', '2026-11-30T12:10:00.000Z')
-const relearning = schedule('relearning', '2026-11-30T12:10:00.000Z')
+const learning = schedule('learning', '2026-11-30T12:40:00.000Z')
+const relearning = schedule('relearning', '2026-11-30T12:40:00.000Z')
 
 function text(): LanguageText {
   return {
@@ -67,46 +68,50 @@ function text(): LanguageText {
 
 const start = (t: LanguageText = text(), knowledge: Knowledge = {}) => startStudy(t, knowledge, NOW, none)
 const stageIds = (state: StudyState, part: keyof StudyState['stages']) =>
-  state.stages[part].entries.map(e => (e.t === 'card' ? `card:${e.id}${e.retry ? '#r' : ''}` : `${e.t}:${e.id}${e.n ? `#${e.n}` : ''}`))
+  state.stages[part].entries.map(e => (e.t === 'card' ? `card:${e.id}${e.retry ? '#r' : ''}` : e.t === 'test' || e.t === 'teach' ? `${e.t}:${e.id}${e.n ? `#${e.n}` : ''}` : `${e.t}:${e.id}`))
 
-describe('a fila do estudo em 4 etapas (Idiomas v2)', () => {
-  it('começa pelo Vocabulário (etapa 1), pula o provado e põe o vencido como revisão na frente', () => {
+describe('a fila do estudo em 5 etapas (Spec 013 / Idiomas Tutor)', () => {
+  it('começa pela Fundação (etapa 0) para itens novos, pula Fundação para itens já vistos e põe o vencido como revisão na frente', () => {
     const state = start(text(), { be: { recognize: 'learning', due: false }, rain: { recognize: 'fixed', due: true } })
-    expect(PARTS).toEqual(['vocab', 'grammar', 'expressions', 'context'])
+    expect(PARTS).toEqual(['foundation', 'vocab', 'grammar', 'expressions', 'context'])
     expect(SHOWN).toContain('speak')
-    expect(state.step).toBe('vocab')
-    expect(stageIds(state, 'vocab')[0]).toBe('test:rain')
-    expect(currentOf(state, text())).toMatchObject({ kind: 'card', stage: 'vocab', review: true, card: { id: 'rain_1' } })
+    expect(state.step).toBe('foundation')
+    // be and rain are already known/seen -> excluded from Stage 0 Fundação
+    expect(stageIds(state, 'foundation')).not.toContain('foundation:be')
+    expect(stageIds(state, 'foundation')).not.toContain('foundation:rain')
+    // Skipping Stage 0 lands on Vocabulário with due 'rain' as review first
+    const inPractice = skipFoundation(state)
+    expect(inPractice.step).toBe('vocab')
+    expect(stageIds(inPractice, 'vocab')[0]).toBe('test:rain')
+    expect(currentOf(inPractice, text())).toMatchObject({ kind: 'card', stage: 'vocab', review: true, card: { id: 'rain_1' } })
   })
 
-  it('errou: testa o que o item exige e não foi provado, ensina e testa de novo de outro jeito', () => {
+  it('errou: mostra LearnCard dos pré-requisitos não provados e do item, SEM reteste imediato (anti café-com-leite)', () => {
     const t = text()
     let state = goTo(start(t), 'grammar')
     // errou "gonna" (exige going_to)
     state = answer(state, t, {}, false, 'native')
-    expect(stageIds(state, 'grammar').slice(0, 4)).toEqual(['test:gonna', 'test:going_to', 'teach:gonna', 'test:gonna#1'])
-    // acertou going_to -> vai para teach:gonna -> testar de outro jeito (gonna_2)
-    state = answer(state, t, {}, true, 'native')
+    // Splices teach:going_to + teach:gonna ONLY — zero test:gonna#1 immediate retest!
+    expect(stageIds(state, 'grammar').slice(0, 3)).toEqual(['test:gonna', 'teach:going_to', 'teach:gonna'])
+    expect(stageIds(state, 'grammar').filter(id => id.startsWith('test:gonna#'))).toHaveLength(0)
+    expect(currentOf(state, t)).toMatchObject({ kind: 'teach', id: 'going_to' })
+    state = taught(state)
     expect(currentOf(state, t)).toMatchObject({ kind: 'teach', id: 'gonna' })
     state = taught(state)
-    expect(currentOf(state, t)).toMatchObject({ kind: 'card', stage: 'grammar', card: { id: 'gonna_2' } })
+    expect(currentOf(state, t)).toMatchObject({ kind: 'card', stage: 'grammar', card: { id: 'going_to_1' } })
   })
 
-  it('no máximo 3 tentativas por item; depois segue para a próxima etapa', () => {
-    const base = text()
-    const t: LanguageText = { ...base, items: { gonna: { ...base.items.gonna, needs: [] } }, practice: [], context: [base.context[0]] }
+  it('completar Fundação ordena pré-requisitos primeiro e nunca marca o item como provado/dominado', () => {
+    const t = text()
     let state = start(t)
-    expect(state.step).toBe('grammar')
-    state = answer(state, t, {}, false, 'native')
-    state = taught(state)
-    state = answer(state, t, {}, false, 'native')
-    state = taught(state)
-    state = answer(state, t, {}, false, 'native')
-    expect(state.step).toBe('context')
-    expect(state.stages.grammar.entries.filter(e => e.t === 'test' && e.id === 'gonna')).toHaveLength(3)
+    const fIds = stageIds(state, 'foundation')
+    expect(fIds.indexOf('foundation:be')).toBeLessThan(fIds.indexOf('foundation:going_to'))
+    expect(fIds.indexOf('foundation:going_to')).toBeLessThan(fIds.indexOf('foundation:gonna'))
+    state = completeFoundationStep(state, t)
+    expect(Object.keys(state.proven)).toHaveLength(0)
   })
 
-  it('inclui cards de fala (speak) e repete cards de prática errados uma vez no fim da etapa', () => {
+  it('inclui cards de fala (speak) e NÃO repete cards de prática errados imediatamente na mesma fila', () => {
     const base = text()
     const t: LanguageText = { ...base, items: {} }
     let state = start(t)
@@ -115,8 +120,7 @@ describe('a fila do estudo em 4 etapas (Idiomas v2)', () => {
     expect(stageIds(state, 'expressions')).toEqual(['card:p3'])
     state = answer(state, t, {}, false, 'native')
     state = answer(state, t, {}, true, 'native')
-    expect(stageIds(state, 'vocab')).toEqual(['card:p1', 'card:p2', 'card:p1#r'])
-    state = answer(state, t, {}, true, 'native')
+    expect(stageIds(state, 'vocab')).toEqual(['card:p1', 'card:p2'])
     expect(state.step).toBe('expressions')
     expect(currentOf(state, t)).toMatchObject({ kind: 'card', stage: 'expressions', card: { id: 'p3', type: 'speak' } })
   })
@@ -146,7 +150,7 @@ describe('a fila do estudo em 4 etapas (Idiomas v2)', () => {
     expect(ids[3]).toBe('card:new1')
   })
 
-  it('troca entre as 4 etapas preservando a posição e termina somente quando todas acabam', () => {
+  it('troca entre as 5 etapas preservando a posição e termina somente quando todas acabam', () => {
     const t = text()
     let s = start(t)
     s = goTo(s, 'context')
@@ -165,7 +169,7 @@ describe('a fila do estudo em 4 etapas (Idiomas v2)', () => {
 
   it('o enunciado vem em inglês quando os pré-requisitos foram provados e volta ao português após 2 erros', () => {
     const t = text()
-    let s = start(t)
+    let s = skipFoundation(start(t))
     const rainCard = t.items.rain.test[0]
     expect(langOf(rainCard, s, {})).toBe('native')
     expect(langOf(rainCard, s, { be: { recognize: 'fixed', due: false } })).toBe('target')
@@ -178,7 +182,7 @@ describe('a fila do estudo em 4 etapas (Idiomas v2)', () => {
 
   it('prune remove cards removidos do texto sem perder a posição e summaryOf resume por etapa', () => {
     const t = text()
-    let s = start(t)
+    let s = skipFoundation(start(t))
     s = answer(s, t, {}, true, 'native')
     const shrunk: LanguageText = { ...t, practice: [t.practice[0]] }
     const pruned = prune(s, shrunk)

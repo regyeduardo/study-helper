@@ -1,37 +1,49 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
+import { FoundationCard } from '@/components/langs/cards/FoundationCard'
 import { LearnCard } from '@/components/langs/cards/LearnCard'
 import { ListenCard } from '@/components/langs/cards/ListenCard'
 import { READ_TYPES, ReadCard } from '@/components/langs/cards/ReadCard'
+import { RealContextCard } from '@/components/langs/cards/RealContextCard'
 import { SpeakCard } from '@/components/langs/cards/SpeakCard'
 import { ReportDialog } from '@/components/langs/ReportDialog'
 import { Icon } from '@/components/ui/Icon'
 import { ApiError } from '@/controllers/api.controller'
 import {
   type Area,
+  type AssessContextResponse,
   assessSpeech,
   type Card,
+  completeFoundation,
   getKnowledge,
   getLanguage,
   getProgress,
   getReview,
   getText,
+  getTutorPreferences,
+  getTutorSession,
+  type Item,
   type LanguageText,
   langsMessage,
   recordAnswer,
   saveProgress,
   type SpeechAssessment,
+  type TutorPreferences,
+  type TutorSession,
+  type TutorStep,
 } from '@/controllers/langs.controller'
 import { areaText } from '@/lib/langs/area'
 import { useLangsPlace } from '@/lib/langs/browser'
 import { newSchedule, rate, review } from '@/lib/langs/fsrs'
 import { stripDuplicateGapText } from '@/lib/langs/generate/validate'
-import { type Answer, choices, grade, ready, type Result, type Slot } from '@/lib/langs/listen'
+import { type Answer, choices, grade, newSlot, ready, type Result, type Slot } from '@/lib/langs/listen'
 import type { RecordedAudio } from '@/lib/langs/recorder'
-import { STAGE_META } from '@/lib/langs/stage'
+import { STAGE_META, taxonomyKicker } from '@/lib/langs/stage'
 import {
   answer as answered,
+  completeChallenge,
+  completeFoundationStep,
   type Current,
   currentOf,
   fitsStudy,
@@ -42,6 +54,7 @@ import {
   partLeft,
   PARTS,
   prune,
+  skipFoundation,
   startStudy,
   type StudyState,
   summaryOf,
@@ -53,16 +66,18 @@ import { useUiStore } from '@/stores/ui'
 import '@/styles/langs.css'
 
 /**
- * Idiomas v2 Study Screen (spec 011):
- * - 4 clickable stages in text mode: Vocabulário · Gramática · Expressões · Contexto
- * - 3 clickable stages (NO Contexto) in General Review (/idiomas/:code/revisar), Standalone Terms (?source=standalone), and Area mode
- * - Exercises all senses (read, listen, write/order/dictation, speak with independent pronunciation proof)
- * - Progressive PT -> target language questioning (qEn / optsEn) + keyboard shortcuts (1-5, Enter)
+ * Idiomas Tutor Study Screen (Spec 013):
+ * - Dynamic Tutor mode (/idiomas/:code/tutor): paced by daily goal in minutes, blending Stage 0 Fundação,
+ *   light spiral relief, surgical cards, Real Context Challenges, and unexpected tests from earlier texts.
+ * - Full Text mode (/idiomas/:code/:textId): 5 clickable stages (Fundação · Vocabulário · Gramática · Expressões · Contexto),
+ *   soft-gated Stage 0, X-Ray 2-day cutoff summary, rich 2-level taxonomy kickers, "Não sei" button on every closed card,
+ *   zero immediate retest (> 30 min FSRS floor), and Real Context Challenges.
+ * - General Review / Standalone / Area modes: stages 1–3 only (no Stage 0, no Contexto).
  */
 
 const SKILL: Record<string, string> = { read: 'Ler', listen: 'Ouvir', speak: 'Falar' }
 const AREA: Record<string, string> = {
-  lexico: 'Léxico',
+  lexico: 'Vocabulário',
   gramatica: 'Gramática',
   semantica: 'Sentidos',
   fonologia: 'Pronúncia',
@@ -71,14 +86,41 @@ const AREA: Record<string, string> = {
   pragmatica: 'Uso e discurso',
 }
 
+const DEFAULT_PREFS: TutorPreferences = { dailyGoalMinutes: 15, foundationPace: 'normal', foundationMode: 'mixed' }
+
+function itemTaxonomy(item: Item | undefined): string | undefined {
+  if (!item) return undefined
+  if (item.axis || item.subcategory) return taxonomyKicker(item.axis, item.subcategory)
+  return AREA[item.area]
+}
+
 function kicker(now: Extract<Current, { kind: 'card' }>, text: LanguageText, lang: 'native' | 'target'): string {
   const part = STAGE_META[now.stage].label
-  const rawArea = now.card.covers?.length ? AREA[(text.items[now.card.covers[0]] ?? text.needed?.[now.card.covers[0]])?.area ?? ''] : undefined
-  const area = rawArea && rawArea !== part ? rawArea : undefined
+  const ownerItem = now.card.covers?.length ? text.items[now.card.covers[0]] ?? text.needed?.[now.card.covers[0]] : undefined
+  const tax = itemTaxonomy(ownerItem)
   const extra = now.review ? 'revisão' : now.again ? 'de novo' : undefined
-  return [part, extra, SKILL[now.card.skill] ?? 'Ler', area, now.leech ? 'revisão reforçada' : undefined, lang === 'target' ? text.language.toUpperCase() : undefined]
+  return [part, extra, SKILL[now.card.skill] ?? 'Ler', tax && tax !== part ? tax : undefined, now.leech ? 'revisão reforçada' : undefined, lang === 'target' ? text.language.toUpperCase() : undefined]
     .filter(Boolean)
     .join(' · ')
+}
+
+function reasonBadge(reason: string): string {
+  switch (reason) {
+    case 'spiral_relief':
+      return 'Espiral leve'
+    case 'unexpected_test':
+      return 'Teste inesperado do Tutor'
+    case 'early_cutoff_review':
+      return 'Revisão (corte de 2 dias)'
+    case 'foundation_new':
+      return 'Fundação (estrutura nova)'
+    case 'mastery_challenge':
+      return 'Prova de contexto real'
+    case 'due_review':
+      return 'Revisão programada'
+    default:
+      return 'Passo do Tutor'
+  }
 }
 
 export default function StudyPage() {
@@ -89,11 +131,24 @@ export default function StudyPage() {
   const toast = useUiStore(state => state.toast)
   const { place, ready: placeReady } = useLangsPlace()
 
+  const isTutorRoute = location.pathname.endsWith('/tutor')
   const isReviewRoute = location.pathname.endsWith('/revisar')
   const reviewSource = searchParams.get('source') === 'standalone' ? 'standalone' : undefined
   const reviewStage = searchParams.get('stage') ?? undefined
-  const isEphemeral = Boolean(area || isReviewRoute)
+  const tutorTextId = searchParams.get('textId') ?? undefined
+  const isEphemeral = Boolean(area || isReviewRoute || isTutorRoute)
 
+  // Shared Tutor preferences (pace & mode for Stage 0)
+  const [prefs, setPrefs] = useState<TutorPreferences>(DEFAULT_PREFS)
+
+  // Dynamic Tutor route state (/idiomas/:code/tutor)
+  const [tutorSession, setTutorSession] = useState<TutorSession | null>(null)
+  const [tutorPos, setTutorPos] = useState(0)
+  const [tutorTeachId, setTutorTeachId] = useState<string | null>(null)
+  const [tutorSlot, setTutorSlot] = useState<Slot>({})
+  const [tutorStats, setTutorStats] = useState({ done: 0, passedChallenges: 0, foundations: 0 })
+
+  // Text / Review / Area state
   const [text, setText] = useState<LanguageText | null>(null)
   const [knowledge, setKnowledge] = useState<Knowledge>({})
   const [state, setState] = useState<StudyState | null>(null)
@@ -130,8 +185,29 @@ export default function StudyPage() {
       return
     }
     let alive = true
+    setProblem(null)
     ;(async () => {
       try {
+        const loadedPrefs = await getTutorPreferences().catch(() => DEFAULT_PREFS)
+        if (!alive) return
+        setPrefs(loadedPrefs)
+
+        if (isTutorRoute) {
+          const session = await getTutorSession(code, { textId: tutorTextId })
+          if (!alive) return
+          setTutorSession(session)
+          setPrefs(session.preferences ?? loadedPrefs)
+          setTutorPos(0)
+          setTutorTeachId(null)
+          setTutorStats({ done: 0, passedChallenges: 0, foundations: 0 })
+          setReply(null)
+          setResult(null)
+          clearSpeakState()
+          const firstCard = session.steps[0]?.card
+          setTutorSlot(firstCard ? newSlot(firstCard) : {})
+          return
+        }
+
         if (isReviewRoute) {
           const [rev, base] = await Promise.all([getReview(code, { source: reviewSource, stage: reviewStage }), getKnowledge(code).catch(() => ({}) as Knowledge)])
           if (!alive) return
@@ -182,7 +258,15 @@ export default function StudyPage() {
       alive = false
       stop()
     }
-  }, [code, textId, area, isReviewRoute, reviewSource, reviewStage, round, placeReady, place])
+  }, [code, textId, area, isTutorRoute, tutorTextId, isReviewRoute, reviewSource, reviewStage, round, placeReady, place])
+
+  // Sync slot when Tutor step changes
+  const activeTutorStep: TutorStep | null = isTutorRoute && tutorSession ? tutorSession.steps[tutorPos] ?? null : null
+  useEffect(() => {
+    if (activeTutorStep?.card) {
+      setTutorSlot(newSlot(activeTutorStep.card))
+    }
+  }, [activeTutorStep?.id])
 
   const keep = (next: StudyState) => {
     setState(next)
@@ -192,64 +276,126 @@ export default function StudyPage() {
     save(next)
   }
 
-  const now: Current | null = state && text ? currentOf(state, text) : null
+  const now: Current | null = !isTutorRoute && state && text ? currentOf(state, text) : null
   const card = now?.kind === 'card' ? now : null
   const lang = card && state ? (card.entry.lang ?? langOf(card.card, state, knowledge, card.entry.t === 'test' ? card.entry.id : undefined)) : 'native'
-  const isSpeakCard = card?.card.type === 'speak'
+  const isSpeakCard = isTutorRoute ? activeTutorStep?.card?.type === 'speak' : card?.card.type === 'speak'
 
   const question = useRef<HTMLHeadingElement>(null)
-  const focusKey = state && state.step !== 'done' ? `${state.step}-${state.stages[state.step].pos}` : state?.step ?? ''
+  const focusKey = isTutorRoute
+    ? `tutor-${tutorPos}-${tutorTeachId ?? ''}`
+    : state && state.step !== 'done'
+      ? `${state.step}-${state.stages[state.step].pos}`
+      : state?.step ?? ''
   useEffect(() => {
-    question.current?.focus({ preventScroll: true })
-    document.querySelector<HTMLElement>('.lg-learn .lg-q')?.focus({ preventScroll: true })
+    if (question.current) {
+      question.current.focus({ preventScroll: true })
+    } else {
+      document.querySelector<HTMLElement>('.lg-stage .lg-q')?.focus({ preventScroll: true })
+    }
   }, [focusKey])
 
   const checked = result !== null
 
-  const submitAnswer = (shown: Card, stage: Part, ok: boolean | null, given: string, retry: boolean, extra: { recordingId?: string; proofs?: SpeechAssessment['proofs'] } = {}) => {
-    if (!text) return
-    const targetTextId = origin[shown.id] ?? (isReviewRoute ? '' : textId)
-    const answerStage = isReviewRoute ? 'review' : stage
+  const submitAnswer = (
+    shown: Card,
+    stage: Part | 'tutor',
+    ok: boolean | null,
+    given: string,
+    retry: boolean,
+    extra: { dontKnow?: boolean; recordingId?: string; proofs?: SpeechAssessment['proofs'] } = {},
+  ) => {
+    const targetTextId = origin[shown.id] ?? (isReviewRoute || isTutorRoute ? tutorTextId ?? '' : textId)
+    const answerStage = isTutorRoute ? 'tutor' : isReviewRoute ? 'review' : stage
     if (ok === null) {
       recordAnswer(code, { textId: targetTextId, cardId: shown.id, stage: answerStage, promptLang: lang, answer: given, ok: null, retry, ...extra }).catch(() =>
         toast('Não deu para guardar a resposta. Confira a internet.'),
       )
       return
     }
-    review(shown.id, text.schedules?.[shown.id] ?? newSchedule(), rate(ok, retry), new Date())
+    const existingSchedule = text?.schedules?.[shown.id] ?? newSchedule()
+    review(shown.id, existingSchedule, rate(ok, retry), new Date())
       .then(schedule => {
-        setText(current => (current ? { ...current, schedules: { ...current.schedules, [shown.id]: schedule } } : current))
+        if (text) {
+          setText(current => (current ? { ...current, schedules: { ...current.schedules, [shown.id]: schedule } } : current))
+        }
         return recordAnswer(code, { textId: targetTextId, cardId: shown.id, stage: answerStage, promptLang: lang, answer: given, ok, retry, schedule, ...extra })
       })
       .catch(() => toast('Não deu para guardar a resposta. Confira a internet.'))
   }
 
+  // Advance Tutor step helper
+  const advanceTutorStep = (extraStats: Partial<typeof tutorStats> = {}) => {
+    stop()
+    setTutorTeachId(null)
+    setReply(null)
+    setResult(null)
+    clearSpeakState()
+    setTutorStats(prev => ({
+      done: prev.done + (extraStats.done ?? 1),
+      passedChallenges: prev.passedChallenges + (extraStats.passedChallenges ?? 0),
+      foundations: prev.foundations + (extraStats.foundations ?? 0),
+    }))
+    setTutorPos(p => p + 1)
+  }
+
   const check = () => {
+    if (isTutorRoute && activeTutorStep?.card && !isSpeakCard && !checked) {
+      if (!ready(activeTutorStep.card, reply)) return
+      const graded = grade(activeTutorStep.card, reply, tutorSlot, tutorSession?.equivalences ?? [], 'native')
+      setResult(graded)
+      submitAnswer(activeTutorStep.card, 'tutor', graded.ok, graded.given, false)
+      return
+    }
     if (!card || !state || !text || isSpeakCard || !ready(card.card, reply) || checked) return
     const graded = grade(card.card, reply, card.entry.slot, text.equivalences, lang)
     setResult(graded)
     submitAnswer(card.card, card.stage, graded.ok, graded.given, Boolean(card.again))
   }
 
-  const handleSpeakRecorded = async (audio: RecordedAudio) => {
+  /** FR-005 / FR-002: Explicit "Não sei" button — immediately opens LearnCard and reschedules > 30 min (no guessing!). */
+  const handleDontKnow = () => {
+    if (checked) return
+    stop()
+    if (isTutorRoute && activeTutorStep?.card && tutorSession) {
+      submitAnswer(activeTutorStep.card, 'tutor', false, '', false, { dontKnow: true })
+      const itemId = activeTutorStep.itemId ?? activeTutorStep.card.covers?.[0]
+      if (itemId && tutorSession.items[itemId]) {
+        setReply(null)
+        setResult(null)
+        clearSpeakState()
+        setTutorTeachId(itemId)
+      } else {
+        advanceTutorStep()
+      }
+      return
+    }
     if (!card || !state || !text) return
+    submitAnswer(card.card, card.stage, false, '', Boolean(card.again), { dontKnow: true })
+    keep(answered(state, text, knowledge, false, lang, true))
+  }
+
+  const handleSpeakRecorded = async (audio: RecordedAudio) => {
+    const activeCard = isTutorRoute ? activeTutorStep?.card : card?.card
+    const activeLang = isTutorRoute ? tutorSession?.language : text?.language
+    if (!activeCard || !activeLang) return
     setAssessing(true)
     setSpeechError(null)
     if (speechAudioUrl?.startsWith('blob:')) URL.revokeObjectURL(speechAudioUrl)
     setSpeechAudioUrl(audio.url)
-    const expected = card.card.target || ([] as string[]).concat(card.card.say ?? [])[0] || ''
+    const expected = activeCard.target || ([] as string[]).concat(activeCard.say ?? [])[0] || ''
     try {
       const assessed = await assessSpeech({
         audio: audio.wav,
         expected,
-        lang: text.language,
-        cardId: card.card.id,
-        accept: card.card.accept,
+        lang: activeLang,
+        cardId: activeCard.id,
+        accept: activeCard.accept,
       })
       setSpeechAssessment(assessed)
       if (assessed.pass !== null) {
         setResult({ ok: assessed.pass, given: assessed.transcript ?? '', right: expected })
-        submitAnswer(card.card, card.stage, assessed.pass, assessed.transcript ?? '', Boolean(card.again), {
+        submitAnswer(activeCard, isTutorRoute ? 'tutor' : card!.stage, assessed.pass, assessed.transcript ?? '', Boolean(card?.again), {
           recordingId: assessed.recordingId,
           proofs: assessed.proofs,
         })
@@ -262,27 +408,49 @@ export default function StudyPage() {
   }
 
   const handleSpeakSkip = () => {
-    if (!card || !state || !text) return
     stop()
+    if (isTutorRoute && activeTutorStep?.card) {
+      submitAnswer(activeTutorStep.card, 'tutor', null, '', false)
+      advanceTutorStep()
+      return
+    }
+    if (!card || !state || !text) return
     submitAnswer(card.card, card.stage, null, '', Boolean(card.again))
     keep(answered(state, text, knowledge, null, lang))
   }
 
   const next = () => {
-    if (!card || !state || !text || !result) return
+    if (!result) return
     stop()
+    if (isTutorRoute && activeTutorStep && tutorSession) {
+      const itemId = activeTutorStep.itemId ?? activeTutorStep.card?.covers?.[0]
+      if (!result.ok && itemId && tutorSession.items[itemId]) {
+        setReply(null)
+        setResult(null)
+        clearSpeakState()
+        setTutorTeachId(itemId)
+        return
+      }
+      advanceTutorStep()
+      return
+    }
+    if (!card || !state || !text) return
     keep(answered(state, text, knowledge, result.ok, lang))
   }
 
+  // Keyboard shortcuts (1-5 select radio option, Enter confirms/advances)
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (reporting || !state) return
+      if (reporting) return
       const target = event.target as HTMLElement | null
       const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
 
-      // Number keys 1..5 select choice options quickly when not typing
-      if (!typing && card && !checked && !isSpeakCard && /^[1-5]$/.test(event.key)) {
-        const opts = choices(card.card, card.entry.slot, lang)
+      const activeCard = isTutorRoute ? activeTutorStep?.card : card?.card
+      const activeSlot = isTutorRoute ? tutorSlot : card?.entry.slot
+      const activeLang = isTutorRoute ? 'native' : lang
+
+      if (!typing && activeCard && activeSlot && !checked && !isSpeakCard && !tutorTeachId && /^[1-5]$/.test(event.key)) {
+        const opts = choices(activeCard, activeSlot, activeLang)
         const idx = Number(event.key) - 1
         if (opts[idx]) {
           event.preventDefault()
@@ -293,6 +461,23 @@ export default function StudyPage() {
 
       if (event.key !== 'Enter' || event.shiftKey) return
       if (target?.tagName === 'SUMMARY' || target?.closest?.('.lg-steps')) return
+
+      if (isTutorRoute) {
+        if (tutorTeachId) {
+          event.preventDefault()
+          advanceTutorStep()
+        } else if (activeCard && !isSpeakCard) {
+          event.preventDefault()
+          if (checked) next()
+          else check()
+        } else if (activeCard && isSpeakCard && checked) {
+          event.preventDefault()
+          next()
+        }
+        return
+      }
+
+      if (!state) return
       if (now?.kind === 'teach') {
         event.preventDefault()
         keep(taught(state))
@@ -321,7 +506,13 @@ export default function StudyPage() {
   }
   const exit = isEphemeral ? 'Sair' : 'Sair (guarda onde parou)'
 
-  if (problem || !text || !state || !now) {
+  const tutorLabels = useMemo(
+    () => (tutorSession ? Object.fromEntries(Object.entries(tutorSession.items).map(([id, item]) => [id, item.label])) : {}),
+    [tutorSession],
+  )
+
+  // Loading / Error screen
+  if (problem || (isTutorRoute ? !tutorSession : !text || !state || !now)) {
     return (
       <main className="lg-study">
         <header className="lg-top">
@@ -335,18 +526,227 @@ export default function StudyPage() {
               {problem}
             </p>
           ) : (
-            <p className="faint">{isReviewRoute ? 'Carregando revisão…' : area ? 'Juntando os textos…' : 'Abrindo o texto…'}</p>
+            <p className="faint">
+              {isTutorRoute ? 'O Tutor está montando sua sessão ideal…' : isReviewRoute ? 'Carregando revisão…' : area ? 'Juntando os textos…' : 'Abrindo o texto…'}
+            </p>
           )}
         </div>
       </main>
     )
   }
 
-  const position = now.kind === 'card' || now.kind === 'teach' ? now.position : 0
-  const total = now.kind === 'card' || now.kind === 'teach' ? now.total : 0
+  // ==================== DYNAMIC TUTOR ROUTE (/idiomas/:code/tutor) ====================
+  if (isTutorRoute && tutorSession) {
+    const totalSteps = tutorSession.steps.length
+    const isFinished = tutorPos >= totalSteps
+    const position = Math.min(tutorPos + 1, totalSteps)
+    const teachItem = tutorTeachId ? tutorSession.items[tutorTeachId] : undefined
+
+    const handleSkipTutorFoundations = () => {
+      let nextIdx = tutorPos
+      while (nextIdx < tutorSession.steps.length && tutorSession.steps[nextIdx].kind === 'foundation') {
+        nextIdx++
+      }
+      setTutorPos(nextIdx)
+    }
+
+    return (
+      <main className="lg-study" aria-label={`Tutor: ${tutorSession.title}`}>
+        <header className="lg-top">
+          <button className="ibtn" onClick={leave} aria-label="Sair" title="Sair">
+            <Icon name="x" />
+          </button>
+          <div className="lg-progress" role="progressbar" aria-label="Meta diária do Tutor" aria-valuemin={0} aria-valuemax={totalSteps} aria-valuenow={isFinished ? totalSteps : tutorPos}>
+            <i style={{ transform: `scaleX(${totalSteps ? (isFinished ? 1 : position / totalSteps) : 1})` }} />
+          </div>
+          <span className="lg-count-top">
+            <span className="lg-count-name" title={tutorSession.title}>
+              {tutorSession.title} · {tutorSession.dailyGoalMinutes} min
+            </span>
+            {totalSteps > 0 && !isFinished && (
+              <span className="lg-count-n">
+                {position} de {totalSteps}
+              </span>
+            )}
+          </span>
+        </header>
+
+        <div className="lg-tutor-strip">
+          <span className="lg-tutor-pill">Meta diária: {tutorSession.dailyGoalMinutes} min</span>
+          {activeTutorStep && <span className={`lg-reason-pill r-${activeTutorStep.reason}`}>{reasonBadge(activeTutorStep.reason)}</span>}
+          {tutorSession.xray.newForFoundation > 0 && (
+            <span className="faint">
+              {tutorSession.xray.freshCovered} cobertas · {tutorSession.xray.immediateReview} revisão ≤ 2d · {tutorSession.xray.newForFoundation} novas
+            </span>
+          )}
+        </div>
+
+        {isFinished ? (
+          <>
+            <div className="lg-stage">
+              <h1 className="lg-title">{totalSteps === 0 ? 'Tudo em dia com o seu Tutor' : 'Meta do dia concluída!'}</h1>
+              {totalSteps === 0 ? (
+                <p>
+                  Não há estruturas pendentes agora. O que você acabou de estudar volta após o intervalo mínimo de 30 min para fixação real. Adicione um novo texto ou tópico específico se quiser avançar.
+                </p>
+              ) : (
+                <>
+                  <div className="lg-results">
+                    <div>
+                      <b>{tutorStats.done}</b>
+                      <span>atividades concluídas</span>
+                    </div>
+                    <div>
+                      <b>{tutorStats.passedChallenges}</b>
+                      <span>desafios reais aprovados</span>
+                    </div>
+                    <div>
+                      <b>{tutorStats.foundations}</b>
+                      <span>estruturas na Fundação</span>
+                    </div>
+                  </div>
+                  <p className="faint">
+                    O Tutor atualizou seu Roadmap A1–C2 automaticamente (consulte em Configurações › Idiomas). Estruturas novas ou com erro voltam após 30 min em novos contextos.
+                  </p>
+                </>
+              )}
+            </div>
+            <footer className="lg-foot lg-foot-pair">
+              <button className="btn lg-go" onClick={leave}>
+                Voltar
+              </button>
+              <button className="btn primary lg-go" onClick={() => setRound(r => r + 1)}>
+                Mais uma rodada
+              </button>
+            </footer>
+          </>
+        ) : teachItem ? (
+          <>
+            <div className="lg-stage">
+              <p className="lg-kicker">Revisar estrutura · {itemTaxonomy(teachItem)}</p>
+              <LearnCard item={teachItem} labels={tutorLabels} facets={[]} locale={tutorSession.locale} language={tutorSession.language} />
+              <p className="faint">Esta estrutura foi reagendada para voltar após 30 min em um novo momento (sem reteste imediato).</p>
+            </div>
+            <footer className="lg-foot">
+              <button className="btn primary lg-go" onClick={() => advanceTutorStep()} autoFocus>
+                Continuar
+              </button>
+            </footer>
+          </>
+        ) : activeTutorStep?.kind === 'foundation' && activeTutorStep.itemId && tutorSession.items[activeTutorStep.itemId] ? (
+          <div className="lg-stage">
+            <FoundationCard
+              item={tutorSession.items[activeTutorStep.itemId]}
+              labels={tutorLabels}
+              facets={[]}
+              locale={tutorSession.locale}
+              language={tutorSession.language}
+              preferences={prefs}
+              onComplete={drills => {
+                void completeFoundation(code, { itemId: activeTutorStep.itemId!, textId: tutorSession.textId, completedDrills: drills }).catch(() => undefined)
+                advanceTutorStep({ foundations: 1 })
+              }}
+              onSkipFoundation={handleSkipTutorFoundations}
+            />
+          </div>
+        ) : (activeTutorStep?.kind === 'real_context' || activeTutorStep?.kind === 'unexpected_challenge') && activeTutorStep.challenge ? (
+          <div className="lg-stage">
+            <RealContextCard
+              code={code}
+              challenge={activeTutorStep.challenge}
+              items={tutorSession.items}
+              facets={[]}
+              locale={tutorSession.locale}
+              language={tutorSession.language}
+              unexpected={Boolean(activeTutorStep.unexpected || activeTutorStep.kind === 'unexpected_challenge')}
+              structureStates={tutorSession.structureStates}
+              onComplete={res => advanceTutorStep({ passedChallenges: res.pass ? 1 : 0 })}
+            />
+          </div>
+        ) : activeTutorStep?.card ? (
+          <>
+            <div className="lg-stage" key={focusKey}>
+              <p className="lg-kicker">
+                {[STAGE_META[activeTutorStep.stage].label, SKILL[activeTutorStep.card.skill] ?? 'Ler', itemTaxonomy(activeTutorStep.itemId ? tutorSession.items[activeTutorStep.itemId] : undefined)]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </p>
+              <h1 className="lg-q" tabIndex={-1} ref={question}>
+                {(activeTutorStep.card.type === 'gap' || activeTutorStep.card.type === 'dictation_gap') && activeTutorStep.card.text
+                  ? stripDuplicateGapText(activeTutorStep.card.q, activeTutorStep.card.text) || activeTutorStep.card.q
+                  : activeTutorStep.card.q}
+              </h1>
+              {isSpeakCard ? (
+                <SpeakCard
+                  card={activeTutorStep.card}
+                  locale={tutorSession.locale}
+                  language={tutorSession.language}
+                  lang="native"
+                  assessment={speechAssessment}
+                  assessing={assessing}
+                  audioUrl={speechAudioUrl}
+                  error={speechError}
+                  onRecordComplete={audio => void handleSpeakRecorded(audio)}
+                  onSkip={handleSpeakSkip}
+                  onRetry={() => {
+                    setResult(null)
+                    clearSpeakState()
+                  }}
+                />
+              ) : READ_TYPES.includes(activeTutorStep.card.type) ? (
+                <ReadCard card={activeTutorStep.card} slot={tutorSlot} lang="native" answer={reply} onAnswer={setReply} checked={checked} result={result} />
+              ) : (
+                <ListenCard card={activeTutorStep.card} locale={tutorSession.locale} slot={tutorSlot} lang="native" answer={reply} onAnswer={setReply} checked={checked} result={result} />
+              )}
+            </div>
+            <footer className={`lg-foot ${!checked && !isSpeakCard ? 'lg-foot-check' : ''}`}>
+              {result && (
+                <div className={`lg-feedback ${result.ok ? 'ok' : 'bad'}`} role="status">
+                  <b>
+                    <Icon name={result.ok ? 'check' : 'x'} />
+                    {result.ok ? 'Certo' : 'Não foi'}
+                  </b>
+                  {!result.ok && result.right && !isSpeakCard && (
+                    <span>
+                      Certo: <span lang={tutorSession.language}>{result.right}</span>
+                    </span>
+                  )}
+                  {activeTutorStep.card.expl && <span className="lg-expl">{activeTutorStep.card.expl}</span>}
+                </div>
+              )}
+              {checked ? (
+                <button className="btn primary lg-go" onClick={next} autoFocus>
+                  Continuar
+                </button>
+              ) : !isSpeakCard ? (
+                <div className="lg-foot-actions">
+                  <button type="button" className="btn quiet lg-dontknow" onClick={handleDontKnow}>
+                    Não sei
+                  </button>
+                  <button className="btn primary lg-go" disabled={!ready(activeTutorStep.card, reply)} onClick={check}>
+                    Conferir
+                  </button>
+                </div>
+              ) : null}
+            </footer>
+          </>
+        ) : null}
+      </main>
+    )
+  }
+
+  // ==================== TEXT / REVIEW / AREA MODES (5 STAGES) ====================
+  if (!text || !state || !now) return null
+
+  const position = now.kind !== 'done' ? now.position : 0
+  const total = now.kind !== 'done' ? now.total : 0
   const summary = state.step === 'done' ? summaryOf(state, text) : null
   const labels = Object.fromEntries(Object.entries({ ...text.needed, ...text.items }).map(([id, item]) => [id, item.label]))
-  const visibleParts = PARTS.filter(part => (!isEphemeral || part !== 'context') && (state.stages[part].entries.length > 0 || !isEphemeral))
+  const visibleParts = PARTS.filter(part => {
+    if (isEphemeral && (part === 'context' || part === 'foundation')) return false
+    if (part === 'foundation' && state.stages.foundation.entries.length === 0) return false
+    return state.stages[part].entries.length > 0 || (!isEphemeral && part !== 'foundation')
+  })
 
   return (
     <main className="lg-study" aria-label={`Estudo: ${text.title}`}>
@@ -396,6 +796,20 @@ export default function StudyPage() {
         })}
       </ol>
 
+      {text.xray && !isEphemeral && (text.xray.freshCovered > 0 || text.xray.immediateReview > 0) && (
+        <div className="lg-xray-strip" aria-label="Raio-X do texto">
+          <span>
+            <b>{text.xray.freshCovered}</b> já dominadas (&gt; 2d)
+          </span>
+          <span>
+            <b>{text.xray.immediateReview}</b> revisão imediata (≤ 2d)
+          </span>
+          <span>
+            <b>{text.xray.newForFoundation}</b> novas na Fundação
+          </span>
+        </div>
+      )}
+
       {reporting && card && (
         <ReportDialog
           code={code}
@@ -409,20 +823,61 @@ export default function StudyPage() {
         />
       )}
 
+      {/* Stage 0: Fundação (Callan-Hybrid) */}
+      {now.kind === 'foundation' && (
+        <div className="lg-stage" key={focusKey}>
+          <FoundationCard
+            item={now.item}
+            labels={labels}
+            facets={text.facets}
+            locale={text.locale}
+            language={text.language}
+            preferences={prefs}
+            onComplete={drills => {
+              void completeFoundation(code, { itemId: now.id, textId: text.id, completedDrills: drills }).catch(() => undefined)
+              keep(completeFoundationStep(state, text))
+            }}
+            onSkipFoundation={() => keep(skipFoundation(state))}
+          />
+        </div>
+      )}
+
+      {/* Real Context Challenge inside a stage */}
+      {now.kind === 'challenge' && (
+        <div className="lg-stage" key={focusKey}>
+          <RealContextCard
+            code={code}
+            challenge={now.challenge}
+            items={{ ...text.needed, ...text.items }}
+            facets={text.facets}
+            locale={text.locale}
+            language={text.language}
+            structureStates={text.structureStates}
+            onComplete={(res: AssessContextResponse) => {
+              const passedIds = res.itemResults.filter(r => r.passed).map(r => r.itemId)
+              keep(completeChallenge(state, now.challenge, res.pass, passedIds))
+            }}
+          />
+        </div>
+      )}
+
+      {/* Immediate LearnCard after mistake or "Não sei" (ZERO immediate retest!) */}
       {now.kind === 'teach' && (
         <>
           <div className="lg-stage">
-            <p className="lg-kicker">{['Aprender', STAGE_META[now.stage].label, AREA[now.item.area]].filter(Boolean).join(' · ')}</p>
+            <p className="lg-kicker">{['Aprender', STAGE_META[now.stage].label, itemTaxonomy(now.item)].filter(Boolean).join(' · ')}</p>
             <LearnCard item={now.item} labels={labels} facets={text.facets} locale={text.locale} language={text.language} />
+            <p className="faint">Esta estrutura foi reagendada para voltar após 30 min para consolidar sem “café com leite”.</p>
           </div>
           <footer className="lg-foot">
             <button className="btn primary lg-go" onClick={() => keep(taught(state))} autoFocus>
-              Testar de outro jeito
+              Continuar
             </button>
           </footer>
         </>
       )}
 
+      {/* Closed surgical card / SpeakCard */}
       {card && (
         <>
           <div className="lg-stage" key={focusKey}>
@@ -488,9 +943,14 @@ export default function StudyPage() {
                 Continuar
               </button>
             ) : !isSpeakCard ? (
-              <button className="btn primary lg-go" disabled={!ready(card.card, reply)} onClick={check}>
-                Conferir
-              </button>
+              <div className="lg-foot-actions">
+                <button type="button" className="btn quiet lg-dontknow" onClick={handleDontKnow}>
+                  Não sei
+                </button>
+                <button className="btn primary lg-go" disabled={!ready(card.card, reply)} onClick={check}>
+                  Conferir
+                </button>
+              </div>
             ) : null}
           </footer>
         </>
@@ -500,7 +960,7 @@ export default function StudyPage() {
         <>
           <div className="lg-stage">
             <h1 className="lg-title">{text.title} está em dia</h1>
-            <p>Nada vencido nas etapas 1 a 3 agora. Volte quando chegar uma revisão ou adicione novos textos ou termos avulsos.</p>
+            <p>Nada vencido nas etapas 1 a 3 agora. Volte quando chegar uma revisão ou adicione novos textos ou tópicos específicos.</p>
           </div>
           <footer className="lg-foot">
             <button className="btn primary lg-go" onClick={leave}>
@@ -534,8 +994,8 @@ export default function StudyPage() {
                 <span>{text.language === 'en' ? 'perguntas em inglês' : 'perguntas no idioma'}</span>
               </div>
             </div>
-            <p>{summary.taught.length ? `Aprendeu no caminho: ${summary.taught.join(', ')}.` : 'Acertou todos os testes de primeira.'}</p>
-            <p className="faint">Os que você errou entram automaticamente nas suas revisões (etapas 1 a 3).</p>
+            <p>{summary.taught.length ? `Trabalhado nesta sessão: ${summary.taught.join(', ')}.` : 'Acertou todos os testes de primeira.'}</p>
+            <p className="faint">Estruturas ainda não dominadas em Escrita e Fala voltam automaticamente no seu Tutor (Estudar agora) após 30 min.</p>
           </div>
           <footer className="lg-foot lg-foot-pair">
             <button className="btn lg-go" onClick={leave}>

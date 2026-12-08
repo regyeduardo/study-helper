@@ -23,6 +23,10 @@ export interface Schedule {
 const STATES = ['new', 'learning', 'review', 'relearning'] as const
 const FIXED_DAYS = 21
 const LEECH_LAPSES = 8
+/** Spec 013 FR-002: anti-"café com leite" floor — freshly seen or failed items NEVER return in <= 30 min. */
+export const MIN_REVIEW_DELAY_MS = 35 * 60 * 1000
+/** Spec 013 FR-003: 2-day early-review cutoff across texts (<= 48h enters immediate review; > 48h covered). */
+export const EARLY_CUTOFF_MS = 48 * 60 * 60 * 1000
 
 let scheduler: ReturnType<typeof DefaultScheduler> | null = null
 const get = () =>
@@ -30,11 +34,27 @@ const get = () =>
     version: 'FSRS-6',
     desiredRetention: 0.9,
     enableShortTerm: true,
-    learningSteps: ['1m', '10m'],
-    relearningSteps: ['10m'],
+    learningSteps: ['35m', '4h'],
+    relearningSteps: ['35m'],
     enableFuzz: true,
     maximumInterval: 36_500,
   }))
+
+export function enforceMinDelay(dueAt: string | null, now: Date): string {
+  const floor = now.getTime() + MIN_REVIEW_DELAY_MS
+  if (dueAt) {
+    const parsed = new Date(dueAt).getTime()
+    if (Number.isFinite(parsed) && parsed >= floor) return new Date(parsed).toISOString()
+  }
+  return new Date(floor).toISOString()
+}
+
+export function isWithinEarlyCutoff(dueAt: string | null, now: Date): boolean {
+  if (!dueAt) return true
+  const parsed = new Date(dueAt).getTime()
+  if (!Number.isFinite(parsed)) return true
+  return parsed <= now.getTime() + EARLY_CUTOFF_MS
+}
 
 export const newSchedule = (): Schedule => ({ state: 'new', step: 0, stability: 0, difficulty: 0, dueAt: null, lastReviewAt: null, scheduledDays: 0, reps: 0, lapses: 0 })
 
@@ -86,7 +106,7 @@ export async function review(cardId: string, s: Schedule, rating: Rate, now: Dat
     step: next.learningStep ?? 0,
     stability: next.stability,
     difficulty: next.difficulty,
-    dueAt: next.dueAt.toISOString(),
+    dueAt: enforceMinDelay(next.dueAt.toISOString(), now),
     lastReviewAt: next.lastReviewAt ? next.lastReviewAt.toISOString() : null,
     scheduledDays: next.scheduledDays,
     reps: next.reps,

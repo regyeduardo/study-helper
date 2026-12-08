@@ -101,7 +101,8 @@ export function stripDuplicateGapText(q: string, text: string): string {
  */
 export function gapAmbiguityProblem(card: Pick<Card, 'type' | 'q' | 'text' | 'covers'>, items: Record<string, Item>, owner = ''): string {
   if (card.type !== 'gap') return ''
-  if (words(card.text ?? '').length > 4) return ''
+  const trimmed = (card.text ?? '').trim()
+  if (words(trimmed).length > 4 && !trimmed.startsWith(BLANK)) return ''
   if (owner) {
     const it = items[owner]
     if (it && (it.area === 'ortografia' || it.kind === 'spelling')) return ''

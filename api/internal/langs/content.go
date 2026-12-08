@@ -121,23 +121,137 @@ func (c Card) SayPair() []string {
 	return pair
 }
 
-// Item is one thing learned from the text, of any area.
+// VerbParadigm holds the core inflections of a verb so learners never miss irregular or progressive forms.
+type VerbParadigm struct {
+	Base        string `json:"base,omitempty"`
+	Past        string `json:"past,omitempty"`
+	Participle  string `json:"participle,omitempty"`
+	Ing         string `json:"ing,omitempty"`
+	ThirdPerson string `json:"thirdPerson,omitempty"`
+}
+
+// TenseMatrix shows affirmative, negative, and question patterns for a verb tense/aspect or syntactic structure.
+type TenseMatrix struct {
+	Affirmative string `json:"affirmative,omitempty"`
+	Negative    string `json:"negative,omitempty"`
+	Question    string `json:"question,omitempty"`
+}
+
+// ContrastItem compares a structure against a competing alternative (Larsen-Freeman Use / SCOBA).
+type ContrastItem struct {
+	Other      string `json:"other"`
+	Difference string `json:"difference"`
+}
+
+// DecisionMap materializes a SCOBA ("Quando usar X vs Y") so learners know which structure fits a real situation.
+type DecisionMap struct {
+	UseWhen      string         `json:"useWhen,omitempty"`
+	ContrastWith []ContrastItem `json:"contrastWith,omitempty"`
+}
+
+// ItemMold is the class-specific pedagogical blueprint for Stage 0 (Fundação) and LearnCard.
+type ItemMold struct {
+	ClassLabel    string        `json:"classLabel,omitempty"`
+	Subcategory   string        `json:"subcategory,omitempty"`
+	RuleShort     string        `json:"ruleShort,omitempty"`
+	Paradigm      *VerbParadigm `json:"paradigm,omitempty"`
+	Matrix        *TenseMatrix  `json:"matrix,omitempty"`
+	DecisionMap   *DecisionMap  `json:"decisionMap,omitempty"`
+	Regency       string        `json:"regency,omitempty"`
+	Morphology    string        `json:"morphology,omitempty"`
+	Position      string        `json:"position,omitempty"`
+	RegisterLevel string        `json:"registerLevel,omitempty"`
+	TrapPtBr      string        `json:"trapPtBr,omitempty"`
+}
+
+// FoundationDrill is one guided full-sentence Callan-Hybrid drill inside Stage 0 (Fundação).
+type FoundationDrill struct {
+	Kind         string   `json:"kind"` // repeat | answer | contrast
+	PromptPt     string   `json:"promptPt"`
+	PromptTarget string   `json:"promptTarget,omitempty"`
+	Cue          string   `json:"cue,omitempty"`
+	Target       string   `json:"target"`
+	Accept       []string `json:"accept,omitempty"`
+	Tokens       []string `json:"tokens,omitempty"`
+}
+
+// RealContextChallenge is an authentic everyday communicative scenario provoking 3-5 target structures
+// without telling the learner which grammar rule to apply.
+type RealContextChallenge struct {
+	ID                 string   `json:"id,omitempty"`
+	ChallengeKey       string   `json:"challengeKey,omitempty"`
+	VariantGroup       string   `json:"variantGroup,omitempty"`
+	Stage              int      `json:"stage,omitempty"`
+	CEFR               string   `json:"cefr,omitempty"`
+	RecommendedChannel string   `json:"recommendedChannel,omitempty"` // write | speak
+	SituationPt        string   `json:"situationPt"`
+	PromptText         string   `json:"promptText"`
+	PromptAudio        string   `json:"promptAudio,omitempty"`
+	TargetItemIDs      []string `json:"targetItemIds"`
+	ExpectedConcepts   []string `json:"expectedConcepts,omitempty"`
+	SampleAnswer       string   `json:"sampleAnswer,omitempty"`
+}
+
+// StructureState tracks honest dual-channel mastery (Write AND Speak in real context) and spiral relief.
+type StructureState struct {
+	ItemID           string  `json:"itemId"`
+	RoadmapNodeID    string  `json:"roadmapNodeId,omitempty"`
+	Status           string  `json:"status"` // unseen | acquiring | partial | mastered | regressed
+	FoundationSeenAt *string `json:"foundationSeenAt,omitempty"`
+	WrittenProven    bool    `json:"writtenProven"`
+	WrittenProvenAt  *string `json:"writtenProvenAt,omitempty"`
+	SpokenProven     bool    `json:"spokenProven"`
+	SpokenProvenAt   *string `json:"spokenProvenAt,omitempty"`
+	FSRSState        string  `json:"fsrsState"`
+	Stability        float64 `json:"stability"`
+	Difficulty       float64 `json:"difficulty"`
+	DueAt            *string `json:"dueAt,omitempty"`
+	LastReviewAt     *string `json:"lastReviewAt,omitempty"`
+	ScheduledDays    int     `json:"scheduledDays"`
+	Reps             int     `json:"reps"`
+	Lapses           int     `json:"lapses"`
+	ConsecutiveFails int     `json:"consecutiveFails"`
+	LastUnexpectedAt *string `json:"lastUnexpectedAt,omitempty"`
+	LastTransition   string  `json:"lastTransition,omitempty"`
+	LastTransitionAt *string `json:"lastTransitionAt,omitempty"`
+}
+
+// TutorPreferences holds the learner's Configurações › Idiomas settings.
+type TutorPreferences struct {
+	DailyGoalMinutes int    `json:"dailyGoalMinutes"`
+	FoundationPace   string `json:"foundationPace"` // normal | fast_2x
+	FoundationMode   string `json:"foundationMode"` // mixed | oral_only
+}
+
+// TextXRay summarizes the 2-day cutoff classification of a text's structures against the learner's history.
+type TextXRay struct {
+	FreshCovered     int `json:"freshCovered"`     // due > 2 days ahead (covered)
+	ImmediateReview  int `json:"immediateReview"`  // studied, due now or within <= 2 days
+	NewForFoundation int `json:"newForFoundation"` // unseen -> Stage 0 Fundação
+}
+
+// Item is one thing learned from the text, classified in 2-level taxonomy with class-specific mold.
 type Item struct {
-	Area    string            `json:"area"`
-	Kind    string            `json:"kind"`
-	Stage   int               `json:"stage,omitempty"`
-	Source  string            `json:"source,omitempty"`
-	Label   string            `json:"label"`
-	Say     string            `json:"say,omitempty"`
-	Meaning string            `json:"meaning"`
-	Word    string            `json:"word,omitempty"`
-	Pattern string            `json:"pattern,omitempty"`
-	Core    string            `json:"core,omitempty"`
-	Expl    string            `json:"expl,omitempty"`
-	Ex      []string          `json:"ex,omitempty"`
-	Needs   []string          `json:"needs,omitempty"`
-	Facets  map[string]string `json:"facets,omitempty"`
-	Test    []Card            `json:"test"`
+	Area             string            `json:"area"`
+	Kind             string            `json:"kind"`
+	Axis             string            `json:"axis,omitempty"`
+	Subcategory      string            `json:"subcategory,omitempty"`
+	RoadmapNodeID    string            `json:"roadmapNodeId,omitempty"`
+	Stage            int               `json:"stage,omitempty"`
+	Source           string            `json:"source,omitempty"`
+	Label            string            `json:"label"`
+	Say              string            `json:"say,omitempty"`
+	Meaning          string            `json:"meaning"`
+	Word             string            `json:"word,omitempty"`
+	Pattern          string            `json:"pattern,omitempty"`
+	Core             string            `json:"core,omitempty"`
+	Expl             string            `json:"expl,omitempty"`
+	Ex               []string          `json:"ex,omitempty"`
+	Needs            []string          `json:"needs,omitempty"`
+	Facets           map[string]string `json:"facets,omitempty"`
+	Mold             *ItemMold         `json:"mold,omitempty"`
+	FoundationDrills []FoundationDrill `json:"foundationDrills,omitempty"`
+	Test             []Card            `json:"test"`
 }
 
 // Items keeps the items in the order they came (their position in the text).
@@ -206,13 +320,14 @@ func (items *Items) Add(id string, item Item) {
 	items.ByID[id] = item
 }
 
-// Content is what the generation gives for a text: its items, the language practice, the context part and the equivalent forms.
+// Content is what the generation gives for a text: its items, surgical practice, real-context challenges, context and equivalences.
 type Content struct {
 	Lines        []string   `json:"lines"`
 	Equivalences [][]string `json:"equivalences"`
 	// Reuse are the ready items (shared by everyone, in R2) the piece uses: the AI only names them, never writes them again
-	Reuse    []string `json:"reuse,omitempty"`
-	Items    Items    `json:"items"`
-	Practice []Card   `json:"practice"`
-	Context  []Card   `json:"context"`
+	Reuse      []string               `json:"reuse,omitempty"`
+	Items      Items                  `json:"items"`
+	Practice   []Card                 `json:"practice"`
+	Challenges []RealContextChallenge `json:"challenges,omitempty"`
+	Context    []Card                 `json:"context"`
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { Dialog } from '@/components/ui/Dialog'
 import { addTerms, type AddTermsResult, langsMessage } from '@/controllers/langs.controller'
@@ -6,10 +6,10 @@ import { addTerms, type AddTermsResult, langsMessage } from '@/controllers/langs
 const MAX_TERMS = 50
 
 /**
- * "+ Palavra ou termo" (spec 011 / US3):
- * Allows adding 1..50 standalone words, phrasal verbs, collocations, idioms or grammar structures
- * (one per line). Queries the global cross-user catalog first (0 tokens on hit) and batches only
- * genuinely new terms into 1 single compact AI call.
+ * "+ Estudar termo ou tópico específico" (Spec 013 / FR-011):
+ * Unified entry point for standalone words, phrasal verbs, collocations, idioms AND grammar topics
+ * (e.g., "Present Perfect vs Past Simple", "Preposições in / on / at").
+ * Queries the global cross-user catalog first (0 tokens on hit) and batches genuinely new items in 1 AI call.
  */
 export function NewTermsDialog({
   code,
@@ -24,7 +24,18 @@ export function NewTermsDialog({
 }) {
   const [raw, setRaw] = useState('')
   const [busy, setBusy] = useState(false)
+  const [waitSec, setWaitSec] = useState(0)
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!busy) {
+      setWaitSec(0)
+      return
+    }
+    const start = Date.now()
+    const timer = window.setInterval(() => setWaitSec(Math.floor((Date.now() - start) / 1000)), 500)
+    return () => window.clearInterval(timer)
+  }, [busy])
 
   const lines = [
     ...new Set(
@@ -52,7 +63,7 @@ export function NewTermsDialog({
 
   return (
     <Dialog
-      title={`Adicionar palavras ou termos em ${languageName}`}
+      title={`Estudar termo ou tópico específico em ${languageName}`}
       onClose={busy ? () => undefined : onClose}
       footer={
         <>
@@ -60,20 +71,20 @@ export function NewTermsDialog({
             Cancelar
           </button>
           <button className="btn primary" disabled={!can} onClick={() => void send()}>
-            {busy ? 'Adicionando…' : `Adicionar (${lines.length || 0})`}
+            {busy ? 'Preparando…' : `Adicionar (${lines.length || 0})`}
           </button>
         </>
       }
     >
       <div className="db lg-newtext">
         <label>
-          Palavras, expressões ou estruturas (uma por linha)
+          Palavras, expressões ou tópicos de gramática (um por linha)
           <textarea
             className="input"
             rows={7}
             autoFocus
             disabled={busy}
-            placeholder={'Ex.:\ntake off\nused to\nmind the gap\nunderneath'}
+            placeholder={'Ex.:\ntake off\nPresent Perfect vs Past Simple\nPreposições in / on / at\nmind the gap'}
             value={raw}
             onChange={event => setRaw(event.target.value)}
             aria-describedby="lg-newterms-help"
@@ -83,9 +94,11 @@ export function NewTermsDialog({
           {lines.length} de {MAX_TERMS} itens · O que já estiver no catálogo é reaproveitado na hora sem custo de IA.
         </p>
         {busy && (
-          <p className="lg-speak-status" role="status">
+          <p className="lg-speak-status" role="status" aria-live="polite">
             <span className="spin" aria-hidden="true" />
-            <span>Buscando no catálogo global e preparando os cards dos itens novos…</span>
+            <span>
+              Buscando no catálogo global e preparando moldes e cards dos itens novos{waitSec >= 2 ? ` (${waitSec}s · continua processando)` : '…'}
+            </span>
           </p>
         )}
         {error && (

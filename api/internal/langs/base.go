@@ -104,7 +104,43 @@ func TextOut(db *sql.DB, user, code, id string) (Text, Status, error) {
 	if out.Schedules, err = Schedules(db, user, l.Code, ids); err != nil {
 		return out, Status{}, err
 	}
+	if xray, stMap, err := ComputeTextXRay(db, user, l.Code, out.Items.Keys, time.Now().UTC()); err == nil {
+		out.XRay = &xray
+		out.StructureStates = stMap
+	}
+	// Load Real Context Challenges linked to this text (or its items).
+	out.Challenges = loadTextChallenges(db, user, l.Code, id, out.StructureStates)
 	return out, Status{Status: "ready"}, nil
+}
+
+func loadTextChallenges(db *sql.DB, user, code, textID string, states map[string]StructureState) []RealContextChallenge {
+	rows, err := db.Query(`SELECT uc.id, uc.challenge_key, uc.stage, uc.last_channel, gc.payload_json
+		FROM lang_user_challenges uc
+		JOIN lang_global_challenges gc ON gc.language = uc.language AND gc.challenge_key = uc.challenge_key
+		WHERE uc.user_id = ? AND uc.language = ? AND uc.text_id = ?
+		ORDER BY uc.created_at, uc.id`, user, code, textID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	out := []RealContextChallenge{}
+	for rows.Next() {
+		var id, key, lastCh, raw string
+		var stage int
+		if rows.Scan(&id, &key, &stage, &lastCh, &raw) != nil {
+			continue
+		}
+		var ch RealContextChallenge
+		if json.Unmarshal([]byte(raw), &ch) != nil {
+			continue
+		}
+		ch.ID = id
+		ch.ChallengeKey = key
+		ch.Stage = stage
+		ch.RecommendedChannel = pickPendingChannel(ch.TargetItemIDs, states, lastCh)
+		out = append(out, ch)
+	}
+	return out
 }
 
 // neededItems is what the text's items need, to the end, and the text does not have: items of the base from other texts, each with
@@ -179,14 +215,11 @@ type storedItem struct {
 }
 
 func scanItem(rows *sql.Rows) (string, Item, error) {
-	var id, data string
+	var id, data, moldJSON, drillsJSON string
 	var word, pattern, core sql.NullString
 	var it Item
-	if err := rows.Scan(&id, &it.Area, &it.Kind, &it.Label, &it.Meaning, &word, &pattern, &core, &data, &it.Stage, &it.Source); err != nil {
+	if err := rows.Scan(&id, &it.Area, &it.Kind, &it.Label, &it.Meaning, &word, &pattern, &core, &data, &it.Stage, &it.Source, &it.Axis, &it.Subcategory, &it.RoadmapNodeID, &moldJSON, &drillsJSON); err != nil {
 		return "", it, err
-	}
-	if it.Stage < StageVocab || it.Stage > StageExpressions {
-		it.Stage = StageOf(it.Area, it.Kind)
 	}
 	it.Word, it.Pattern, it.Core = word.String, pattern.String, core.String
 	var extra storedItem
@@ -198,11 +231,24 @@ func scanItem(rows *sql.Rows) (string, Item, error) {
 	if it.Facets == nil {
 		it.Facets = map[string]string{}
 	}
+	if strings.TrimSpace(moldJSON) != "" && strings.TrimSpace(moldJSON) != "{}" {
+		var m ItemMold
+		if json.Unmarshal([]byte(moldJSON), &m) == nil {
+			it.Mold = &m
+		}
+	}
+	if strings.TrimSpace(drillsJSON) != "" && strings.TrimSpace(drillsJSON) != "[]" {
+		var drills []FoundationDrill
+		if json.Unmarshal([]byte(drillsJSON), &drills) == nil {
+			it.FoundationDrills = drills
+		}
+	}
+	it = NormalizeItemTaxonomy(it)
 	it.Needs, it.Test = []string{}, []Card{}
 	return id, it, nil
 }
 
-const itemColumns = `i.id, i.area, i.kind, i.label, i.meaning, i.word, i.pattern, i.core, i.data, i.stage, i.source`
+const itemColumns = `i.id, i.area, i.kind, i.label, i.meaning, i.word, i.pattern, i.core, i.data, i.stage, i.source, COALESCE(i.axis, ''), COALESCE(i.subcategory, ''), COALESCE(i.roadmap_node_id, ''), COALESCE(i.mold_json, '{}'), COALESCE(i.drills_json, '[]')`
 
 func textItems(db *sql.DB, user, code, textID string) (Items, error) {
 	items := Items{ByID: map[string]Item{}}
@@ -309,19 +355,28 @@ func SaveContent(db *sql.DB, user, code, textID string, c Content, model string,
 		return err
 	}
 	for _, id := range c.Items.Keys {
-		it := c.Items.ByID[id]
+		it := NormalizeItemTaxonomy(c.Items.ByID[id])
+		it.RoadmapNodeID = ResolveRoadmapNode(code, it)
+		c.Items.ByID[id] = it
 		stage := it.Stage
-		if stage < StageVocab || stage > StageExpressions {
-			stage = StageOf(it.Area, it.Kind)
-			it.Stage = stage
-			c.Items.ByID[id] = it
-		}
 		data, _ := json.Marshal(storedItem{Say: it.Say, Expl: it.Expl, Ex: it.Ex, Facets: it.Facets})
-		if _, err := tx.Exec(`INSERT INTO lang_items (user_id, language, id, area, kind, label, meaning, word, pattern, core, data, stage, source, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'text', ?, ?)
-			ON CONFLICT (user_id, language, id) DO UPDATE SET area = excluded.area, kind = excluded.kind, label = excluded.label, meaning = excluded.meaning,
-			word = excluded.word, pattern = excluded.pattern, core = excluded.core, data = excluded.data, stage = excluded.stage, updated_at = excluded.updated_at`,
-			user, code, id, it.Area, it.Kind, it.Label, it.Meaning, nullable(it.Word), nullable(it.Pattern), nullable(it.Core), string(data), stage, at, at); err != nil {
+		moldRaw := "{}"
+		if it.Mold != nil {
+			if b, err := json.Marshal(it.Mold); err == nil {
+				moldRaw = string(b)
+			}
+		}
+		drillsRaw := "[]"
+		if len(it.FoundationDrills) > 0 {
+			if b, err := json.Marshal(it.FoundationDrills); err == nil {
+				drillsRaw = string(b)
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO lang_items (user_id, language, id, area, kind, axis, subcategory, roadmap_node_id, label, meaning, word, pattern, core, data, mold_json, drills_json, stage, source, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'text', ?, ?)
+			ON CONFLICT (user_id, language, id) DO UPDATE SET area = excluded.area, kind = excluded.kind, axis = excluded.axis, subcategory = excluded.subcategory, roadmap_node_id = excluded.roadmap_node_id, label = excluded.label, meaning = excluded.meaning,
+			word = excluded.word, pattern = excluded.pattern, core = excluded.core, data = excluded.data, mold_json = excluded.mold_json, drills_json = excluded.drills_json, stage = excluded.stage, updated_at = excluded.updated_at`,
+			user, code, id, it.Area, it.Kind, it.Axis, it.Subcategory, it.RoadmapNodeID, it.Label, it.Meaning, nullable(it.Word), nullable(it.Pattern), nullable(it.Core), string(data), moldRaw, drillsRaw, stage, at, at); err != nil {
 			return err
 		}
 	}
@@ -443,6 +498,37 @@ func SaveContent(db *sql.DB, user, code, textID string, c Content, model string,
 			return err
 		}
 	}
+	// Persist reusable Real Context Challenges and link them to this user & text.
+	_, _ = tx.Exec(`DELETE FROM lang_user_challenges WHERE user_id = ? AND text_id = ?`, user, textID)
+	for _, ch := range c.Challenges {
+		if strings.TrimSpace(ch.SituationPt) == "" || len(ch.TargetItemIDs) == 0 {
+			continue
+		}
+		if ch.Stage < StageVocab || ch.Stage > StageExpressions {
+			ch.Stage = StageGrammar
+		}
+		if ch.VariantGroup == "" {
+			ch.VariantGroup = "v1"
+		}
+		if ch.CEFR == "" {
+			ch.CEFR = "A2"
+		}
+		key := ChallengeGlobalKey(code, ch)
+		ch.ChallengeKey = key
+		raw, err := json.Marshal(ch)
+		if err != nil {
+			continue
+		}
+		targetsJSON, _ := json.Marshal(ch.TargetItemIDs)
+		_, _ = tx.Exec(`INSERT INTO lang_global_challenges (language, challenge_key, variant_group, stage, cefr, target_items_json, payload_json, r2_key, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (language, challenge_key) DO UPDATE SET stage = excluded.stage, payload_json = excluded.payload_json`,
+			code, key, ch.VariantGroup, ch.Stage, ch.CEFR, string(targetsJSON), string(raw), globalChallengeKey(code, key), at)
+		chID := newTextID()
+		_, _ = tx.Exec(`INSERT INTO lang_user_challenges (id, user_id, language, text_id, challenge_key, stage, status, due_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+			chID, user, code, textID, key, ch.Stage, at, at, at)
+	}
 	if _, err := tx.Exec(`UPDATE lang_texts SET status = 'ready', error = NULL, model = ?, ready_at = ? WHERE user_id = ? AND id = ?`, nullable(model), at, user, textID); err != nil {
 		return err
 	}
@@ -551,6 +637,7 @@ type Answer struct {
 	Answer       string          `json:"answer"`
 	OK           *bool           `json:"ok"`
 	Retry        bool            `json:"retry"`
+	DontKnow     bool            `json:"dontKnow,omitempty"`
 	RecordingKey string          `json:"recordingId,omitempty"`
 	Proofs       json.RawMessage `json:"proofs,omitempty"`
 	// Schedule is the card's FSRS state after this answer, computed by the app (none when skipped).
@@ -559,14 +646,14 @@ type Answer struct {
 
 func validAnswerStage(s string) bool {
 	switch s {
-	case "test", "practice", "context", "vocab", "grammar", "expressions", "review":
+	case "foundation", "test", "practice", "context", "vocab", "grammar", "expressions", "review", "tutor":
 		return true
 	}
 	return false
 }
 
 // RecordAnswer keeps the answer, with its FSRS rating, and the card's schedule the app computed (FR-025, FR-029).
-// TextID may be empty when answering from general review or standalone terms.
+// Enforces Spec 013 FR-002 (> 30 min floor on dontKnow or wrong answers) and updates lang_structure_state & Roadmap.
 func RecordAnswer(db *sql.DB, user, code string, a Answer, now time.Time) error {
 	if !validAnswerStage(a.Stage) || (a.PromptLang != "native" && a.PromptLang != "target") {
 		return ErrInvalidAnswer
@@ -591,6 +678,10 @@ func RecordAnswer(db *sql.DB, user, code string, a Answer, now time.Time) error 
 		return err
 	}
 	var ok any
+	if a.DontKnow {
+		f := false
+		a.OK = &f
+	}
 	if a.OK != nil {
 		ok = 0
 		if *a.OK {
@@ -601,20 +692,42 @@ func RecordAnswer(db *sql.DB, user, code string, a Answer, now time.Time) error 
 	if a.Retry {
 		retry = 1
 	}
+	dontKnow := 0
+	if a.DontKnow {
+		dontKnow = 1
+	}
 	var proofs any
 	if len(a.Proofs) > 0 && json.Valid(a.Proofs) {
 		proofs = string(a.Proofs)
 	}
-	if _, err := tx.Exec(`INSERT INTO lang_answers (user_id, language, text_id, card_id, stage, prompt_lang, answer, ok, retry, recording_key, proofs, rating, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		user, code, a.TextID, a.CardID, a.Stage, a.PromptLang, nullable(a.Answer), ok, retry, nullable(a.RecordingKey), proofs, rating(a.OK, a.Retry), Stamp(now)); err != nil {
+	if _, err := tx.Exec(`INSERT INTO lang_answers (user_id, language, text_id, card_id, stage, prompt_lang, answer, ok, retry, dont_know, recording_key, proofs, rating, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		user, code, a.TextID, a.CardID, a.Stage, a.PromptLang, nullable(a.Answer), ok, retry, dontKnow, nullable(a.RecordingKey), proofs, rating(a.OK, a.Retry), Stamp(now)); err != nil {
 		return err
 	}
 	if a.OK != nil && a.Schedule != nil {
-		if err := saveSchedule(tx, user, code, a.CardID, *a.Schedule); err != nil {
+		sched := *a.Schedule
+		// Anti-"café com leite" floor (FR-002): wrong or dontKnow answers NEVER return in <= 30 min.
+		if !*a.OK || a.DontKnow {
+			enforced := EnforceMinDelay(sched.DueAt, now)
+			sched.DueAt = &enforced
+		}
+		if err := saveSchedule(tx, user, code, a.CardID, sched); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	touchedNodes, err := recordStructureInteractionTx(tx, user, code, a.CardID, a.OK, a.DontKnow, now)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, entry := range touchedNodes {
+		if parts := strings.SplitN(entry, ":", 2); len(parts) == 2 {
+			_, _ = UpdateRoadmapNode(db, user, code, parts[0], parts[1], false, now)
+		}
+	}
+	return nil
 }
 
 // Progress is where the person stopped in a text.

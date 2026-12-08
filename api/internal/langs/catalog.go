@@ -41,6 +41,27 @@ func globalCardKey(code, hash string) string {
 	return "lang/cards/" + strings.ToLower(code) + "/" + hash + ".json"
 }
 
+func globalChallengeKey(code, hash string) string {
+	return "lang/challenges/" + strings.ToLower(code) + "/" + hash + ".json"
+}
+
+// ChallengeGlobalKey computes a deterministic key for a reusable Real Context Challenge.
+func ChallengeGlobalKey(code string, ch RealContextChallenge) string {
+	targets := make([]string, 0, len(ch.TargetItemIDs))
+	for _, t := range ch.TargetItemIDs {
+		if s := strings.ToLower(strings.TrimSpace(t)); s != "" {
+			targets = append(targets, s)
+		}
+	}
+	variant := strings.ToLower(strings.TrimSpace(ch.VariantGroup))
+	if variant == "" {
+		variant = "v1"
+	}
+	raw := strings.ToLower(strings.TrimSpace(code)) + "|" + variant + "|" + strings.Join(targets, ",") + "|" + Clean(ch.PromptText+"|"+ch.SituationPt)
+	sum := sha1.Sum([]byte(raw))
+	return hex.EncodeToString(sum[:10])
+}
+
 // CardGlobalKey computes a deterministic SHA-1 key for a reusable card (stages 1..3).
 func CardGlobalKey(code, itemID string, card Card) string {
 	norm := Clean(reuseKey(card))
@@ -59,6 +80,8 @@ func (c *Catalog) PutItem(ctx context.Context, code, id string, item Item, model
 		return nil
 	}
 	code = strings.ToLower(strings.TrimSpace(code))
+	item = NormalizeItemTaxonomy(item)
+	item.RoadmapNodeID = ResolveRoadmapNode(code, item)
 	stage := item.Stage
 	if stage < StageVocab || stage > StageExpressions {
 		stage = StageOf(item.Area, item.Kind)
@@ -75,13 +98,13 @@ func (c *Catalog) PutItem(ctx context.Context, code, id string, item Item, model
 		}
 		cleanTests = append(cleanTests, tc)
 	}
-	if len(cleanTests) == 0 {
+	if len(cleanTests) == 0 && len(item.FoundationDrills) == 0 {
 		return nil
 	}
 	item.Test = cleanTests
 	stamp := Stamp(now)
 	r2Key := globalItemKey(code, id)
-	blobObj := CachedItem{ID: id, Item: item, Model: model, Version: 1, At: stamp}
+	blobObj := CachedItem{ID: id, Item: item, Model: model, Version: 2, At: stamp}
 	raw, err := json.Marshal(blobObj)
 	if err != nil {
 		return err
@@ -93,18 +116,21 @@ func (c *Catalog) PutItem(ctx context.Context, code, id string, item Item, model
 	if term == "" {
 		term = normTerm(strings.ReplaceAll(id, "_", " "))
 	}
-	_, err = c.DB.Exec(`INSERT INTO lang_global_items (language, item_id, stage, area, kind, term, display_term, payload_json, r2_key, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	_, err = c.DB.Exec(`INSERT INTO lang_global_items (language, item_id, stage, area, kind, axis, subcategory, roadmap_node_id, term, display_term, payload_json, r2_key, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (language, item_id) DO UPDATE SET
 			stage = excluded.stage,
 			area = excluded.area,
 			kind = excluded.kind,
+			axis = excluded.axis,
+			subcategory = excluded.subcategory,
+			roadmap_node_id = excluded.roadmap_node_id,
 			term = excluded.term,
 			display_term = excluded.display_term,
 			payload_json = excluded.payload_json,
 			r2_key = excluded.r2_key,
 			updated_at = excluded.updated_at`,
-		code, id, stage, item.Area, item.Kind, term, item.Label, string(raw), r2Key, stamp, stamp)
+		code, id, stage, item.Area, item.Kind, item.Axis, item.Subcategory, item.RoadmapNodeID, term, item.Label, string(raw), r2Key, stamp, stamp)
 	if err != nil {
 		return err
 	}
@@ -309,4 +335,96 @@ func (c *Catalog) CardsForItem(ctx context.Context, code, itemID string) ([]Card
 		}
 	}
 	return out, rows.Err()
+}
+
+// PutChallenge stores a reusable Real Context Challenge (stages 1..3) in R2 and lang_global_challenges.
+func (c *Catalog) PutChallenge(ctx context.Context, code string, ch RealContextChallenge, now time.Time) (string, error) {
+	if c == nil || c.DB == nil || strings.TrimSpace(ch.SituationPt) == "" || len(ch.TargetItemIDs) == 0 {
+		return "", nil
+	}
+	code = strings.ToLower(strings.TrimSpace(code))
+	if ch.Stage < StageVocab || ch.Stage > StageExpressions {
+		ch.Stage = StageGrammar
+	}
+	if strings.TrimSpace(ch.VariantGroup) == "" {
+		ch.VariantGroup = "v1"
+	}
+	if strings.TrimSpace(ch.CEFR) == "" {
+		ch.CEFR = "A2"
+	}
+	key := ChallengeGlobalKey(code, ch)
+	ch.ChallengeKey = key
+	r2Key := globalChallengeKey(code, key)
+	raw, err := json.Marshal(ch)
+	if err != nil {
+		return "", err
+	}
+	targetsJSON, _ := json.Marshal(ch.TargetItemIDs)
+	if c.Blobs != nil {
+		_ = c.Blobs.Put(ctx, r2Key, raw, "application/json", nil)
+	}
+	stamp := Stamp(now)
+	_, err = c.DB.Exec(`INSERT INTO lang_global_challenges (language, challenge_key, variant_group, stage, cefr, target_items_json, payload_json, r2_key, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (language, challenge_key) DO UPDATE SET
+			stage = excluded.stage,
+			cefr = excluded.cefr,
+			target_items_json = excluded.target_items_json,
+			payload_json = excluded.payload_json`,
+		code, key, ch.VariantGroup, ch.Stage, ch.CEFR, string(targetsJSON), string(raw), r2Key, stamp)
+	if err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+// GetChallenge loads a single global Real Context Challenge by key.
+func (c *Catalog) GetChallenge(code, key string) (RealContextChallenge, bool) {
+	if c == nil || c.DB == nil || strings.TrimSpace(key) == "" {
+		return RealContextChallenge{}, false
+	}
+	var raw string
+	err := c.DB.QueryRow(`SELECT payload_json FROM lang_global_challenges WHERE language = ? AND challenge_key = ?`, strings.ToLower(code), key).Scan(&raw)
+	if err != nil {
+		return RealContextChallenge{}, false
+	}
+	var ch RealContextChallenge
+	if json.Unmarshal([]byte(raw), &ch) != nil {
+		return RealContextChallenge{}, false
+	}
+	ch.ChallengeKey = key
+	return ch, true
+}
+
+// FindAlternateChallenge returns a different Real Context Challenge covering any of targetIDs (used after a failure so the learner gets a fresh scenario > 30 min later).
+func (c *Catalog) FindAlternateChallenge(code, excludeKey string, targetIDs []string) (RealContextChallenge, bool) {
+	if c == nil || c.DB == nil || len(targetIDs) == 0 {
+		return RealContextChallenge{}, false
+	}
+	want := map[string]bool{}
+	for _, id := range targetIDs {
+		want[id] = true
+	}
+	rows, err := c.DB.Query(`SELECT challenge_key, payload_json FROM lang_global_challenges WHERE language = ? AND challenge_key != ? ORDER BY created_at DESC LIMIT 80`, strings.ToLower(code), excludeKey)
+	if err != nil {
+		return RealContextChallenge{}, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, raw string
+		if rows.Scan(&key, &raw) != nil {
+			continue
+		}
+		var ch RealContextChallenge
+		if json.Unmarshal([]byte(raw), &ch) != nil {
+			continue
+		}
+		for _, tid := range ch.TargetItemIDs {
+			if want[tid] {
+				ch.ChallengeKey = key
+				return ch, true
+			}
+		}
+	}
+	return RealContextChallenge{}, false
 }

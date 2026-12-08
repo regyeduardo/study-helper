@@ -711,6 +711,17 @@ func merge(into *Content, piece Content, n int) {
 	for _, card := range piece.Context {
 		into.Context = append(into.Context, fresh(card))
 	}
+	seenCh := map[string]bool{}
+	for _, ch := range into.Challenges {
+		seenCh[Clean(ch.PromptText+"|"+ch.SituationPt)] = true
+	}
+	for _, ch := range piece.Challenges {
+		sig := Clean(ch.PromptText + "|" + ch.SituationPt)
+		if sig != "" && !seenCh[sig] && len(ch.TargetItemIDs) > 0 {
+			seenCh[sig] = true
+			into.Challenges = append(into.Challenges, ch)
+		}
+	}
 	seen := map[string]bool{}
 	for _, group := range into.Equivalences {
 		seen[strings.Join(group, "|")] = true

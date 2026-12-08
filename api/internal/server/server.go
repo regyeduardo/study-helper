@@ -113,10 +113,11 @@ type Server struct {
 	screenIndexes *screenIndexState
 	// the short access tokens, JWT (T210)
 	tokens *accessTokens
-	// the languages mode (spec 004 / spec 011)
-	generator *langs.Generator
-	tts       *speech.TTS
-	assessor  *speech.Assessor
+	// the languages mode (spec 004 / spec 011 / spec 013)
+	generator       *langs.Generator
+	tts             *speech.TTS
+	assessor        *speech.Assessor
+	contextAssessor *langs.ContextAssessor
 	// Google Drive client used exclusively on the server (spec 008, FR-018)
 	drive *drive.Client
 	// Spec 009: shared tuned AI HTTP client, in-memory model catalog cache, cached aiChoice, and generation metrics recorder
@@ -225,10 +226,16 @@ func (srv *Server) Handler() http.Handler {
 	route("POST /v1/notes/{id}/map-chat", appOn, false, srv.mapChat)
 	route("GET /v1/notes/{id}/stream", appOn, false, srv.getNoteStream)
 	route("POST /v1/sources/youtube/delegate/{reqId}", signedIn, false, srv.handleYoutubeDelegateReply)
-	// spec 004 / spec 011: the languages mode, only with the structure on
+	// spec 004 / spec 011 / spec 013: the languages mode & Tutor, only with the structure on
 	route("GET /v1/languages", appOn, false, srv.listLanguages)
 	route("POST /v1/languages", appOn, false, srv.addLanguage)
+	route("GET /v1/languages/preferences", appOn, false, srv.getTutorPreferences)
+	route("PUT /v1/languages/preferences", appOn, false, srv.putTutorPreferences)
 	route("GET /v1/languages/{code}", appOn, false, srv.getLanguage)
+	route("GET /v1/languages/{code}/tutor", appOn, false, srv.getTutorSession)
+	route("POST /v1/languages/{code}/foundation/complete", appOn, false, srv.completeFoundation)
+	route("POST /v1/languages/{code}/assess-context", appOn, false, srv.assessContext)
+	route("GET /v1/languages/{code}/roadmap", appOn, false, srv.getRoadmap)
 	route("GET /v1/languages/{code}/review", appOn, false, srv.getReview)
 	route("POST /v1/languages/{code}/terms", appOn, false, srv.addTerms)
 	route("GET /v1/languages/{code}/terms", appOn, false, srv.listTerms)

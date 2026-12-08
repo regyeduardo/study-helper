@@ -6,6 +6,7 @@ import { AccountSpace } from '@/components/dialogs/AccountSpace'
 import { AiSettings } from '@/components/dialogs/AiSettings'
 import { AppStructureSection, useStructureOn } from '@/components/dialogs/AppStructure'
 import { IntegrationStatus } from '@/components/dialogs/IntegrationStatus'
+import { LanguageSettingsTab } from '@/components/dialogs/LanguageSettingsTab'
 import { ServerDevices } from '@/components/dialogs/ServerDevices'
 import { Icon } from '@/components/ui/Icon'
 import { PlacesPanel } from '@/components/dialogs/PlacesPanel'
@@ -433,6 +434,7 @@ const TABS: [SettingsTab, string][] = [
   ['links', 'Links'],
   ['storage', 'Armazenamento'],
   ['devices', 'Dispositivos'],
+  ['languages', 'Idiomas'],
   ['general', 'Geral'],
   ['others', 'Outros'],
 ]
@@ -491,6 +493,7 @@ export function SettingsDialog({ initial, focusId }: { initial?: SettingsTab; fo
             {current === 'links' && <LinksTab />}
             {current === 'storage' && <StorageTab focusId={focusId} />}
             {current === 'devices' && <DevicesTab />}
+            {current === 'languages' && <LanguageSettingsTab />}
             {current === 'general' && <GeneralTab />}
             {current === 'others' && <OthersTab />}
           </div>

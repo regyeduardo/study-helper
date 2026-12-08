@@ -89,26 +89,29 @@ func TautologicalTargetOptions(card Card) bool {
 	return false
 }
 
-// GapAmbiguityProblem flags short "gap" cards (<= 4 words) that give only a bare prompt
-// ("Complete:" or "Complete: ___ is talking.") with no Portuguese meaning or disambiguating context.
-// Example caught: text="___ is talking.", q="Complete: ___ is talking.", opts=[Anybody, Any, Everybody, Nobody, Somebody].
+// GapAmbiguityProblem flags "gap" cards that give only a bare prompt
+// ("Complete:" or "Complete: ___ is talking.") with no Portuguese meaning or disambiguating context
+// when the sentence is short (<= 4 words) OR starts with an open sentence-initial blank ("___ ..."),
+// catching ambiguous song lines like "___ the sun doesn't seem to last." and "___ I don't wanna go to bed."
+// while allowing grammatically closed mid-sentence morphosyntax drills like "I ___ walk to school." (used to vs am used to).
 func GapAmbiguityProblem(card Card, items map[string]Item, owner string) string {
 	if card.Type != "gap" {
 		return ""
 	}
-	if len(words(card.Text)) > 4 {
+	trimmed := strings.TrimSpace(card.Text)
+	if len(words(trimmed)) > 4 && !strings.HasPrefix(trimmed, blank) {
 		return ""
 	}
 	// Pure orthography/spelling cards (e.g. your vs you're) rely on visual form alone.
 	if owner != "" {
-		if it, ok := items[owner]; ok && (it.Area == "ortografia" || it.Kind == "spelling") {
+		if it, ok := items[owner]; ok && (it.Area == "ortografia" || it.Kind == "spelling" || it.Axis == AxisSoundsSpelling) {
 			return ""
 		}
 	}
 	if len(card.Covers) > 0 {
 		allSpelling := true
 		for _, id := range card.Covers {
-			if it, ok := items[id]; !ok || (it.Area != "ortografia" && it.Kind != "spelling") {
+			if it, ok := items[id]; !ok || (it.Area != "ortografia" && it.Kind != "spelling" && it.Axis != AxisSoundsSpelling) {
 				allSpelling = false
 				break
 			}
@@ -119,7 +122,7 @@ func GapAmbiguityProblem(card Card, items map[string]Item, owner string) string 
 	}
 	q := stripDuplicateGapText(card.Q, card.Text)
 	if bareGapQ.MatchString(strings.TrimSpace(q)) {
-		return "short gap with bare prompt lacks meaning/context and can have multiple valid answers (include the Portuguese meaning in q, e.g. Complete \"Ninguém está falando\":, or give full disambiguating context in text)"
+		return "gap with bare prompt lacks Portuguese meaning/context and can have multiple valid answers (always include the intended Portuguese meaning/constraint in q, e.g. Complete com sentido de \"Ninguém está falando\":)"
 	}
 	return ""
 }

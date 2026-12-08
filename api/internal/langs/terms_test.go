@@ -114,3 +114,83 @@ func TestStandaloneTermsReuseZeroTokensAndBatchNew(t *testing.T) {
 		t.Fatalf("global catalog must retain take_off after user deletes standalone term")
 	}
 }
+
+func TestSpecificGrammarTopicAndRegencyIngestion(t *testing.T) {
+	ctx := context.Background()
+	db := newDB(t)
+	mem := blobs.NewMemory()
+	cat := NewCatalog(db, mem)
+	ana := person(t, db, "ana")
+	_, _ = AddLanguage(db, ana, "en", "", "", day)
+
+	batchJSON := `{
+		"equivalences":[],
+		"items":{
+			"present_perfect_vs_past_simple":{
+				"area":"gramatica","kind":"structure","axis":"sistema_verbal","subcategory":"Present Perfect vs Past Simple",
+				"label":"Present Perfect vs Past Simple","meaning":"passado conectado ao agora vs tempo acabado",
+				"expl":"Use Present Perfect sem data fechada; Past Simple com tempo específico.",
+				"ex":["I have lived here for 5 years. = Eu moro aqui há 5 anos.","I visited Rome in 2022. = Eu visitei Roma em 2022."],
+				"mold":{
+					"ruleShort":"Sem data fechada: have/has + particípio; data fechada: passado simples.",
+					"matrix":{"affirmative":"I have worked here.","negative":"I haven't worked here.","question":"Have you worked here?"},
+					"decisionMap":{"useWhen":"Conexão com o presente","contrastWith":[{"other":"Past Simple","difference":"tempo já encerrado (yesterday, in 2022)"}]}
+				},
+				"foundationDrills":[{"kind":"contrast","promptPt":"Diga que você já visitou Londres (sem dizer quando):","target":"I have visited London."}],
+				"test":[{"id":"pp_1","type":"mc","skill":"read","q":"Qual frase expressa experiência de vida sem data fechada?","opts":["I have visited Rome.","I visited Rome yesterday.","I am visiting Rome.","I visit Rome.","I will visit Rome."],"a":0,"covers":["present_perfect_vs_past_simple"]}]
+			},
+			"accuse_of":{
+				"area":"gramatica","kind":"structure","axis":"preposicao_regencia","subcategory":"Regência verbal",
+				"label":"accuse someone of","meaning":"acusar alguém de",
+				"expl":"O verbo accuse exige a preposição of + verbo-ing ou substantivo.",
+				"ex":["They accused him of lying. = Eles o acusaram de mentir."],
+				"mold":{"regency":"accuse + alguém + of + substantivo / verbo-ing","trapPtBr":"Não use 'from' nem 'to'."},
+				"foundationDrills":[{"kind":"repeat","promptPt":"Diga que acusaram ele de mentir:","target":"They accused him of lying."}],
+				"test":[{"id":"acc_1","type":"mc","skill":"read","q":"Qual preposição acompanha o verbo 'accuse'?","opts":["of","for","to","with","from"],"a":0,"covers":["accuse_of"]}]
+			}
+		},
+		"practice":[],
+		"challenges":[{
+			"id":"ch_topic_1","variantGroup":"v1","stage":2,"cefr":"B1",
+			"situationPt":"Um colega diz que você nunca viajou a trabalho e te acusa de atrasar o relatório.",
+			"promptText":"Have you ever traveled for work, and why are they blaming you?",
+			"targetItemIds":["present_perfect_vs_past_simple","accuse_of"]
+		}],
+		"context":[]
+	}`
+
+	calls := 0
+	g := &Generator{
+		DB:      db,
+		AI:      &fakeAI{answer: func(int, ai.Model, string) (string, error) { calls++; return batchJSON, nil }},
+		Models:  models,
+		Now:     func() time.Time { return day },
+		Catalog: cat,
+	}
+
+	res, err := g.AddTerms(ctx, ana, "en", []string{"Present Perfect vs Past Simple", "accuse someone of"})
+	if err != nil {
+		t.Fatalf("AddTerms grammar topics: %v", err)
+	}
+	if calls != 1 || res.Added != 2 || res.Generated != 2 {
+		t.Fatalf("unexpected result: calls=%d res=%+v", calls, res)
+	}
+	listed, err := ListStandaloneTerms(db, ana, "en", day)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("ListStandaloneTerms: len=%d err=%v", len(listed), err)
+	}
+	axes := map[string]string{}
+	for _, it := range listed {
+		axes[it.ID] = it.Axis
+	}
+	if axes["present_perfect_vs_past_simple"] != AxisVerbSystem {
+		t.Fatalf("expected axis %q, got %q", AxisVerbSystem, axes["present_perfect_vs_past_simple"])
+	}
+	if axes["accuse_of"] != AxisPrepositionRegency {
+		t.Fatalf("expected axis %q, got %q", AxisPrepositionRegency, axes["accuse_of"])
+	}
+	var chCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM lang_user_challenges WHERE user_id = ? AND language = 'en'`, ana).Scan(&chCount); err != nil || chCount != 1 {
+		t.Fatalf("expected 1 persisted real-context challenge for specific topics, got %d err=%v", chCount, err)
+	}
+}

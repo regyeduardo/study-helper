@@ -1,5 +1,5 @@
-// T110 (spec 004, FR-028 a FR-030, FR-039): a repetição espaçada de cada card, com o FSRS-6 do Anki (retenção de 90%).
-// O app corrige sozinho: errou = Again, acertou = Good, acertou só depois do card de aprender = Hard.
+// T110 (spec 004 + spec 013 FR-002): a repetição espaçada de cada card com FSRS-6 (retenção 90%)
+// e piso anti-"café com leite" estritamente > 30 min (passos 35m e 4h; 35m ao errar).
 import { describe, expect, it } from 'vitest'
 
 import { type Schedule, isDue, isFixed, isLeech, newSchedule, rate, review } from '@/lib/langs/fsrs'
@@ -18,33 +18,36 @@ describe('nota de cada resposta', () => {
 })
 
 describe('repetição de um card', () => {
-  it('card novo: acertar entra nos passos curtos (10 min) e depois vira revisão em dias', async () => {
+  it('card novo: acertar entra nos passos > 30 min (35m / 4h) e depois vira revisão em dias', async () => {
     const t0 = at('2026-11-24T10:00:00Z')
     const first = await review('c1', newSchedule(), 3, t0)
-    expect(first).toMatchObject({ state: 'learning', reps: 1, lapses: 0, dueAt: minutes(t0, 10).toISOString() })
-    const second = await review('c1', first, 3, minutes(t0, 10))
+    expect(first).toMatchObject({ state: 'learning', reps: 1, lapses: 0 })
+    expect(new Date(first.dueAt!).getTime() - t0.getTime()).toBeGreaterThan(30 * 60_000)
+
+    const second = await review('c1', first, 3, new Date(first.dueAt!))
     expect(second.state).toBe('review')
     expect(second.scheduledDays).toBeGreaterThanOrEqual(1)
-    expect(isDue(second, minutes(t0, 11))).toBe(false)
+    expect(isDue(second, minutes(new Date(first.dueAt!), 11))).toBe(false)
     expect(isDue(second, days(t0, 30))).toBe(true)
   })
 
-  it('errar um card de revisão volta a reaprender, com o card de novo em 10 min, e conta o erro', async () => {
+  it('errar um card de revisão volta a reaprender com piso > 30 min (35 min) e conta o erro', async () => {
     let s = newSchedule()
     let now = at('2026-11-24T10:00:00Z')
-    s = await review('c2', s, 3, now)
-    now = minutes(now, 10)
-    s = await review('c2', s, 3, now)
-    now = new Date(s.dueAt!)
+    while (s.state !== 'review') {
+      s = await review('c2', s, 3, now)
+      now = new Date(s.dueAt!)
+    }
     const wrong = await review('c2', s, 1, now)
-    expect(wrong).toMatchObject({ state: 'relearning', lapses: 1, dueAt: minutes(now, 10).toISOString() })
+    expect(wrong).toMatchObject({ state: 'relearning', lapses: 1, dueAt: minutes(now, 35).toISOString() })
   })
 
   it('acertar antes de vencer não adianta a revisão (a prática mostra todos os cards do texto)', async () => {
     let now = at('2026-11-24T10:00:00Z')
     let s = await review('c3', newSchedule(), 3, now)
-    now = minutes(now, 10)
+    now = new Date(s.dueAt!)
     s = await review('c3', s, 3, now)
+    expect(s.state).toBe('review')
     const early = await review('c3', s, 3, minutes(now, 60))
     expect(early).toEqual(s)
   })

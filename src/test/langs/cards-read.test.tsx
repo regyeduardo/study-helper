@@ -110,10 +110,38 @@ describe('o card de aprender', () => {
     expect(screen.getByText('ficar (mudar de estado)')).toBeInTheDocument()
     expect(screen.getByText(/Sentido de “get” · padrão: get \+ adjetivo/)).toBeInTheDocument()
     expect(screen.getByText(/Sentido central de “get”: passar a ter ou chegar a/)).toBeInTheDocument()
-    expect(screen.getByText('Usa: am/is/are')).toBeInTheDocument()
-    expect(screen.getByText('It gets cold at night = Fica frio à noite')).toBeInTheDocument()
+    expect(screen.getByText('Pré-requisitos: am/is/are')).toBeInTheDocument()
+    expect(screen.getByText('It gets cold at night')).toBeInTheDocument()
+    expect(screen.getByText(/Fica frio à noite/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Ouvir/ })).toBeInTheDocument()
     fireEvent.click(screen.getByText('Tudo sobre “get + adjetivo” (2)'))
     expect(screen.getByText('/ɡet/')).toBeInTheDocument()
+  })
+
+  it('renderiza molde de classe (paradigma verbal, matriz +/−/?, mapa SCOBA e armadilha PT-BR)', () => {
+    const item: Item = {
+      area: 'gramatica',
+      kind: 'structure',
+      axis: 'sistema_verbal',
+      subcategory: 'Present Continuous',
+      label: 'Present Continuous',
+      meaning: 'ação em andamento agora',
+      mold: {
+        ruleShort: 'am/is/are + verbo-ing para ações acontecendo agora.',
+        paradigm: { base: 'work', past: 'worked', participle: 'worked', ing: 'working', thirdPerson: 'works' },
+        matrix: { affirmative: 'She is working.', negative: "She isn't working.", question: 'Is she working?' },
+        decisionMap: { useWhen: 'Algo acontecendo neste momento.', contrastWith: [{ other: 'Present Simple', difference: 'rotina vs agora' }] },
+        regency: 'work on / work at',
+        trapPtBr: 'Não omita o verbo to be antes do -ing.',
+      },
+      ex: ['She is working now. = Ela está trabalhando agora.'],
+      test: [],
+    }
+    render(<LearnCard item={item} labels={{}} facets={[]} locale="en-US" language="en" />)
+    expect(screen.getByText('Sistema Verbal · Present Continuous')).toBeInTheDocument()
+    expect(screen.getByText('working')).toBeInTheDocument()
+    expect(screen.getByText("She isn't working.")).toBeInTheDocument()
+    expect(screen.getByText(/vs Present Simple/)).toBeInTheDocument()
+    expect(screen.getByText(/Não omita o verbo to be/)).toBeInTheDocument()
   })
 })

@@ -2,12 +2,14 @@ package langs
 
 import "strings"
 
-// The 4 study stages requested by the learner:
-// 1 = Vocabulário (simple words & basic terms)
-// 2 = Gramática e Estruturas (verb tenses, syntax, contractions, phonology, spelling, register)
-// 3 = Expressões e Uso Natural (phrasal verbs, collocations, idioms, fixed expressions, senses/polysemy, pragmatics)
+// The 5 study stages of the Tutor model (Spec 013):
+// 0 = Fundação (Callan-Hybrid active acquisition before practice; skippable, marks 'acquiring' -> >30m)
+// 1 = Vocabulário (lexical classes: verb lemmas, nouns, adjectives, adverbs, pronouns, determiners, conjunctions)
+// 2 = Gramática (verb system, syntax, prepositions/regency, sounds & spelling)
+// 3 = Expressões (phrasal verbs, collocations, idioms, fixed expressions, polysemy, register & pragmatics)
 // 4 = Contexto (pure text comprehension; never enters general review nor global catalog)
 const (
+	StageFoundation  = 0
 	StageVocab       = 1
 	StageGrammar     = 2
 	StageExpressions = 3
@@ -50,6 +52,8 @@ func StageOf(area, kind string) int {
 // StageSlug returns the URL/JSON slug for a stage number.
 func StageSlug(stage int) string {
 	switch stage {
+	case StageFoundation:
+		return "foundation"
 	case StageVocab:
 		return "vocab"
 	case StageGrammar:
@@ -66,6 +70,8 @@ func StageSlug(stage int) string {
 // StageLabel returns the Brazilian Portuguese label for a stage number.
 func StageLabel(stage int) string {
 	switch stage {
+	case StageFoundation:
+		return "Fundação"
 	case StageVocab:
 		return "Vocabulário"
 	case StageGrammar:
@@ -79,9 +85,12 @@ func StageLabel(stage int) string {
 	}
 }
 
-// ParseStage parses either a numeric string ("1".."4") or slug ("vocab", "grammar", "expressions", "context").
+// ParseStage parses either a numeric string ("0".."4") or slug ("foundation", "vocab", "grammar", "expressions", "context").
+// Returns 0 when empty or unknown so callers filtering stages 1..3 treat 0 as "no stage filter".
 func ParseStage(raw string) int {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "foundation":
+		return StageFoundation
 	case "1", "vocab":
 		return StageVocab
 	case "2", "grammar":

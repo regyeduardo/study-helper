@@ -1,22 +1,24 @@
-import type { Card, Item, LanguageText } from '@/controllers/langs.controller'
-import { isDue, type Schedule } from '@/lib/langs/fsrs'
+import type { Card, Item, LanguageText, RealContextChallenge } from '@/controllers/langs.controller'
+import { isDue, isWithinEarlyCutoff, type Schedule } from '@/lib/langs/fsrs'
 import { tautologicalTargetOptions, textContextProblem } from '@/lib/langs/generate/validate'
 import { newSlot, type Slot } from '@/lib/langs/listen'
 import { cardStage, itemStage, type StageSlug, stageSlug } from '@/lib/langs/stage'
 
 /**
- * Idiomas v2 Study Engine (spec 011):
- * 4 clickable stages:
- *   1. vocab       (Vocabulário — words & simple terms)
- *   2. grammar     (Gramática — tenses, syntax, contractions, phonology, spelling, register)
- *   3. expressions (Expressões — phrasal verbs, collocations, idioms, fixed expressions, senses, pragmatics)
+ * Idiomas Tutor Study Engine (Spec 013 / v4):
+ * 5 clickable stages in full text mode:
+ *   0. foundation  (Fundação — active Callan-Hybrid acquisition for unseen structures; soft-gated / skippable)
+ *   1. vocab       (Vocabulário — surgical closed drills + real context challenges)
+ *   2. grammar     (Gramática — surgical closed drills + real context challenges)
+ *   3. expressions (Expressões — surgical closed drills + real context challenges)
  *   4. context     (Contexto — pure text comprehension; never enters general review)
  *
- * All 4 stages exercise ALL senses (read, listen, write/order/dictation, speak).
- * Within each stage, Anki/FSRS priority decides order (due review -> learning/relearning -> new),
- * randomized inside each bucket. Wrong item tests descend to unproven prerequisites, show the LearnCard,
- * and retest up to 3 times. Target-language questions (qEn/optsEn) activate progressively as mastery grows,
- * silently falling back to native PT after 2 consecutive target errors until 2 right.
+ * Key Spec 013 invariants:
+ * - Zero self-declaration: completing Stage 0 never marks an item mastered/proven.
+ * - Anti-"café com leite" (FR-002): wrong or "Não sei" answers show prerequisite LearnCards and the item's LearnCard,
+ *   but NEVER splice an immediate retest into the same queue (> 30 min FSRS delay governs retesting).
+ * - 2-day cutoff (FR-003): items already mastered with > 48h slack skip both Stage 0 and immediate practice;
+ *   items due within <= 48h enter immediate review without repeating Stage 0.
  */
 
 export type Knowledge = Record<string, Record<string, string | boolean>>
@@ -24,7 +26,7 @@ export type PromptLang = 'native' | 'target'
 export const MAX_TRIES = 3
 export const LEECH_LAPSES = 8
 
-/** All closed + speaking card types are active across all 4 stages. */
+/** All closed + speaking card types are active across practice stages. */
 export const SHOWN: Card['type'][] = [
   'mc',
   'tf',
@@ -44,12 +46,23 @@ export const SHOWN: Card['type'][] = [
 const shown = (card: Card) => SHOWN.includes(card.type)
 
 export type Part = StageSlug
-export const PARTS: Part[] = ['vocab', 'grammar', 'expressions', 'context']
+export const PARTS: Part[] = ['foundation', 'vocab', 'grammar', 'expressions', 'context']
 
 interface EntryBase {
   slot: Slot
   /** The language the question came in, fixed once shown. */
   lang?: PromptLang
+}
+
+export interface FoundationEntry extends EntryBase {
+  t: 'foundation'
+  id: string
+}
+
+export interface ChallengeEntry extends EntryBase {
+  t: 'challenge'
+  id: string
+  challengeKey: string
 }
 
 export interface TestEntry extends EntryBase {
@@ -66,7 +79,7 @@ export interface CardEntry extends EntryBase {
   retry?: boolean
 }
 
-export type StageEntry = TestEntry | CardEntry
+export type StageEntry = FoundationEntry | ChallengeEntry | TestEntry | CardEntry
 
 export interface StageQueue {
   entries: StageEntry[]
@@ -78,11 +91,12 @@ export interface Outcome {
   ok: boolean | null
   stage: Part
   retry?: boolean
+  dontKnow?: boolean
   lang?: PromptLang
 }
 
 export interface StudyState {
-  v: 3
+  v: 4
   step: Part | 'done'
   stages: Record<Part, StageQueue>
   proven: Record<string, boolean>
@@ -96,6 +110,8 @@ export interface StudyState {
 
 export type Current =
   | { kind: 'done' }
+  | { kind: 'foundation'; stage: 'foundation'; id: string; item: Item; position: number; total: number }
+  | { kind: 'challenge'; stage: Part; challenge: RealContextChallenge; position: number; total: number }
   | { kind: 'teach'; stage: Part; id: string; item: Item; position: number; total: number }
   | {
       kind: 'card'
@@ -152,25 +168,83 @@ function byNeed<T>(list: T[], needOf: (value: T) => number, random: () => number
   return groups.flatMap(group => shuffled(group, random))
 }
 
+/** Topological order so prerequisite items appear before dependent items in Stage 0 Fundação. */
+function orderByPrerequisites(ids: string[], items: Record<string, Item>): string[] {
+  const set = new Set(ids)
+  const visited = new Set<string>()
+  const visiting = new Set<string>()
+  const out: string[] = []
+  const visit = (id: string) => {
+    if (visited.has(id) || visiting.has(id) || !set.has(id)) return
+    visiting.add(id)
+    for (const dep of items[id]?.needs ?? []) {
+      if (set.has(dep)) visit(dep)
+    }
+    visiting.delete(id)
+    visited.add(id)
+    out.push(id)
+  }
+  for (const id of ids) visit(id)
+  return out
+}
+
+function isFreshCoveredByCutoff(text: LanguageText, knowledge: Knowledge, id: string, now: Date): boolean {
+  const st = text.structureStates?.[id]
+  if (st) {
+    if (st.status === 'mastered' && st.dueAt && !isWithinEarlyCutoff(st.dueAt, now)) return true
+    if (st.status === 'regressed') return false
+    if (st.dueAt && !isWithinEarlyCutoff(st.dueAt, now) && (st.status === 'partial' || st.status === 'mastered')) return true
+    return false
+  }
+  return fromBase(knowledge, id)
+}
+
+function needsFoundation(text: LanguageText, knowledge: Knowledge, id: string): boolean {
+  if (text.lines.length === 0) return false
+  const item = text.items[id]
+  if (!item || item.source === 'standalone') return false
+  const st = text.structureStates?.[id]
+  if (st) {
+    return st.status === 'unseen' && !st.foundationSeenAt
+  }
+  if (knowledge[id] && Object.keys(knowledge[id]).some(skill => skill !== 'due')) return false
+  return true
+}
+
+function findChallenge(text: LanguageText, entry: ChallengeEntry): RealContextChallenge | undefined {
+  return (text.challenges ?? []).find(
+    (ch, idx) => (ch.id && ch.id === entry.id) || (ch.challengeKey && ch.challengeKey === entry.challengeKey) || `ch_${idx}` === entry.id,
+  )
+}
+
 export function startStudy(text: LanguageText, knowledge: Knowledge, now = new Date(), random: () => number = Math.random): StudyState {
   const allItems = { ...text.needed, ...text.items }
-  const buckets: Record<Part, { entry: StageEntry; priority: number }[]> = {
+  const buckets: Record<Exclude<Part, 'foundation' | 'context'>, { entry: StageEntry; priority: number }[]> = {
     vocab: [],
     grammar: [],
     expressions: [],
-    context: [],
   }
 
-  // 1. Place each item's test entry into its deterministic stage (1=vocab, 2=grammar, 3=expressions).
-  const itemIds = Object.keys(text.items).filter(id => testCards(text, id).length > 0 && !fromBase(knowledge, id))
+  // 0. Stage 0 (Fundação): unseen structures of a full text, ordered by prerequisites.
+  const foundationIds = orderByPrerequisites(
+    Object.keys(text.items).filter(id => needsFoundation(text, knowledge, id)),
+    text.items,
+  )
+  const foundationEntries: StageEntry[] = foundationIds.map(id => ({ t: 'foundation', id, slot: {} }))
+
+  // 1. Place each item's test entry into its deterministic stage (1=vocab, 2=grammar, 3=expressions),
+  // respecting the 2-day cutoff (FR-003).
+  const itemIds = Object.keys(text.items).filter(id => testCards(text, id).length > 0 && !isFreshCoveredByCutoff(text, knowledge, id, now))
   for (const id of itemIds) {
     const own = testCards(text, id).map(card => need(text.schedules?.[card.id], now))
     const best = Math.min(...own)
-    const priority = best === NEW && knowledge[id]?.due ? 0 : best
+    const st = text.structureStates?.[id]
+    const isReview = Boolean(knowledge[id]?.due) || Boolean(st && st.status !== 'unseen' && isWithinEarlyCutoff(st.dueAt ?? null, now))
+    const priority = st?.status === 'regressed' ? 0 : best === NEW && isReview ? 0 : best
     const k = best < NEW ? own.indexOf(best) : Math.floor(random() * own.length)
-    const slug = stageSlug(itemStage(text.items[id]))
+    const slug = stageSlug(itemStage(text.items[id])) as Exclude<Part, 'foundation' | 'context'>
     buckets[slug].push({
-      entry: testEntry(text, id, 0, Boolean(knowledge[id]?.due), k),
+      entry: testEntry(text, id, 0, isReview, k),
       priority,
     })
   }
@@ -197,25 +271,44 @@ export function startStudy(text: LanguageText, knowledge: Knowledge, now = new D
       continue
     }
     if (waiting(text.schedules?.[card.id], now)) continue
-    buckets[slug].push({
+    buckets[slug as Exclude<Part, 'foundation' | 'context'>].push({
       entry: { t: 'card', id: card.id, slot: newSlot(card) },
       priority: need(text.schedules?.[card.id], now),
     })
   }
 
-  // 3. Stage 4 (context): keep comprehension order (Day & Park literal -> evaluation).
+  // 3. Append Real Context Challenges to their corresponding practice stages (after surgical drills).
+  const challengesByStage: Record<Exclude<Part, 'foundation' | 'context'>, StageEntry[]> = {
+    vocab: [],
+    grammar: [],
+    expressions: [],
+  }
+  for (let i = 0; i < (text.challenges ?? []).length; i++) {
+    const ch = text.challenges![i]
+    const slug = stageSlug(ch.stage ?? 2) as Exclude<Part, 'foundation' | 'context'>
+    const targetSlug = slug === 'vocab' || slug === 'grammar' || slug === 'expressions' ? slug : 'grammar'
+    challengesByStage[targetSlug].push({
+      t: 'challenge',
+      id: ch.id || `ch_${i}`,
+      challengeKey: ch.challengeKey || ch.id || `ch_${i}`,
+      slot: {},
+    })
+  }
+
+  // 4. Stage 4 (context): keep comprehension order (Day & Park literal -> evaluation).
   const ctxEntries: StageEntry[] = [...text.context.filter(shown), ...extraContext].map(card => ({ t: 'card', id: card.id, slot: newSlot(card) }))
 
   const stages: Record<Part, StageQueue> = {
-    vocab: { entries: byNeed(buckets.vocab, x => x.priority, random).map(x => x.entry), pos: 0 },
-    grammar: { entries: byNeed(buckets.grammar, x => x.priority, random).map(x => x.entry), pos: 0 },
-    expressions: { entries: byNeed(buckets.expressions, x => x.priority, random).map(x => x.entry), pos: 0 },
+    foundation: { entries: foundationEntries, pos: 0 },
+    vocab: { entries: [...byNeed(buckets.vocab, x => x.priority, random).map(x => x.entry), ...challengesByStage.vocab], pos: 0 },
+    grammar: { entries: [...byNeed(buckets.grammar, x => x.priority, random).map(x => x.entry), ...challengesByStage.grammar], pos: 0 },
+    expressions: { entries: [...byNeed(buckets.expressions, x => x.priority, random).map(x => x.entry), ...challengesByStage.expressions], pos: 0 },
     context: { entries: ctxEntries, pos: 0 },
   }
 
   return settle({
-    v: 3,
-    step: 'vocab',
+    v: 4,
+    step: foundationEntries.length > 0 ? 'foundation' : 'vocab',
     stages,
     proven: {},
     results: [],
@@ -229,7 +322,7 @@ export function fitsStudy(state: unknown): state is StudyState {
   const s = state as StudyState
   return Boolean(
     s &&
-      s.v === 3 &&
+      s.v === 4 &&
       s.stages &&
       PARTS.every(part => Array.isArray(s.stages[part]?.entries) && typeof s.stages[part]?.pos === 'number'),
   )
@@ -275,6 +368,16 @@ export function currentOf(state: StudyState, text: LanguageText): Current {
   if (!entry) return { kind: 'done' }
   const position = q.pos + 1
   const total = q.entries.length
+  if (entry.t === 'foundation') {
+    const item = itemOf(text, entry.id)
+    if (!item) return { kind: 'done' }
+    return { kind: 'foundation', stage: 'foundation', id: entry.id, item, position, total }
+  }
+  if (entry.t === 'challenge') {
+    const challenge = findChallenge(text, entry)
+    if (!challenge) return { kind: 'done' }
+    return { kind: 'challenge', stage, challenge, position, total }
+  }
   if (entry.t === 'teach') {
     const item = itemOf(text, entry.id)
     if (!item) return { kind: 'done' }
@@ -294,9 +397,9 @@ export function currentOf(state: StudyState, text: LanguageText): Current {
 }
 
 /**
- * Progressive target-language questioning (FR-007):
+ * Progressive target-language questioning:
  * - Starts in native Portuguese for brand-new items.
- * - Escalates to target language (qEn / optsEn) once the learner demonstrates mastery of the item or its prerequisites.
+ * - Escalates to target language (qEn / optsEn) once the learner demonstrates competence on prerequisites/item.
  * - Silently drops back to Portuguese after 2 consecutive target-language errors until 2 right.
  */
 export function langOf(card: Card, state: StudyState, knowledge: Knowledge, ownerItemId?: string): PromptLang {
@@ -309,7 +412,6 @@ export function langOf(card: Card, state: StudyState, knowledge: Knowledge, owne
   if (covers.length > 0) {
     return covers.some(id => proven(state, knowledge, id)) ? 'target' : 'native'
   }
-  // Context cards without explicit needs/covers escalate once the user has proven at least 2 items in this session or base.
   const provenCount = Object.keys(state.proven).length + Object.keys(knowledge).filter(id => fromBase(knowledge, id)).length
   return provenCount >= 2 ? 'target' : 'native'
 }
@@ -317,6 +419,7 @@ export function langOf(card: Card, state: StudyState, knowledge: Knowledge, owne
 const copy = (state: StudyState): StudyState => ({
   ...state,
   stages: {
+    foundation: { entries: state.stages.foundation.entries.map(e => ({ ...e })), pos: state.stages.foundation.pos },
     vocab: { entries: state.stages.vocab.entries.map(e => ({ ...e })), pos: state.stages.vocab.pos },
     grammar: { entries: state.stages.grammar.entries.map(e => ({ ...e })), pos: state.stages.grammar.pos },
     expressions: { entries: state.stages.expressions.entries.map(e => ({ ...e })), pos: state.stages.expressions.pos },
@@ -326,8 +429,40 @@ const copy = (state: StudyState): StudyState => ({
   results: [...state.results],
 })
 
-/** Advances state after answering (or skipping with ok=null) the current card. */
-export function answer(before: StudyState, text: LanguageText, knowledge: Knowledge, ok: boolean | null, lang: PromptLang): StudyState {
+/** Completes one Stage 0 Fundação structure: marks acquiring (>30m server-side), NEVER marks proven/mastered. */
+export function completeFoundationStep(before: StudyState, _text?: LanguageText): StudyState {
+  if (before.step !== 'foundation') return before
+  const state = copy(before)
+  state.stages.foundation.pos++
+  return settle(state)
+}
+
+/** Soft gate (FR-001): skips remaining Stage 0 Fundação items directly into practice stages. */
+export function skipFoundation(before: StudyState): StudyState {
+  const state = copy(before)
+  state.stages.foundation.pos = state.stages.foundation.entries.length
+  return settle(state)
+}
+
+/** Completes a Real Context Challenge inside a text stage. */
+export function completeChallenge(before: StudyState, challenge: RealContextChallenge, passed: boolean, passedItemIds: string[] = []): StudyState {
+  if (before.step === 'done') return before
+  const state = copy(before)
+  const q = state.stages[before.step]
+  const entry = q.entries[q.pos]
+  if (!entry || entry.t !== 'challenge') return before
+  state.results.push({ id: challenge.id || entry.id, ok: passed, stage: before.step })
+  for (const id of passedItemIds) state.proven[id] = true
+  q.pos++
+  return settle(state)
+}
+
+/**
+ * Advances state after answering (or skipping with ok=null, or "Não sei" with ok=false, dontKnow=true).
+ * Anti-"café com leite" (Spec 013 FR-002): wrong/dontKnow answers show prerequisite LearnCards + item LearnCard,
+ * and NEVER splice an immediate retest into the same queue (> 30 min FSRS delay governs retesting).
+ */
+export function answer(before: StudyState, text: LanguageText, knowledge: Knowledge, ok: boolean | null, lang: PromptLang, dontKnow = false): StudyState {
   const state = copy(before)
   const now = currentOf(before, text)
   if (now.kind !== 'card') return before
@@ -357,27 +492,29 @@ export function answer(before: StudyState, text: LanguageText, knowledge: Knowle
   entry.lang = lang
 
   if (entry.t === 'test') {
-    state.results.push({ id: now.card.id, ok, stage: now.stage, retry: entry.n > 0, lang })
+    state.results.push({ id: now.card.id, ok, stage: now.stage, retry: entry.n > 0, ...(dontKnow ? { dontKnow: true } : {}), lang })
     if (ok) {
       state.proven[entry.id] = true
-    } else if (ok === false && entry.n + 1 < MAX_TRIES) {
-      const needs = (itemOf(text, entry.id)?.needs ?? []).filter(id => testCards(text, id).length > 0 && !proven(state, knowledge, id))
-      const deps: StageEntry[] = []
-      for (const depId of needs) {
-        const later = q.entries.findIndex((item, at) => at > q.pos && item.t === 'test' && item.id === depId && item.n === 0)
-        if (later >= 0) deps.push(...q.entries.splice(later, 1))
-        else if (!q.entries.slice(0, q.pos).some(item => item.t === 'test' && item.id === depId)) deps.push(testEntry(text, depId, 0))
-      }
-      q.entries.splice(q.pos + 1, 0, ...deps, { t: 'teach', id: entry.id, n: entry.n, slot: {} }, testEntry(text, entry.id, entry.n + 1, false, entry.k))
+    } else if (ok === false) {
+      // Show unproven prerequisites as LearnCards (teaching) + this item's LearnCard.
+      // NEVER splice an immediate retest entry — FSRS > 30 min schedules the next retrieval!
+      const prereqTeach: StageEntry[] = (itemOf(text, entry.id)?.needs ?? [])
+        .filter(id => Boolean(itemOf(text, id)) && !proven(state, knowledge, id))
+        .map(depId => ({ t: 'teach' as const, id: depId, n: 0, slot: {} }))
+      q.entries.splice(q.pos + 1, 0, ...prereqTeach, { t: 'teach', id: entry.id, n: entry.n, slot: {} })
     }
     q.pos++
   } else {
     const retry = entry.t === 'card' && Boolean(entry.retry)
-    state.results.push({ id: now.card.id, ok, stage: now.stage, retry, lang })
+    state.results.push({ id: now.card.id, ok, stage: now.stage, retry, ...(dontKnow ? { dontKnow: true } : {}), lang })
     if (ok) {
       for (const id of now.card.covers ?? []) state.proven[id] = true
-    } else if (ok === false && !retry && now.stage !== 'context') {
-      q.entries.push({ t: 'card', id: entry.id, retry: true, slot: newSlot(now.card) })
+    } else if (ok === false && now.stage !== 'context') {
+      // Show the LearnCard of the first covered item for immediate understanding — zero immediate retry splice!
+      const coverId = (now.card.covers ?? []).find(id => Boolean(itemOf(text, id)))
+      if (coverId) {
+        q.entries.splice(q.pos + 1, 0, { t: 'teach', id: coverId, n: 0, slot: {} })
+      }
     }
     q.pos++
   }
@@ -398,7 +535,10 @@ export function prune(before: StudyState, text: LanguageText): StudyState {
   for (const part of PARTS) {
     const q = state.stages[part]
     const keep = (entry: StageEntry) => {
-      if (entry.t === 'test' || entry.t === 'teach') return testCards(text, entry.id).length > 0
+      if (entry.t === 'foundation') return Boolean(itemOf(text, entry.id))
+      if (entry.t === 'challenge') return Boolean(findChallenge(text, entry))
+      if (entry.t === 'teach') return Boolean(itemOf(text, entry.id))
+      if (entry.t === 'test') return testCards(text, entry.id).length > 0
       const ok = Boolean(findCard(text, entry.id, part))
       if (!ok && part !== 'context' && text.lines.length > 0) {
         const ctxCard = findCard(text, entry.id, 'context')
@@ -430,11 +570,11 @@ export interface Summary {
 }
 
 export function summaryOf(state: StudyState, text: LanguageText): Summary {
-  const firstReusable = state.results.filter(r => r.stage !== 'context' && !r.retry && r.ok !== null)
+  const firstReusable = state.results.filter(r => r.stage !== 'context' && r.stage !== 'foundation' && !r.retry && r.ok !== null)
   const taughtIds = [
     ...new Set(
       PARTS.flatMap(p => state.stages[p].entries)
-        .filter((e): e is TestEntry => e.t === 'teach')
+        .filter((e): e is TestEntry | FoundationEntry => e.t === 'teach' || e.t === 'foundation')
         .map(e => e.id),
     ),
   ]

@@ -32,6 +32,9 @@ var languageErrors = map[error]struct {
 	langs.ErrNotFailed:          {http.StatusConflict, "not_failed"},
 	langs.ErrInvalidAnswer:      {http.StatusUnprocessableEntity, "invalid_answer"},
 	langs.ErrInvalidTerms:       {http.StatusBadRequest, "invalid_terms"},
+	langs.ErrResponseRequired:   {http.StatusUnprocessableEntity, "response_required"},
+	langs.ErrInvalidChannel:     {http.StatusUnprocessableEntity, "invalid_channel"},
+	langs.ErrInvalidPreferences: {http.StatusUnprocessableEntity, "invalid_preferences"},
 	speech.ErrInvalidText:       {http.StatusUnprocessableEntity, "invalid_text"},
 	speech.ErrAudioTooLong:      {http.StatusRequestEntityTooLarge, "audio_too_long"},
 	speech.ErrAudioInvalid:      {http.StatusUnprocessableEntity, "audio_invalid"},
@@ -77,6 +80,8 @@ func (srv *Server) startLanguages() {
 				stage = "langs_terms"
 			} else if op == "speech_assess" {
 				stage = "langs_speech"
+			} else if op == "context_assess" {
+				stage = "langs_context_assess"
 			}
 			status := "ok"
 			errCode, errMsg := "", ""
@@ -141,6 +146,14 @@ func (srv *Server) startLanguages() {
 		PhonemesURL: srv.cfg.PhonemesURL,
 		HTTP:        httpClient,
 		Now:         srv.cfg.Now,
+	}
+	srv.contextAssessor = &langs.ContextAssessor{
+		DB:      srv.db,
+		AI:      writer,
+		Models:  append([]ai.Model{first}, ai.Ladder("idiomas-gerar")...),
+		Speech:  srv.assessor,
+		Catalog: langs.NewCatalog(srv.db, srv.cfg.Blobs),
+		Now:     srv.cfg.Now,
 	}
 }
 
@@ -484,4 +497,112 @@ func (srv *Server) getRecording(w http.ResponseWriter, r *http.Request, s *Sessi
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(audio)
+}
+
+// --- Spec 013: Tutor Dinâmico, Etapa 0 (Fundação), Desafios de Situação Real, Roadmap A1-C2 e Preferências ---
+
+func (srv *Server) getTutorPreferences(w http.ResponseWriter, _ *http.Request, s *Session) {
+	prefs, err := langs.GetTutorPreferences(srv.db, s.User.ID)
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
+}
+
+func (srv *Server) putTutorPreferences(w http.ResponseWriter, r *http.Request, s *Session) {
+	var body langs.TutorPreferences
+	if !readJSON(r, &body) {
+		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	prefs, err := langs.SaveTutorPreferences(srv.db, s.User.ID, body, srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, prefs)
+}
+
+func (srv *Server) getTutorSession(w http.ResponseWriter, r *http.Request, s *Session) {
+	q := r.URL.Query()
+	minutes, _ := strconv.Atoi(q.Get("minutes"))
+	sess, err := langs.BuildTutorSession(srv.db, s.User.ID, r.PathValue("code"), strings.TrimSpace(q.Get("textId")), minutes, srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (srv *Server) completeFoundation(w http.ResponseWriter, r *http.Request, s *Session) {
+	var body struct {
+		ItemID          string `json:"itemId"`
+		TextID          string `json:"textId"`
+		CompletedDrills int    `json:"completedDrills"`
+	}
+	if !readJSON(r, &body) {
+		fail(w, http.StatusBadRequest, "invalid_body", nil)
+		return
+	}
+	st, err := langs.CompleteFoundation(srv.db, s.User.ID, r.PathValue("code"), body.ItemID, body.TextID, body.CompletedDrills, srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (srv *Server) assessContext(w http.ResponseWriter, r *http.Request, s *Session) {
+	req := langs.AssessContextRequest{
+		UserID:   s.User.ID,
+		Language: r.PathValue("code"),
+	}
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(speech.MaxAudioBytes + (256 << 10)); err != nil {
+			fail(w, http.StatusRequestEntityTooLarge, "audio_too_long", nil)
+			return
+		}
+		if file, _, err := r.FormFile("audio"); err == nil {
+			defer file.Close()
+			audio, err := io.ReadAll(io.LimitReader(file, speech.MaxAudioBytes+1))
+			if err != nil {
+				fail(w, http.StatusUnprocessableEntity, "audio_invalid", nil)
+				return
+			}
+			req.Audio = audio
+		}
+		req.ChallengeID = r.FormValue("challengeId")
+		req.ChallengeKey = r.FormValue("challengeKey")
+		req.Channel = r.FormValue("channel")
+		if req.Channel == "" {
+			req.Channel = "speak"
+		}
+		req.Response = r.FormValue("response")
+		req.Unexpected = r.FormValue("unexpected") == "true" || r.FormValue("unexpected") == "1"
+	} else {
+		if !readJSON(r, &req) {
+			fail(w, http.StatusBadRequest, "invalid_body", nil)
+			return
+		}
+		req.UserID = s.User.ID
+		req.Language = r.PathValue("code")
+	}
+
+	res, err := srv.contextAssessor.Assess(r.Context(), req)
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (srv *Server) getRoadmap(w http.ResponseWriter, r *http.Request, s *Session) {
+	view, err := langs.GetRoadmap(srv.db, s.User.ID, r.PathValue("code"), srv.cfg.Now())
+	if err != nil {
+		languageFail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
 }
