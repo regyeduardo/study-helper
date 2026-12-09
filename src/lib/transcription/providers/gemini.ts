@@ -18,6 +18,7 @@ export function instruction(language: string, before: Speech[]): string {
   const known = before.length ? `\n\nEste áudio continua uma gravação. Os falantes já têm rótulo; as últimas falas antes deste trecho foram:\n${before.map(speech => `${speech.speaker}: ${speech.text}`).join('\n')}\nUse o MESMO rótulo para a mesma voz e crie um rótulo novo só para voz nova.` : ''
   return `Transcreva este áudio por inteiro, palavra por palavra, no idioma falado${language ? ` (${language})` : ''}, sem resumir e sem corrigir.
 Separe por fala: cada vez que muda quem fala, começa uma fala nova. Fala longa da mesma pessoa pode ser dividida a cada frase ou duas.
+Se houver apenas silêncio, respiração ou ruído ambiente sem fala humana inteligível, devolva {"falas": []} sem inventar palavras.
 Devolva SOMENTE um JSON assim:
 {"falas": [{"falante": "F1", "inicio": 0.0, "fim": 3.2, "texto": "..."}]}
 "falante" é um rótulo estável por voz (F1, F2, ...). "inicio" e "fim" são segundos contados do começo DESTE áudio.${known}`

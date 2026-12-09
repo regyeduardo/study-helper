@@ -1,154 +1,128 @@
 import '@/test/account/storage-shim'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 
 const { mockEnv, say } = vi.hoisted(() => ({ mockEnv: { apiUrl: 'https://api.example.test', basePath: '/' }, say: vi.fn(async () => {}) }))
 vi.mock('@/lib/env', () => ({ env: mockEnv }))
-vi.mock('@/lib/langs/voice', () => ({ say, sayAll: vi.fn(async () => {}), stop: vi.fn() }))
+vi.mock('@/lib/langs/voice', () => ({ say, sayAll: vi.fn(async () => {}), stop: vi.fn(), prefetchVoice: vi.fn() }))
 
 import StudyPage from '@/pages/idiomas/study'
-import type { LanguageText, ReviewSession, TutorSession } from '@/controllers/langs.controller'
-import { answer as answered, skipFoundation, startStudy } from '@/lib/langs/study'
+import type { Item, TutorSession } from '@/controllers/langs.controller'
 import { useServerAccount } from '@/stores/server-account'
-import { useUiStore } from '@/stores/ui'
 import { useLibraryStore } from '@/stores/library'
 
-// Spec 013 (Idiomas Tutor): 5 clickable stages (Fundação, Vocabulário, Gramática, Expressões, Contexto),
-// "Não sei" button on every closed card, zero immediate retest (> 30m floor), Dynamic Tutor route (/tutor),
-// general review (/revisar) excluding Fundação & Contexto, and progressive target language.
+// Spec 014 (Phase 5 Convergence — T019):
+// Every server study route (/tutor, /:textId, /revisar, /area/:area) routes through the unified Single-Flow Tutor
+// (`GET /v1/languages/:code/tutor` with focus query params) with zero legacy 5-stage tab bar, zero "Pular Fundação",
+// zero closed MC/TF/chip cards, and clean not_ready / invalid-area error states.
 
 type Call = { method: string; path: string; body: unknown }
 let calls: Call[]
-let progress: unknown
-let knowledge: Record<string, Record<string, string | boolean>>
 const json = (status: number, value: unknown) => new Response(value === undefined ? null : JSON.stringify(value), { status })
 
-const text = {
-  id: 't1',
-  language: 'en',
-  locale: 'en-US',
-  title: 'Chuva',
-  status: 'ready',
-  lines: ['I used to walk to school every day', "But now I won't walk in the rain"],
-  equivalences: [["won't", 'will not']],
-  items: {
-    walk: {
-      area: 'lexico',
-      kind: 'word',
-      axis: 'verbo',
-      subcategory: 'Verbo regular',
-      stage: 1,
-      label: 'walk',
-      meaning: 'andar',
-      needs: ['be'],
-      expl: 'Andar a pé.',
-      ex: ['I walk to school = Eu vou a pé para a escola'],
-      test: [
-        { id: 'walk_1', type: 'mc', skill: 'read', stage: 1, q: "'walk' quer dizer:", qEn: "'walk' means:", needs: ['be'], covers: ['walk'], opts: ['andar', 'trabalhar', 'falar', 'correr', 'voar'], optsEn: ['to go on foot', 'to work', 'to talk', 'to run', 'to fly'], a: 0 },
-        { id: 'walk_2', type: 'same_diff', skill: 'listen', stage: 1, q: 'São iguais?', covers: ['walk'], say: ['walk', 'work'], a: 'diff', expl: 'walk × work' },
-      ],
+const walkItem: Item = {
+  area: 'lexico',
+  kind: 'word',
+  axis: 'verbo',
+  subcategory: 'Verbo regular',
+  stage: 1,
+  label: 'walk',
+  meaning: 'andar',
+  expl: 'Ir a pé de um lugar a outro.',
+  ex: ['I walk to school every day. = Eu vou a pé para a escola todos os dias.'],
+  mold: {
+    ruleShort: 'Use walk + to + destino para ir a pé.',
+    paradigm: { base: 'walk', thirdPerson: 'walks', past: 'walked', participle: 'walked', ing: 'walking' },
+    matrix: {
+      affirmative: 'I walk to work.',
+      negative: "I don't walk to work.",
+      question: 'Do you walk to work?',
     },
-    be: { area: 'gramatica', kind: 'structure', axis: 'sistema_verbal', subcategory: 'Verb to be', stage: 2, label: 'am/is/are', meaning: 'ser, estar', test: [{ id: 'be_1', type: 'tf', skill: 'read', stage: 2, q: "'is' é uma forma de 'be'", covers: ['be'], a: true }] },
-    take_off: { area: 'lexico', kind: 'phrasal_verb', axis: 'phrasal_verb', subcategory: 'Phrasal verb', stage: 3, label: 'take off', meaning: 'decolar', test: [{ id: 'take_1', type: 'tf', skill: 'read', stage: 3, q: "'take off' significa decolar", covers: ['take_off'], a: true }] },
+    trapPtBr: 'Não use "walk of foot"; walk sozinho já significa ir a pé.',
   },
-  practice: [
-    { id: 'dc', type: 'dictation', skill: 'listen', stage: 1, q: 'Ouça e escreva:', say: "I won't walk in the rain", covers: ['walk'] },
-    { id: 'ord', type: 'order', skill: 'read', stage: 2, q: 'Monte a frase:', tokens: ['walk', 'I', "won't"], answer: "I won't walk", covers: ['be'] },
-  ],
-  context: [{ id: 'ctx', type: 'mc', skill: 'read', stage: 4, q: 'Como a pessoa ia à escola?', dp: 'literal', opts: ['a pé', 'de ônibus', 'de carro', 'de bicicleta', 'de trem'], a: 0 }],
-  facets: [],
-} as unknown as LanguageText
-
-const road = {
-  id: 't3',
-  language: 'en',
-  locale: 'en-US',
-  title: 'Estrada',
-  status: 'ready',
-  lines: ['Walk in the rain'],
-  equivalences: [],
-  items: {
-    rain: { area: 'lexico', kind: 'word', axis: 'substantivo', stage: 1, label: 'rain', meaning: 'chuva', test: [{ id: 'rain_1', type: 'mc', skill: 'read', stage: 1, q: "'rain' quer dizer:", covers: ['rain'], opts: ['chuva', 'sol', 'vento', 'neve', 'nuvem'], a: 0 }] },
-  },
-  practice: [{ id: 'p_rain', type: 'tf', skill: 'read', stage: 1, q: "'rain' é chuva", covers: ['rain'], a: true }],
-  context: [{ id: 'ctx3', type: 'tf', skill: 'read', stage: 4, q: 'A estrada é longa', a: true }],
-  facets: [],
-} as unknown as LanguageText
-
-const reviewPayload: ReviewSession = {
-  id: 'review',
-  language: 'en',
-  locale: 'en-US',
-  title: 'Revisão geral',
-  status: 'ready',
-  lines: [],
-  equivalences: [],
-  items: {
-    walk: { ...text.items.walk, needs: [], test: [text.items.walk.test[0]] },
-  },
-  practice: [],
-  context: [],
-  facets: [],
-  origin: { walk_1: 't1' },
-  due: 1,
-}
-
-const tutorPayload: TutorSession = {
-  language: 'en',
-  locale: 'en-US',
-  mode: 'daily',
-  title: 'Sessão do Tutor',
-  dailyGoalMinutes: 15,
-  estimatedMinutes: 3,
-  preferences: { dailyGoalMinutes: 15, foundationPace: 'normal', foundationMode: 'mixed' },
-  xray: { freshCovered: 1, immediateReview: 1, newForFoundation: 0 },
-  steps: [
+  foundationDrills: [
     {
-      id: 'step_rc_1',
-      kind: 'unexpected_challenge',
-      stage: 'grammar',
-      reason: 'unexpected_test',
-      estimatedSeconds: 120,
-      unexpected: true,
-      challenge: {
-        id: 'ch_1',
-        challengeKey: 'ch_cafe',
-        stage: 2,
-        cefr: 'A2',
-        recommendedChannel: 'write',
-        situationPt: 'Um amigo pergunta se você ainda vai a pé para o trabalho.',
-        promptText: 'Do you still walk to work every day?',
-        targetItemIds: ['walk'],
-      },
+      gear: 1,
+      kind: 'qa',
+      directionPt: 'Afirmativa',
+      promptPt: 'Responda dizendo que vai a pé:',
+      promptTarget: 'Do you walk to work every day?',
+      starterCue: 'Yes, I walk...',
+      target: 'Yes, I walk to work every day.',
+      accept: ['I walk to work every day.'],
     },
   ],
-  items: { walk: text.items.walk },
-  structureStates: {},
-  equivalences: [],
-  lines: [],
+  test: [],
 }
 
-const detail = {
-  code: 'en',
-  name: 'Inglês',
-  locale: 'en-US',
-  areas: { lexico: { total: 2, seen: 0, fixed: 0 } },
-  texts: [
-    { id: 't1', title: 'Chuva', status: 'ready', progress: 'start', known: 0, createdAt: '' },
-    { id: 't2', title: 'Gerando', status: 'generating', progress: 'start', known: 0, createdAt: '' },
-    { id: 't3', title: 'Estrada', status: 'ready', progress: 'start', known: 0, createdAt: '' },
+const usedToItem: Item = {
+  area: 'gramatica',
+  kind: 'structure',
+  axis: 'sistema_verbal',
+  subcategory: 'used to + base verb',
+  stage: 2,
+  label: 'used to + verbo base',
+  meaning: 'hábito passado que mudou',
+  expl: 'Fala de algo que era rotina antes e hoje não acontece mais.',
+  ex: ['I used to work late. = Eu costumava trabalhar até tarde.'],
+  mold: {
+    ruleShort: "Com did ou didn't, cai o -d: escreva use to.",
+    // Even if legacy data had an unrelated verb paradigm attached, MicroLessonView must NOT render Formas do verbo on sistema_verbal!
+    paradigm: { base: 'work', thirdPerson: 'works', past: 'worked', participle: 'worked', ing: 'working' },
+    matrix: {
+      affirmative: 'I used to work late.',
+      negative: "I didn't use to work late.",
+      question: 'Did you use to work late?',
+    },
+    trapPtBr: 'Para hábito atual ("eu costumo"), use usually, nunca use to.',
+  },
+  foundationDrills: [
+    {
+      gear: 1,
+      kind: 'qa',
+      directionPt: 'Negativa',
+      promptPt: 'Responda com um hábito que você não tinha:',
+      promptTarget: 'Did you use to drive to work?',
+      starterCue: "No, I didn't use to...",
+      target: "No, I didn't use to drive to work.",
+    },
   ],
+  test: [],
 }
 
-let random: { mockRestore(): void }
+function buildTutorPayload(title: string, mode: 'daily' | 'text' = 'daily', textId?: string, steps?: TutorSession['steps']): TutorSession {
+  return {
+    language: 'en',
+    locale: 'en-US',
+    mode,
+    textId,
+    title,
+    dailyGoalMinutes: 15,
+    estimatedMinutes: 3,
+    preferences: { dailyGoalMinutes: 15, foundationPace: 'normal', foundationMode: 'mixed' },
+    xray: { freshCovered: 1, immediateReview: 1, newForFoundation: 1 },
+    steps: steps ?? [
+      {
+        id: 'step_ml_1',
+        kind: 'micro_lesson',
+        pillar: 'ensino',
+        stage: 'foundation',
+        reason: 'new_structure',
+        estimatedSeconds: 90,
+        itemId: 'walk',
+      },
+    ],
+    items: { walk: walkItem, used_to: usedToItem },
+    structureStates: {},
+    equivalences: [],
+    lines: [],
+  }
+}
 
 beforeEach(() => {
-  random = vi.spyOn(Math, 'random').mockReturnValue(0)
   useLibraryStore.setState({ appOn: true })
   calls = []
-  progress = null
-  knowledge = {}
   say.mockClear()
   useServerAccount.setState({ status: 'signed-in' } as never)
   vi.stubGlobal(
@@ -157,8 +131,84 @@ beforeEach(() => {
       const call = { method: init.method ?? 'GET', path: url.replace(mockEnv.apiUrl, ''), body: init.body ? JSON.parse(String(init.body)) : undefined }
       calls.push(call)
       if (call.path === '/v1/languages/preferences') return json(200, { dailyGoalMinutes: 15, foundationPace: 'normal', foundationMode: 'mixed' })
-      if (call.path === '/v1/languages/en') return json(200, detail)
-      if (call.path === '/v1/languages/en/tutor') return json(200, tutorPayload)
+
+      if (call.path.startsWith('/v1/languages/en/tutor')) {
+        const u = new URL(url)
+        const tid = u.searchParams.get('textId') ?? ''
+        const area = u.searchParams.get('area') ?? ''
+        const source = u.searchParams.get('source') ?? ''
+        if (tid === 't2') return json(409, { error: 'not_ready', status: 'generating' })
+        if (tid === 't1') {
+          return json(
+            200,
+            buildTutorPayload('Chuva', 'text', 't1', [
+              {
+                id: 'step_ml_used_to',
+                kind: 'micro_lesson',
+                pillar: 'ensino',
+                stage: 'foundation',
+                reason: 'new_structure',
+                estimatedSeconds: 90,
+                itemId: 'used_to',
+              },
+              {
+                id: 'step_ml_walk',
+                kind: 'micro_lesson',
+                pillar: 'ensino',
+                stage: 'foundation',
+                reason: 'new_structure',
+                estimatedSeconds: 90,
+                itemId: 'walk',
+              },
+            ]),
+          )
+        }
+        if (area === 'lexico') {
+          return json(200, buildTutorPayload('Vocabulário'))
+        }
+        if (source === 'standalone') {
+          return json(200, buildTutorPayload('Termos avulsos'))
+        }
+        return json(
+          200,
+          buildTutorPayload('Sessão do Tutor', 'daily', undefined, [
+            {
+              id: 'step_rc_1',
+              kind: 'unexpected_challenge',
+              stage: 'grammar',
+              reason: 'unexpected_test',
+              estimatedSeconds: 120,
+              unexpected: true,
+              challenge: {
+                id: 'ch_1',
+                challengeKey: 'ch_cafe',
+                stage: 2,
+                cefr: 'A2',
+                recommendedChannel: 'write',
+                situationPt: 'Um amigo pergunta se você ainda vai a pé para o trabalho.',
+                promptText: 'Do you still walk to work every day?',
+                targetItemIds: ['walk'],
+              },
+            },
+          ]),
+        )
+      }
+
+      if (call.path === '/v1/languages/en/callan/answer') {
+        const b = call.body as { response: string }
+        return json(200, {
+          pass: true,
+          rating: 'good',
+          channel: 'write',
+          transcript: b.response,
+          needsImmediateRepeat: false,
+          modelSentence: b.response,
+          feedbackPt: 'Estrutura aplicada com naturalidade.',
+          reactionMs: 1800,
+          state: { itemId: 'used_to', status: 'acquiring', priority: 'critical' },
+        })
+      }
+
       if (call.path === '/v1/languages/en/assess-context') {
         return json(200, {
           pass: true,
@@ -178,21 +228,12 @@ beforeEach(() => {
               dueAt: '2026-12-09T12:00:00Z',
             },
           ],
-          fireCredited: ['be'],
+          fireCredited: ['used_to'],
           roadmapChanges: [{ nodeId: 'a1_verbs', from: 'acquiring', to: 'partial', delta: 'progressed' }],
           remediationItemIds: [],
         })
       }
-      if (call.path === '/v1/languages/en/foundation/complete') return json(200, { itemId: 'be', status: 'acquiring' })
-      if (call.path === '/v1/languages/en/review') return json(200, reviewPayload)
-      if (call.path === '/v1/languages/en/texts/t1') return json(200, text)
-      if (call.path === '/v1/languages/en/texts/t3') return json(200, road)
-      if (call.path === '/v1/languages/en/texts/t1/progress' && call.method === 'GET') return progress ? json(200, { state: progress, updatedAt: '' }) : json(404, { error: 'not_found' })
-      if (call.path === '/v1/languages/en/texts/t1/progress') return json(204, undefined)
-      if (call.path === '/v1/languages/en/answers') return json(204, undefined)
-      if (call.path === '/v1/languages/en/knowledge') return json(200, knowledge)
-      if (call.path === '/v1/languages/en/texts/t2') return json(409, { error: 'not_ready', status: 'generating' })
-      if (call.path.endsWith('/report')) return json(202, { status: 'remaking' })
+      if (call.path === '/v1/languages/en/foundation/complete') return json(200, { itemId: 'walk', status: 'acquiring' })
       return json(404, { error: 'not_found' })
     }),
   )
@@ -200,7 +241,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
-  random.mockRestore()
 })
 
 function open(route = '/idiomas/en/t1') {
@@ -217,106 +257,39 @@ function open(route = '/idiomas/en/t1') {
   )
 }
 
-const answers = () => calls.filter(call => call.path === '/v1/languages/en/answers').map(call => call.body as Record<string, unknown>)
-const saved = () => calls.filter(call => call.method === 'PUT').map(call => (call.body as { state: Record<string, unknown> }).state)
+describe('Fluxo Único do Tutor em todas as rotas de estudo (Spec 014 / T019)', () => {
+  it('abre texto (/idiomas/:code/:textId) no Fluxo Único com ?textId=t1, sem abas de 5 etapas, sem Pular Fundação e sem Formas do verbo em estruturas', async () => {
+    open('/idiomas/en/t1')
+    expect(await screen.findByRole('heading', { name: 'used to + verbo base' })).toBeInTheDocument()
+    expect(calls.some(c => c.path === '/v1/languages/en/tutor?textId=t1')).toBe(true)
 
-const pick = (name: string) => fireEvent.click(screen.getByRole('radio', { name }))
-const conferir = () => fireEvent.click(screen.getByRole('button', { name: 'Conferir' }))
-const continuar = async () => fireEvent.click(await screen.findByRole('button', { name: 'Continuar' }))
-const pularFundacao = async () => fireEvent.click(await screen.findByRole('button', { name: 'Pular Fundação' }))
-const parts = () => screen.getByRole('list', { name: 'Etapas do estudo' })
-const part = (name: string | RegExp) => within(parts()).getByRole('button', { name })
-
-describe('Estudo de um texto em 5 etapas (Spec 013 / Idiomas Tutor)', () => {
-  it('inicia na Etapa 0 Fundação (pulável) e exibe as 5 etapas clicáveis sem autodeclaração', async () => {
-    open()
-    expect(await screen.findByRole('button', { name: 'Pular Fundação' })).toBeInTheDocument()
-    // Zero self-declaration buttons!
+    // Zero legacy 5-stage UI or passive self-declaration
+    expect(screen.queryByRole('button', { name: /Pular Fundação/i })).toBeNull()
+    expect(screen.queryByRole('list', { name: 'Etapas do estudo' })).toBeNull()
     expect(screen.queryByRole('button', { name: /Já sei|Já domino|Entendi/i })).toBeNull()
-    expect(part(/Fundação/)).toHaveAttribute('aria-current', 'step')
-    expect(part(/Vocabulário/)).toBeInTheDocument()
-    expect(part(/Gramática/)).toBeInTheDocument()
-    expect(part(/Expressões/)).toBeInTheDocument()
-    expect(part(/Contexto/)).toBeInTheDocument()
-    expect(screen.getByRole('main', { name: 'Estudo: Chuva' })).toBeInTheDocument()
+    // Non-verb structure must NOT show Formas do verbo
+    expect(screen.queryByText('Formas do verbo')).toBeNull()
 
-    await pularFundacao()
-    expect(await screen.findByRole('heading', { name: "'walk' quer dizer:" })).toBeInTheDocument()
-    expect(part(/Vocabulário/)).toHaveAttribute('aria-current', 'step')
-  })
+    // Semantic Callan response (different lexical choice than preset target!) passes via /callan/answer gear=1
+    fireEvent.click(screen.getByRole('button', { name: /Digitar|Teclado/i }))
+    fireEvent.change(screen.getByPlaceholderText(/Digite a frase completa/i), {
+      target: { value: "No, I didn't use to take the bus to work." },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Testar frase|Enviar/i }))
+    expect(await screen.findByText(/Estrutura aplicada com naturalidade/i)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Concluir ensino/i }))
 
-  it('botão "Não sei" abre LearnCard dos pré-requisitos e do item sem reteste imediato e envia dontKnow: true', async () => {
-    open()
-    await pularFundacao()
-    expect(await screen.findByRole('heading', { name: "'walk' quer dizer:" })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Não sei' }))
-
-    // Prerequisite LearnCard first (am/is/are), then walk LearnCard — zero immediate retry!
-    expect(await screen.findByRole('heading', { name: 'am/is/are' })).toBeInTheDocument()
-    await continuar()
+    // Next step is a true lexical verb (axis === 'verbo') -> DOES show Formas do verbo
     expect(await screen.findByRole('heading', { name: 'walk' })).toBeInTheDocument()
-    await continuar()
-
-    // Moves to next distinct card (dictation), NOT walk_2 immediate retry
-    expect(await screen.findByRole('heading', { name: 'Ouça e escreva:' })).toBeInTheDocument()
-    await waitFor(() => expect(answers()).toHaveLength(1))
-    expect(answers()[0]).toMatchObject({ cardId: 'walk_1', ok: false, dontKnow: true })
+    expect(screen.getByText('Formas do verbo')).toBeInTheDocument()
   })
 
-  it('alterna entre as etapas preservando a posição e mostra o texto apenas no Contexto', async () => {
-    open()
-    await pularFundacao()
-    expect(await screen.findByRole('heading', { name: "'walk' quer dizer:" })).toBeInTheDocument()
-    fireEvent.click(part(/Expressões/))
-    expect(await screen.findByRole('heading', { name: "'take off' significa decolar" })).toBeInTheDocument()
-    expect(part(/Expressões/)).toHaveAttribute('aria-current', 'step')
-
-    fireEvent.click(part(/Contexto/))
-    expect(await screen.findByRole('heading', { name: 'Como a pessoa ia à escola?' })).toBeInTheDocument()
-    expect(screen.getByLabelText('O texto')).toHaveTextContent('I used to walk to school every day')
-
-    fireEvent.click(part(/Vocabulário/))
-    expect(await screen.findByRole('heading', { name: "'walk' quer dizer:" })).toBeInTheDocument()
-  })
-
-  it('em inglês quando os pré-requisitos foram provados e usa taxonomia rica de 2 níveis (sem Léxico genérico)', async () => {
-    knowledge = { be: { recognize: 'fixed', due: false } }
-    open()
-    await pularFundacao()
-    expect(await screen.findByRole('heading', { name: "'walk' means:" })).toBeInTheDocument()
-    expect(screen.getByText('Vocabulário · Ler · Verbo · Verbo regular · EN')).toBeInTheDocument()
-    pick('to go on foot')
-    conferir()
-    await waitFor(() => expect(answers()[0]).toMatchObject({ cardId: 'walk_1', promptLang: 'target', ok: true, answer: 'to go on foot' }))
-  })
-
-  it('volta de onde parou e salva estado v4 ao sair', async () => {
-    progress = answered(skipFoundation(startStudy(text, {}, new Date(), () => 0)), text, {}, false, 'native')
-    open()
-    expect(await screen.findByRole('heading', { name: 'am/is/are' })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Sair (guarda onde parou)' }))
-    expect(await screen.findByText('página do idioma')).toBeInTheDocument()
-  })
-
-  it('reportar card envia motivo e nota para o servidor', async () => {
-    open()
-    await pularFundacao()
-    fireEvent.click(await screen.findByRole('button', { name: 'Reportar este card' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Reportar este card' })
-    fireEvent.click(within(dialog).getByRole('radio', { name: 'Duas opções estão certas' }))
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Refazer o card' }))
-    await waitFor(() => expect(calls.some(call => call.path === '/v1/languages/en/texts/t1/cards/walk_1/report')).toBe(true))
-    expect(useUiStore.getState().toasts.at(-1)?.text).toMatch(/Vou refazer este card/)
-  })
-
-  it('texto ainda gerando diz para voltar depois', async () => {
+  it('texto ainda gerando exibe aviso claro para voltar em alguns minutos', async () => {
     open('/idiomas/en/t2')
     expect(await screen.findByRole('alert')).toHaveTextContent('ainda está sendo preparado')
   })
-})
 
-describe('Tutor Dinâmico (/idiomas/:code/tutor), Revisão geral e Estudo por área', () => {
-  it('Tutor executa Desafio de Situação Real inesperado, mostra Escrita ✓ · Fala pendente e fecha meta do dia', async () => {
+  it('Tutor (/idiomas/:code/tutor) executa desafio inesperado, comprova Escrita ✓ · Fala pendente e fecha meta do dia', async () => {
     open('/idiomas/en/tutor')
     expect(await screen.findByText('Do you still walk to work every day?')).toBeInTheDocument()
     expect(screen.getAllByText('Teste inesperado do Tutor').length).toBeGreaterThanOrEqual(1)
@@ -328,35 +301,28 @@ describe('Tutor Dinâmico (/idiomas/:code/tutor), Revisão geral e Estudo por á
     expect(screen.getByText(/Parcial \(Escrita ✓ · Fala pendente\)/)).toBeInTheDocument()
     expect(screen.getByText(/Crédito implícito FIRe/)).toBeInTheDocument()
 
-    await continuar()
+    fireEvent.click(await screen.findByRole('button', { name: 'Continuar' }))
     expect(await screen.findByRole('heading', { name: 'Meta do dia concluída!' })).toBeInTheDocument()
   })
 
-  it('revisão geral carrega cards das etapas 1–3, nunca mostra Fundação nem Contexto e registra resposta unificada', async () => {
-    open('/idiomas/en/revisar')
-    expect(await screen.findByRole('heading', { name: "'walk' quer dizer:" })).toBeInTheDocument()
-    expect(within(parts()).queryByRole('button', { name: /Contexto/ })).toBeNull()
-    expect(within(parts()).queryByRole('button', { name: /Fundação/ })).toBeNull()
-    pick('andar')
-    conferir()
-    await continuar()
-    expect(await screen.findByRole('heading', { name: 'Revisão concluída' })).toBeInTheDocument()
-    await waitFor(() => expect(answers()[0]).toMatchObject({ textId: 't1', cardId: 'walk_1', stage: 'review', ok: true }))
-    expect(saved()).toEqual([])
+  it('rotas /revisar?source=standalone e /area/:area entram no Fluxo Único com filtros dedicados', async () => {
+    const rev = open('/idiomas/en/revisar?source=standalone')
+    expect(await screen.findByRole('heading', { name: 'walk' })).toBeInTheDocument()
+    expect(calls.some(c => c.path === '/v1/languages/en/tutor?source=standalone')).toBe(true)
+    expect(screen.queryByRole('list', { name: 'Etapas do estudo' })).toBeNull()
+    rev.unmount()
+
+    const area = open('/idiomas/en/area/lexico')
+    expect(await screen.findByRole('heading', { name: 'walk' })).toBeInTheDocument()
+    expect(calls.some(c => c.path === '/v1/languages/en/tutor?area=lexico')).toBe(true)
+    expect(screen.queryByRole('list', { name: 'Etapas do estudo' })).toBeNull()
+    area.unmount()
   })
 
-  it('estudo por área junta textos sem Contexto e reporta para o texto de origem', async () => {
-    open('/idiomas/en/area/lexico')
-    expect(await screen.findByRole('heading', { name: "'walk' quer dizer:" })).toBeInTheDocument()
-    expect(within(parts()).queryByRole('button', { name: /Contexto/ })).toBeNull()
-    pick('andar')
-    conferir()
-    await continuar()
-    expect(await screen.findByRole('heading', { name: "'rain' quer dizer:" })).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Reportar este card' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Reportar este card' })
-    fireEvent.click(within(dialog).getByRole('radio', { name: 'Duas opções estão certas' }))
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Refazer o card' }))
-    await waitFor(() => expect(calls.some(call => call.path === '/v1/languages/en/texts/t3/cards/rain_1/report')).toBe(true))
+  it('Sair retorna para a página do idioma', async () => {
+    open('/idiomas/en/t1')
+    expect(await screen.findByRole('heading', { name: 'used to + verbo base' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Sair' }))
+    expect(await screen.findByText('página do idioma')).toBeInTheDocument()
   })
 })

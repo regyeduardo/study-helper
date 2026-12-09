@@ -164,7 +164,7 @@ func ListenerInstruction(language, terms string) string {
 	}
 	// T208 (FR-083): asked only "palavra por palavra", the listener cleaned the speech (short words, repetitions) and spelled the numbers
 	// out without the decimal comma ("2,5 milhões" as "dois cinco milhões"); listener_test.go
-	return "Transcreva literalmente o que é dito neste áudio, " + spoken + ", palavra por palavra, do começo ao fim, exatamente como foi falado: mantenha as repetições, as palavras de apoio, as hesitações, as frases interrompidas e os recomeços. Não corrija, não resuma, não traduza, sem nomes de quem fala e sem comentários. Escreva os números com algarismos. Responda só com o texto falado." + known
+	return "Transcreva literalmente o que é dito neste áudio, " + spoken + ", palavra por palavra, do começo ao fim, exatamente como foi falado: mantenha as repetições, as palavras de apoio, as hesitações, as frases interrompidas e os recomeços. Não corrija, não resuma, não traduza, sem nomes de quem fala e sem comentários. Escreva os números com algarismos. Se houver apenas silêncio, respiração ou ruído ambiente sem fala humana inteligível, devolva vazio sem inventar palavras. Responda só com o texto falado." + known
 }
 
 // Run transcribes the recording at `media` (a file on disk), with the volume of each channel the recording kept (nil: none), working in
@@ -576,9 +576,9 @@ func (c Config) whisper(ctx context.Context, part Part, k, total int, spent *spe
 	if key == "" {
 		return nil, errors.New("falta a chave da DeepInfra no servidor")
 	}
-	fields := [][2]string{{"model", c.TimesModel}, {"response_format", "verbose_json"}, {"timestamp_granularities[]", "word"}, {"language", c.Language}}
+	fields := [][2]string{{"model", c.TimesModel}, {"temperature", "0"}, {"response_format", "verbose_json"}, {"timestamp_granularities[]", "segment"}, {"timestamp_granularities[]", "word"}, {"language", c.Language}}
 	if c.Language == "" {
-		fields[3][1] = "pt"
+		fields[len(fields)-1][1] = "pt"
 	}
 	who := fmt.Sprintf("a DeepInfra (parte %d de %d)", k+1, total)
 	raw, err := c.post(ctx, c.origin("deepinfra")+"/v1/openai/audio/transcriptions", key, "", audioLimit(part.End-part.Start, 30), formOf(fields, "file", part.Path), who)
@@ -720,19 +720,64 @@ func rowsOf(value any) []map[string]any {
 }
 
 // timedWords: the words with their times, else the segments, else the whole text (providers/custom.ts).
+func isBadWhisperSegment(row map[string]any) bool {
+	text, _ := row["text"].(string)
+	noSpeech, _ := number(row["no_speech_prob"])
+	avgLogprob, hasLogprob := number(row["avg_logprob"])
+	compRatio, _ := number(row["compression_ratio"])
+	if !hasLogprob {
+		avgLogprob = 0
+	}
+	return ai.IsHallucinatedWhisperSegment(text, noSpeech, avgLogprob, compRatio)
+}
+
 func timedWords(body map[string]any, offset float64) []Word {
+	type span struct{ start, end float64 }
+	var badSpans []span
+	rawSegs := rowsOf(body["segments"])
+	keptSegCount := 0
+	for _, seg := range rawSegs {
+		if isBadWhisperSegment(seg) {
+			s, okS := number(seg["start"])
+			e, okE := number(seg["end"])
+			if okS {
+				if !okE || e < s {
+					e = s + 0.1
+				}
+				badSpans = append(badSpans, span{start: s - 0.05, end: e + 0.05})
+			}
+		} else {
+			keptSegCount++
+		}
+	}
+	if len(rawSegs) > 0 && keptSegCount == 0 {
+		return nil
+	}
+	inBadSpan := func(w Word) bool {
+		relMid := ((w.Start + w.End) / 2.0) - offset
+		for _, b := range badSpans {
+			if relMid >= b.start && relMid <= b.end {
+				return true
+			}
+		}
+		return false
+	}
+
 	words := []Word{}
 	for _, row := range rowsOf(body["words"]) {
 		text := row["word"]
 		if text == nil {
 			text = row["text"]
 		}
-		if w, ok := timedRow(row, text, offset); ok {
+		if w, ok := timedRow(row, text, offset); ok && !inBadSpan(w) {
 			words = append(words, w)
 		}
 	}
 	if len(words) == 0 {
-		for _, row := range rowsOf(body["segments"]) {
+		for _, row := range rawSegs {
+			if isBadWhisperSegment(row) {
+				continue
+			}
 			if w, ok := timedRow(row, row["text"], offset); ok {
 				words = append(words, w)
 			}
@@ -741,8 +786,8 @@ func timedWords(body map[string]any, offset float64) []Word {
 	if len(words) > 0 {
 		return words
 	}
-	if text, _ := body["text"].(string); strings.TrimSpace(text) != "" {
-		return []Word{{Start: offset, End: offset, Text: strings.TrimSpace(text)}}
+	if text, _ := body["text"].(string); ai.CleanWhisperHallucination(text) != "" {
+		return []Word{{Start: offset, End: offset, Text: ai.CleanWhisperHallucination(text)}}
 	}
 	return nil
 }

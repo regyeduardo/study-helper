@@ -433,7 +433,7 @@ func (c Config) hearOpenAI(ctx context.Context, e Engine, parts []clip) ([]Word,
 		} else {
 			fields = withTerms(fields, model, c.Terms)
 			if strings.Contains(model, "whisper") {
-				fields = append(fields, [2]string{"response_format", "verbose_json"}, [2]string{"timestamp_granularities[]", "word"})
+				fields = append(fields, [2]string{"temperature", "0"}, [2]string{"response_format", "verbose_json"}, [2]string{"timestamp_granularities[]", "segment"}, [2]string{"timestamp_granularities[]", "word"})
 			}
 		}
 		raw, err := c.sendAudio(ctx, c.audioURL("openai"), bearer(c.Keys["openai"]), enginePartSeconds, formWith(fields, "trecho.wav", part.open), serviceWords("A OpenAI", "da OpenAI"))

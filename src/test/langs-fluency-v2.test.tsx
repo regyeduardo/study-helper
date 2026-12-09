@@ -248,6 +248,7 @@ describe('Spec 014 — Prefetch de TTS, Botão Único SmartMicControl e Fluxo Ú
                   ex: ["She isn't at home. = Ela não está em casa."],
                   mold: {
                     ruleShort: 'I am · he/she/it is · we/you/they are',
+                    paradigm: { base: 'work', past: 'worked', participle: 'worked', ing: 'working', thirdPerson: 'works' },
                     matrix: { affirmative: 'She is ready.', negative: "She isn't ready.", question: 'Is she ready?' },
                     decisionMap: { useWhen: 'Estado ou localização atual.', contrastWith: [{ other: "don't / doesn't", difference: 'Nunca misture don’t com am/is/are.' }] },
                     trapPtBr: 'Nunca omita o sujeito em inglês.',
@@ -633,6 +634,38 @@ describe('Spec 014 — Prefetch de TTS, Botão Único SmartMicControl e Fluxo Ú
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /Concluir sessão|Continuar/i }))
     })
-    expect(await screen.findByRole('heading', { name: /Meta do dia concluída/i })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: /Meta do dia concluída|Sessão concluída/i })).toBeInTheDocument()
+  })
+
+  it('Phase 5 Convergence: LanguagePage sem slop textual, rotas /:textId /revisar /area unificadas no Fluxo Único e MicroLessonView Opção B sem Formas do verbo em estruturas', async () => {
+    // 1. LanguagePage sem badge promocional "Tutor Proativo" nem parágrafos tutoriais verbosos
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/idiomas/en']}>
+        <Routes>
+          <Route path="/idiomas/:code" element={<LanguagePage />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByRole('button', { name: /Estudar agora/i })).toBeInTheDocument()
+    expect(screen.queryByText('Tutor Proativo')).toBeNull()
+    expect(screen.queryByText(/Mesmo sem enviar textos, o Tutor ensina/i)).toBeNull()
+    expect(screen.queryByText(/Estude palavras, phrasal verbs, expressões ou tópicos/i)).toBeNull()
+    unmount()
+
+    // 2. Rota direta de texto (/idiomas/en/t_song) entra no Fluxo Único do Tutor com ?textId=t_song (zero Pular Fundação / zero Montar frase) e oculta Formas do verbo em sistema_verbal!
+    render(
+      <MemoryRouter initialEntries={['/idiomas/en/t_song']}>
+        <Routes>
+          <Route path="/idiomas/:code/:textId" element={<StudyPage />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText('am / is / are')).toBeInTheDocument()
+    expect(calls.some(c => c.path.includes('/v1/languages/en/tutor') && c.path.includes('textId=t_song'))).toBe(true)
+    expect(screen.queryByRole('button', { name: /Pular Fundação/i })).toBeNull()
+    expect(screen.queryByRole('tab', { name: /Montar frase/i })).toBeNull()
+    expect(screen.queryByText('Formas do verbo')).toBeNull()
+    // Verifica layout Opção B (matriz horizontal 3 colunas .lg-ml-optb-matrix)
+    expect(document.querySelector('.lg-ml-optb-matrix')).not.toBeNull()
   })
 })

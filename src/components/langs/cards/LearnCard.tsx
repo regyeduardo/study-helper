@@ -34,7 +34,9 @@ export function LearnCard({ item, labels, facets, locale, language, compact = fa
   const uses = (item.needs ?? []).map(id => labels[id]).filter(Boolean)
   const mold = item.mold
   const badge = taxonomyKicker(item.axis, item.subcategory ?? mold?.subcategory)
-  const hasParadigm = Boolean(mold?.paradigm && (mold.paradigm.base || mold.paradigm.past || mold.paradigm.participle || mold.paradigm.ing || mold.paradigm.thirdPerson))
+  const hasParadigm =
+    item.axis === 'verbo' &&
+    Boolean(mold?.paradigm && (mold.paradigm.base || mold.paradigm.past || mold.paradigm.participle || mold.paradigm.ing || mold.paradigm.thirdPerson))
   const hasMatrix = Boolean(mold?.matrix && (mold.matrix.affirmative || mold.matrix.negative || mold.matrix.question))
   const hasDecision = Boolean(mold?.decisionMap && (mold.decisionMap.useWhen || (mold.decisionMap.contrastWith?.length ?? 0) > 0))
   const level = headingLevel ?? (compact ? 'h2' : 'h1')

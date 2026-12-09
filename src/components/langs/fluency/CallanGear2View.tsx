@@ -111,6 +111,7 @@ export function CallanGear2View({
       const res = await submitCallanAnswer(code, {
         itemId,
         drillIdx,
+        gear: 2,
         channel,
         audio: payload.audio?.wav,
         response: payload.text,
@@ -212,10 +213,9 @@ export function CallanGear2View({
             </p>
             {(drill.starterCue || drill.cue) && (
               <p>
-                Puxão inicial: <b lang={language}>{drill.starterCue || drill.cue}</b>
+                Início: <b lang={language}>{drill.starterCue || drill.cue}</b>
               </p>
             )}
-            <span className="faint">Apoio registrado: esta estrutura voltará em prioridade crítica após 4 h em frase nova.</span>
           </div>
         )}
       </div>

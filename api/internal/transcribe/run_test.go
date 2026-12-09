@@ -178,6 +178,39 @@ func TestTheTranscriptionIsPutTogetherFromTheTimesOfWhisperAndTheTextOfTheListen
 	}
 }
 
+func TestTimedWordsFiltersHallucinatedSegmentsAndPromptsForbidNoiseInvention(t *testing.T) {
+	body := map[string]any{
+		"duration": 9.0,
+		"segments": []any{
+			// Segment 1: genuine human speech -> KEEP
+			map[string]any{"start": 0.0, "end": 2.5, "text": " Bom dia pessoal.", "no_speech_prob": 0.04, "avg_logprob": -0.22, "compression_ratio": 1.15},
+			// Segment 2: silence/noise hallucination (high no_speech_prob + weak logprob) -> DROP
+			map[string]any{"start": 2.6, "end": 5.5, "text": " Legendas pela comunidade Amara.org", "no_speech_prob": 0.84, "avg_logprob": -0.95, "compression_ratio": 1.4},
+			// Segment 3: repetitive loop hallucination (compression_ratio > 2.40) -> DROP
+			map[string]any{"start": 5.6, "end": 8.8, "text": " obrigado obrigado obrigado obrigado obrigado", "no_speech_prob": 0.20, "avg_logprob": -0.5, "compression_ratio": 2.95},
+		},
+		"words": []any{
+			map[string]any{"word": "Bom", "start": 0.2, "end": 0.6},
+			map[string]any{"word": "dia", "start": 0.6, "end": 1.0},
+			map[string]any{"word": "pessoal.", "start": 1.0, "end": 1.8},
+			map[string]any{"word": "Legendas", "start": 2.8, "end": 3.4},
+			map[string]any{"word": "pela", "start": 3.4, "end": 3.8},
+			map[string]any{"word": "comunidade", "start": 3.8, "end": 4.6},
+			map[string]any{"word": "obrigado", "start": 5.8, "end": 6.4},
+			map[string]any{"word": "obrigado", "start": 6.4, "end": 7.0},
+		},
+	}
+	got := timedWords(body, 10.0)
+	if len(got) != 3 || got[0].Text != "Bom" || got[2].Text != "pessoal." {
+		t.Fatalf("expected only 3 genuine words kept after segment anti-hallucination filter, got %+v", got)
+	}
+
+	inst := ListenerInstruction("pt", "")
+	if !strings.Contains(strings.ToLower(inst), "silêncio") && !strings.Contains(strings.ToLower(inst), "ruído") {
+		t.Fatalf("expected ListenerInstruction to include explicit silence/noise empty-output rule, got %q", inst)
+	}
+}
+
 func TestALatePartIsAskedAgainAndTheFirstAnswerWins(t *testing.T) {
 	media := recording(t)
 	f := &fake{whisper: map[string]int{}, stuckPart: "p001.ogg"}

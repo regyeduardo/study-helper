@@ -18,12 +18,82 @@ function timed(row: Row, text: unknown, offset: number): Word | null {
   return { start: start + offset, end: (Number.isFinite(end) ? end : start) + offset, text: clean }
 }
 
+const HALLUCINATION_PHRASES = [
+  'thank you for watching',
+  'thanks for watching',
+  'thank you very much for watching',
+  'please subscribe',
+  'like and subscribe',
+  "don't forget to subscribe",
+  'subtitles by',
+  'captions by',
+  'amara.org',
+  'legendas pela comunidade',
+  'inscreva-se no canal',
+  'obrigado por assistir',
+  'curta e compartilhe',
+]
+
+export function cleanWhisperHallucination(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const norm = trimmed.replace(/^[ .,!?;:"'()[\]\-—…♪]+|[ .,!?;:"'()[\]\-—…♪]+$/g, '').toLowerCase()
+  for (const phrase of HALLUCINATION_PHRASES) {
+    if (norm === phrase || norm.includes('amara.org') || norm.startsWith('legendas pela comunidade') || norm.startsWith('subtitles by')) {
+      return ''
+    }
+  }
+  return trimmed
+}
+
+function isBadWhisperSegment(row: Row): boolean {
+  const text = typeof row.text === 'string' ? row.text : ''
+  if (!cleanWhisperHallucination(text)) return true
+  const noSpeech = Number(row.no_speech_prob ?? 0)
+  const avgLogprob = Number(row.avg_logprob ?? 0)
+  const compRatio = Number(row.compression_ratio ?? 0)
+  if (Number.isFinite(compRatio) && compRatio > 2.4) return true
+  if (Number.isFinite(avgLogprob) && avgLogprob !== 0 && avgLogprob < -1.1) return true
+  if (Number.isFinite(noSpeech) && Number.isFinite(avgLogprob) && noSpeech > 0.6 && avgLogprob < -0.8) return true
+  if (Number.isFinite(noSpeech) && Number.isFinite(avgLogprob) && noSpeech > 0.88 && avgLogprob <= -0.45) return true
+  return false
+}
+
 export function timedWords(body: Row, offset: number): Word[] {
-  const words = rows(body.words).map(row => timed(row, row.word ?? row.text, offset))
-  const found = words.some(Boolean) ? words : rows(body.segments).map(row => timed(row, row.text, offset))
-  const kept = found.filter((word): word is Word => word !== null)
-  if (kept.length) return kept
-  const text = typeof body.text === 'string' ? body.text.trim() : ''
+  const rawSegs = rows(body.segments)
+  const badSpans: Array<{ start: number; end: number }> = []
+  let keptSegCount = 0
+  for (const seg of rawSegs) {
+    if (isBadWhisperSegment(seg)) {
+      const s = Number(seg.start)
+      const e = Number(seg.end)
+      if (Number.isFinite(s)) {
+        badSpans.push({ start: s - 0.05, end: (Number.isFinite(e) && e >= s ? e : s + 0.1) + 0.05 })
+      }
+    } else {
+      keptSegCount++
+    }
+  }
+  if (rawSegs.length > 0 && keptSegCount === 0) return []
+
+  const inBadSpan = (w: Word) => {
+    const relMid = (w.start + w.end) / 2 - offset
+    return badSpans.some(b => relMid >= b.start && relMid <= b.end)
+  }
+
+  const words = rows(body.words)
+    .map(row => timed(row, row.word ?? row.text, offset))
+    .filter((w): w is Word => w !== null && !inBadSpan(w))
+
+  const found = words.length
+    ? words
+    : rawSegs
+        .filter(seg => !isBadWhisperSegment(seg))
+        .map(row => timed(row, row.text, offset))
+        .filter((w): w is Word => w !== null)
+
+  if (found.length) return found
+  const text = typeof body.text === 'string' ? cleanWhisperHallucination(body.text) : ''
   return text ? [{ start: offset, end: offset, text }] : []
 }
 

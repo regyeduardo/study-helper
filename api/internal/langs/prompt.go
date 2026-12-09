@@ -136,7 +136,7 @@ const promptRules = `ANSWER with ONE JSON object only (no markdown prose around 
       "needs": [],
       "mold": {
         "ruleShort": "am / is / are + verbo com -ing para o que está em andamento agora.",
-        "paradigm": {"base": "work", "past": "worked", "participle": "worked", "ing": "working", "thirdPerson": "works"},
+        "paradigm": null,
         "matrix": {"affirmative": "She is working.", "negative": "She isn't working.", "question": "Is she working?"},
         "decisionMap": {
           "useWhen": "Ação em progresso no momento da fala ou situação temporária desta semana/mês.",
@@ -219,6 +219,7 @@ STRICT VALIDATION RULES:
 1. BANNED TYPES: NEVER output "mc", "tf", "order", "match", "odd", "gap", or "listen_mc" in "items.*.test" or "practice". Allowed "test" types are ONLY "dictation", "minimal_pair" (two distinct phonetically tricky words in "pair": ["ship", "sheep"]), "same_diff", "stress", or "speak".
 2. NO ANSWER SPOILERS: NEVER include the target sentence or answer inside "q" or "qEn". For "dictation", omit "qEn" or write ONLY "Listen and type the full sentence:" — NEVER quote "say" inside "q" or "qEn"!
 3. PREREQUISITE INTEGRITY: Do not use advanced untaught structures inside beginner A1/A2 drills; list any required item ID from this answer or known items in "needs" (no cycles).
-4. DISTINCT CALLAN SENTENCES: Each item MUST have at least 2 distinct "gear": 2 "answer" drills with different everyday sentences so spaced reviews never repeat the exact same sentence back-to-back.
+4. DISTINCT CALLAN SENTENCES: Each item MUST have at least 2 distinct "gear": 2 "answer" drills with natural spoken questions in "promptTarget" (spoken via TTS) and clear intent in "directionPt" ("Afirmativa", "Negativa", or concise communicative intent) so spaced reviews never repeat the exact same sentence back-to-back.
 5. TEACH LANGUAGE, NOT LITERARY ANALYSIS: Teach the language itself — never analyse the text as a literary work and never ask about rhyme, verse, chorus, stanza, meter, or author intention.
+6. VERB PARADIGM LOCK: Fill "mold.paradigm" ONLY when "axis" == "verbo" and "paradigm.base" is the exact lexical verb taught in "label". For grammar structures ("sistema_verbal", "sintaxe"), expressions, nouns, adjectives, etc., "mold.paradigm" MUST be null (NEVER conjugate an example verb like "work" inside a grammar structure!).
 `

@@ -169,7 +169,7 @@ export default function LanguagesPage() {
   return (
     <ReaderShell>
       <div className="libwrap">
-        <div className="libhead">
+        <div className="libhead lg-libhead">
           <h2>Idiomas</h2>
           {!blocked && Boolean(languages?.length) && (
             <span style={{ marginLeft: 'auto' }}>

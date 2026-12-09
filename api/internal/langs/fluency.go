@@ -1,9 +1,11 @@
 package langs
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -67,8 +69,9 @@ func exampleTargetSentences(it Item) []string {
 }
 
 // EnsureItemFluencyDrills guarantees every item (including upgraded schema_version=1 items)
-// has concrete Gear 1 guided drills and at least 2 distinct Gear 2 spaced drills for rotation.
+// has sanitized class-appropriate Mold fields, concrete Gear 1 guided drills, and at least 2 distinct Gear 2 spaced drills for rotation.
 func EnsureItemFluencyDrills(code, id string, it Item) Item {
+	it = NormalizeItemTaxonomy(it)
 	sentences := exampleTargetSentences(it)
 	gear1Count := 0
 	gear2Count := 0
@@ -337,15 +340,39 @@ func computeFSRS6GoodInterval(prevStability, prevDifficulty float64, prevDays, r
 	return stability, difficulty, rawDays
 }
 
-// CallanAttemptRequest grades one Callan Gear 2 response with measured reaction latency.
+// CallanAttemptRequest grades one Callan Gear 1 or Gear 2 response with measured reaction latency.
 type CallanAttemptRequest struct {
 	ItemID     string `json:"itemId"`
 	DrillIdx   int    `json:"drillIdx"`
-	Channel    string `json:"channel"` // speak | write
+	Gear       int    `json:"gear,omitempty"` // 1 = guided Micro-Aula check (no FSRS mutation), 2 (default) = spaced reflex
+	Channel    string `json:"channel"`        // speak | write
 	Response   string `json:"response"`
 	ReactionMs int    `json:"reactionMs"`
 	UsedHelp   bool   `json:"usedHelp"`
 }
+
+// CallanEvalInput carries the context for semantic + structural proficiency checking on open Callan responses.
+type CallanEvalInput struct {
+	Language      string
+	ItemID        string
+	ItemLabel     string
+	ItemMeaning   string
+	RuleShort     string
+	Question      string
+	DirectionPt   string
+	Canonical     string
+	LearnerAnswer string
+}
+
+// CallanEvalVerdict is the structured outcome of semantic + structural Callan proficiency checking.
+type CallanEvalVerdict struct {
+	Pass              bool   `json:"pass"`
+	CorrectedSentence string `json:"correctedSentence"`
+	FeedbackPt        string `json:"feedbackPt"`
+}
+
+// CallanSemanticEvaluator evaluates open lexical Callan responses that diverge from the canonical example.
+type CallanSemanticEvaluator func(in CallanEvalInput) (CallanEvalVerdict, error)
 
 // CallanAttemptResponse returns the speed-aware FSRS verdict and immediate Callan correction payload.
 type CallanAttemptResponse struct {
@@ -360,9 +387,56 @@ type CallanAttemptResponse struct {
 	State                StructureState `json:"state"`
 }
 
-// RecordCallanAttempt grades a Callan Gear 2 drill deterministically ($0 AI tokens),
-// enforces Callan instant correction on mistakes, and applies speed-aware FSRS-6 (92% retention) + 4h Critical Cooling.
+var didntUsedToRe = regexp.MustCompile(`(?i)\b(didn't|did\s+not)\s+used\s+to\b`)
+
+// MakeCallanEvaluator builds a lean, audited AI evaluator (logged in ai_usage via WithContextMeta)
+// used ONLY when a non-empty full-sentence Callan answer is not already settled by the $0 deterministic fast-path.
+func (g *Generator) MakeCallanEvaluator(ctx context.Context, userID string) CallanSemanticEvaluator {
+	if g == nil || g.AI == nil || len(g.Models) == 0 {
+		return nil
+	}
+	return func(in CallanEvalInput) (CallanEvalVerdict, error) {
+		system := `You grade a Callan Method spoken/written Q&A response.
+Approve ("pass": true) ANY natural, grammatically accurate FULL sentence in the target language that:
+1. Coherently answers the asked question (and respects DirectionPt ONLY if it explicitly specifies "Afirmativa" or "Negativa");
+2. Demonstrates real proficiency using the target structure accurately (do NOT require matching the sample answer's vocabulary or personal details!).
+Reject ("pass": false) 1-2 word answers ("Yes", "No"), off-topic evasions, or grammatical errors in the target structure.
+When rejecting, rewrite the LEARNER'S OWN attempted idea into a natural correct sentence in "correctedSentence" (only fall back to Sample if learner sentence is gibberish).
+Reply ONLY with compact JSON: {"pass": true|false, "correctedSentence": "...", "feedbackPt": "1 frase curta e direta em português (sem enrolação)"}`
+
+		userPrompt := fmt.Sprintf(
+			"Language: %s\nTarget structure: %s (%s)\nRule: %s\nQuestion asked: %q\nConstraint/Direction: %q\nSample canonical answer: %q\nLearner answer: %q",
+			in.Language, in.ItemLabel, in.ItemMeaning, in.RuleShort, in.Question, in.DirectionPt, in.Canonical, in.LearnerAnswer,
+		)
+		evalCtx := WithContextMeta(ctx, userID, "callan_eval")
+		var out CallanEvalVerdict
+		for _, m := range g.Models {
+			var (
+				raw string
+				err error
+			)
+			if sc, ok := g.AI.(SystemChatter); ok {
+				raw, err = sc.ChatSystem(evalCtx, m, system, userPrompt, true)
+			} else {
+				raw, err = g.AI.Chat(evalCtx, m, system+"\n\n"+userPrompt, true)
+			}
+			if err == nil && extractJSONObject(raw, &out) == nil {
+				return out, nil
+			}
+		}
+		return CallanEvalVerdict{}, fmt.Errorf("callan_eval_unavailable")
+	}
+}
+
+// RecordCallanAttempt grades a Callan drill using the $0 deterministic fast-path (backward-compatible entry point).
 func RecordCallanAttempt(db *sql.DB, user, code string, req CallanAttemptRequest, now time.Time) (CallanAttemptResponse, error) {
+	return RecordCallanAttemptWithEvaluator(db, user, code, req, now, nil)
+}
+
+// RecordCallanAttemptWithEvaluator implements 2-tier Callan grading (FR-003 / Constitution VI):
+// Tier 1 ($0 local fast-path): canonical target/accepts, polarity-open matrix equivalents, and short-answer / morphosyntax traps;
+// Tier 2 (lean audited AI check): open lexical answers demonstrating real proficiency on the asked question + target structure.
+func RecordCallanAttemptWithEvaluator(db *sql.DB, user, code string, req CallanAttemptRequest, now time.Time, eval CallanSemanticEvaluator) (CallanAttemptResponse, error) {
 	code = strings.ToLower(strings.TrimSpace(code))
 	itemID := strings.TrimSpace(req.ItemID)
 	if itemID == "" {
@@ -397,7 +471,15 @@ func RecordCallanAttempt(db *sql.DB, user, code string, req CallanAttemptRequest
 	equiv, _ := Equivalences(db, user, code)
 	respText := strings.TrimSpace(req.Response)
 	accurate := false
-	if respText != "" {
+	modelSentence := drill.Target
+	customFeedbackPt := ""
+
+	// Tier 1 ($0 deterministic fast-path)
+	settledLocally := false
+	if respText == "" {
+		settledLocally = true
+	} else if drill.Kind == "repeat" {
+		settledLocally = true
 		if Same(respText, drill.Target, equiv) {
 			accurate = true
 		} else {
@@ -408,6 +490,101 @@ func RecordCallanAttempt(db *sql.DB, user, code string, req CallanAttemptRequest
 				}
 			}
 		}
+	} else {
+		if Same(respText, drill.Target, equiv) {
+			accurate = true
+			settledLocally = true
+		} else {
+			for _, acc := range drill.Accept {
+				if Same(respText, acc, equiv) {
+					accurate = true
+					settledLocally = true
+					break
+				}
+			}
+		}
+		// If polarity is open (not locked to Afirmativa/Negativa), also accept matrix affirmative/negative equivalents at $0.
+		dirLow := strings.ToLower(strings.TrimSpace(drill.DirectionPt))
+		polarityLocked := strings.Contains(dirLow, "afirmativ") || strings.Contains(dirLow, "negativ")
+		if !settledLocally && !polarityLocked && it.Mold != nil && it.Mold.Matrix != nil {
+			for _, cand := range []string{it.Mold.Matrix.Affirmative, it.Mold.Matrix.Negative} {
+				if strings.TrimSpace(cand) != "" && Same(respText, cand, equiv) {
+					accurate = true
+					settledLocally = true
+					modelSentence = cand
+					break
+				}
+			}
+		}
+		// Reject 1-2 word answers ("Yes", "No") locally at $0 when full sentence (>= 3 words) is required.
+		if !settledLocally && len(strings.Fields(Clean(drill.Target))) >= 3 && len(strings.Fields(Clean(respText))) < 3 {
+			settledLocally = true
+			accurate = false
+			customFeedbackPt = "Responda com frase completa usando a estrutura."
+		}
+	}
+
+	// Tier 2: Lean AI semantic + structural proficiency check for open lexical full-sentence answers.
+	if !settledLocally {
+		if eval != nil {
+			ruleShort := ""
+			if it.Mold != nil {
+				ruleShort = it.Mold.RuleShort
+			}
+			verdict, evalErr := eval(CallanEvalInput{
+				Language:      code,
+				ItemID:        itemID,
+				ItemLabel:     it.Label,
+				ItemMeaning:   it.Meaning,
+				RuleShort:     ruleShort,
+				Question:      drill.PromptTarget,
+				DirectionPt:   drill.DirectionPt,
+				Canonical:     drill.Target,
+				LearnerAnswer: respText,
+			})
+			if evalErr == nil {
+				accurate = verdict.Pass
+				if strings.TrimSpace(verdict.CorrectedSentence) != "" {
+					modelSentence = strings.TrimSpace(verdict.CorrectedSentence)
+				}
+				customFeedbackPt = strings.TrimSpace(verdict.FeedbackPt)
+				settledLocally = true
+			}
+		}
+		// Deterministic fallback when AI evaluator is nil/offline (e.g. unit tests without fake AI):
+		// fix common "didn't used to" trap on the learner's own sentence!
+		if !settledLocally && didntUsedToRe.MatchString(respText) {
+			accurate = false
+			modelSentence = didntUsedToRe.ReplaceAllString(respText, "$1 use to")
+			customFeedbackPt = "Com didn't, tire o -d: use 'use to'."
+		}
+	}
+
+	// Gear 1 (inside Micro-Aula): return immediate proficiency verdict & surgical correction without mutating FSRS state
+	// (CompleteFoundation records the 4h critical cooling floor upon finishing the Micro-Aula).
+	if req.Gear == 1 {
+		fb := customFeedbackPt
+		if fb == "" {
+			if accurate {
+				fb = "Correto!"
+			} else {
+				fb = "Ajuste a estrutura e experimente repetir:"
+			}
+		}
+		rating := "again"
+		if accurate {
+			rating = "good"
+		}
+		return CallanAttemptResponse{
+			Pass:                 accurate,
+			Rating:               rating,
+			Channel:              channel,
+			Transcript:           respText,
+			NeedsImmediateRepeat: !accurate,
+			ModelSentence:        modelSentence,
+			FeedbackPt:           fb,
+			ReactionMs:           req.ReactionMs,
+		}, nil
 	}
 
 	states, err := LoadStructureStates(db, user, code, []string{itemID})
@@ -530,13 +707,16 @@ func RecordCallanAttempt(db *sql.DB, user, code string, req CallanAttemptRequest
 	if err != nil {
 		return CallanAttemptResponse{}, err
 	}
+	if customFeedbackPt != "" && (!req.UsedHelp || !accurate) {
+		feedbackPt = customFeedbackPt
+	}
 	return CallanAttemptResponse{
 		Pass:                 pass,
 		Rating:               rating,
 		Channel:              channel,
 		Transcript:           respText,
 		NeedsImmediateRepeat: needsRepeat,
-		ModelSentence:        drill.Target,
+		ModelSentence:        modelSentence,
 		FeedbackPt:           feedbackPt,
 		ReactionMs:           req.ReactionMs,
 		State:                updated[itemID],

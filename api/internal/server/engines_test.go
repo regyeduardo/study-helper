@@ -145,7 +145,7 @@ func TestATranscriptionByEveryEngineTheAppHasRunsInGo(t *testing.T) {
 		return out
 	}
 	// as the app asks each one (openai.ts, gemini.ts, chat.ts, custom.ts)
-	if whisper := form("whisper-1"); whisper["path"] != "/v1/audio/transcriptions" || whisper["auth"] != "Bearer oa" || whisper["response_format"] != "verbose_json" || whisper["timestamp_granularities[]"] != "word" || whisper["language"] != "pt" || whisper["head"] != "RIFF" || whisper["prompt"] != nil {
+	if whisper := form("whisper-1"); whisper["path"] != "/v1/audio/transcriptions" || whisper["auth"] != "Bearer oa" || whisper["response_format"] != "verbose_json" || whisper["timestamp_granularities[]"] != "segment|word" || whisper["temperature"] != "0" || whisper["language"] != "pt" || whisper["head"] != "RIFF" || whisper["prompt"] != nil {
 		t.Fatalf("whisper %v", whisper)
 	}
 	if diarize := form("gpt-4o-transcribe-diarize"); diarize["response_format"] != "diarized_json" || diarize["chunking_strategy"] != "auto" {

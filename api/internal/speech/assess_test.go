@@ -172,3 +172,73 @@ func TestAssessValidationAndProofsAndRetention(t *testing.T) {
 		t.Fatalf("expected ErrAudioTooLong above 65s, got %v", err)
 	}
 }
+
+func makeFreqWAV(sampleRate int, durationSec float64, amp float64, freqHz float64) []byte {
+	n := int(float64(sampleRate) * durationSec)
+	dataLen := n * 2
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataLen))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataLen))
+	for i := 0; i < n; i++ {
+		v := int16(amp * 32767 * math.Sin(2*math.Pi*freqHz*float64(i)/float64(sampleRate)))
+		_ = binary.Write(&buf, binary.LittleEndian, v)
+	}
+	return buf.Bytes()
+}
+
+func TestBlindASRPassesWithoutListenerVetoAndSilenceNoiseHallucinationsRejected(t *testing.T) {
+	ctx := context.Background()
+	fakeAI := &fakeSpeechAI{
+		transcript: "No, I didn't use to drive to work.",
+		// Pedantic listener would veto if called ("Ouvimos X -> Erro: diga X" bug!)
+		listenJSON: `{"ok": false, "issues": [{"kind":"pronunciation","word":"drive","tip":"nitpick"}]}`,
+	}
+	assessor := &Assessor{
+		AI:  fakeAI,
+		Now: func() time.Time { return time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) },
+	}
+
+	// 1. Blind Whisper ASR matched 100% of words -> MUST pass immediately AND skip paid checkListener (0 calls)!
+	voiceWAV := makeFreqWAV(16000, 1.4, 0.25, 620.0)
+	res, err := assessor.Assess(ctx, AssessRequest{
+		Lang:     "en",
+		Expected: "No, I didn't use to drive to work.",
+		Audio:    voiceWAV,
+	})
+	if err != nil {
+		t.Fatalf("Assess intelligible speech: %v", err)
+	}
+	if res.Pass == nil || !*res.Pass {
+		t.Fatalf("expected Pass=true when blind Whisper ASR transcribed 100%% of expected words, got %+v", res)
+	}
+	if fakeAI.listenCalls != 0 {
+		t.Fatalf("Constitution VI violation: expected 0 checkListener calls when blind ASR already matched 100%%, got %d", fakeAI.listenCalls)
+	}
+
+	// 2. Low-frequency 50 Hz mains/fan hum outside speech band (300-3400 Hz) MUST be rejected by speech-band VAD before Whisper!
+	hum50Hz := makeFreqWAV(16000, 1.5, 0.02, 50.0)
+	if _, err := assessor.Assess(ctx, AssessRequest{Lang: "en", Expected: "Hello there", Audio: hum50Hz}); !errors.Is(err, ErrAudioInvalid) {
+		t.Fatalf("expected ErrAudioInvalid on 50 Hz non-speech hum, got %v", err)
+	}
+
+	// 3. Classic Whisper silence/subtitle hallucinations MUST be stripped to empty transcript!
+	fakeAI.transcript = "Thank you for watching!"
+	tr, err := assessor.TranscribeLong(ctx, "", "en", "c1", voiceWAV, 15.0)
+	if err != nil {
+		t.Fatalf("TranscribeLong hallucination filter: %v", err)
+	}
+	if tr.Transcript != "" || tr.WordCount != 0 {
+		t.Fatalf("expected subtitle hallucination stripped to empty, got %+v", tr)
+	}
+}

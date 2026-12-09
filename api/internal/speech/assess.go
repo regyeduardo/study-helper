@@ -201,15 +201,59 @@ func ParseAndValidateWAVWithLimit(raw []byte, maxSeconds float64, maxBytes int) 
 	if durationSec < MinAudioSeconds {
 		return 0, ErrAudioInvalid
 	}
-	// Compute RMS energy to reject pure silence.
-	var sumSq float64
-	totalSamples := len(dataChunk) / 2
-	for i := 0; i+1 < len(dataChunk); i += 2 {
+	// Compute RMS energy + speech-band (300–3400 Hz) active-frame VAD to reject silence, low-frequency fan/mains hum, and clicks.
+	var (
+		sumSq       float64
+		bandSumSq   float64
+		frameBandSq float64
+		frameCount  int
+		voicedFrame int
+	)
+	totalSamples := len(dataChunk) / (2 * int(channels))
+	if totalSamples <= 0 {
+		return 0, ErrAudioInvalid
+	}
+	sr := float64(sampleRate)
+	dt := 1.0 / sr
+	rcHP := 1.0 / (2.0 * math.Pi * 240.0)
+	alphaHP := rcHP / (rcHP + dt)
+	rcLP := 1.0 / (2.0 * math.Pi * 3600.0)
+	alphaLP := dt / (rcLP + dt)
+	var hp1PrevX, hp1PrevY, hp2PrevX, hp2PrevY, lpPrevY float64
+
+	frameLen := max(int(sampleRate)/50, 1) // 20 ms frames
+	stride := 2 * int(channels)
+	sampleIdx := 0
+	for i := 0; i+1 < len(dataChunk); i += stride {
 		s := float64(int16(binary.LittleEndian.Uint16(dataChunk[i:i+2]))) / 32768.0
 		sumSq += s * s
+
+		// 2-stage cascaded high-pass (~240 Hz) + 1-stage low-pass (~3600 Hz) isolates human voice band
+		hp1 := alphaHP * (hp1PrevY + s - hp1PrevX)
+		hp1PrevX, hp1PrevY = s, hp1
+		hp2 := alphaHP * (hp2PrevY + hp1 - hp2PrevX)
+		hp2PrevX, hp2PrevY = hp1, hp2
+		bp := lpPrevY + alphaLP*(hp2-lpPrevY)
+		lpPrevY = bp
+
+		bandSumSq += bp * bp
+		frameBandSq += bp * bp
+		frameCount++
+		if frameCount >= frameLen {
+			if math.Sqrt(frameBandSq/float64(frameCount)) >= 0.006 {
+				voicedFrame++
+			}
+			frameBandSq = 0
+			frameCount = 0
+		}
+		sampleIdx++
 	}
-	rms := math.Sqrt(sumSq / float64(max(totalSamples, 1)))
-	if rms < minRMS {
+	if frameCount > 0 && math.Sqrt(frameBandSq/float64(frameCount)) >= 0.006 {
+		voicedFrame++
+	}
+	rms := math.Sqrt(sumSq / float64(max(sampleIdx, 1)))
+	bandRMS := math.Sqrt(bandSumSq / float64(max(sampleIdx, 1)))
+	if rms < minRMS || bandRMS < 0.0045 || voicedFrame == 0 {
 		return 0, ErrAudioInvalid
 	}
 	return int(math.Round(durationSec * 1000)), nil
@@ -322,7 +366,7 @@ func (a *Assessor) checkWhisper(ctx context.Context, audio []byte, expected stri
 	if err != nil {
 		return nil, "", nil, "ASR indisponível"
 	}
-	text = strings.TrimSpace(text)
+	text = ai.CleanWhisperHallucination(text)
 	matched, issues := wordsMatchExpected(text, expected, accept)
 	return &matched, text, issues, text
 }
@@ -395,7 +439,7 @@ func (a *Assessor) TranscribeLong(ctx context.Context, userID, lang, refID strin
 	if err != nil {
 		return TranscribeLongResponse{}, err
 	}
-	text = strings.TrimSpace(text)
+	text = ai.CleanWhisperHallucination(text)
 	words := normalizeSpeechWords(text)
 	wpm := 0
 	if len(words) > 0 && durationMs > 0 {
@@ -468,13 +512,18 @@ func (a *Assessor) Assess(ctx context.Context, req AssessRequest) (AssessRespons
 	}()
 	wg.Wait()
 
-	// Constitution Principle VI: skip Gemini phonetic listener if both local phonemes AND Whisper already conclusively proved failure.
+	// Constitution Principle VI:
+	// 1. Skip paid phonetic listener when blind Whisper ASR already matched 100% of expected words (and local phonemes did not fail),
+	//    saving tokens/latency and preventing false-negative vetoes ("Ouvimos X -> Erro: diga X").
+	// 2. Skip paid phonetic listener if both local phonemes AND Whisper already conclusively proved failure.
 	var (
 		listPass   *bool
 		listIssues []SpeechIssue
 		listDetail string
 	)
-	if phonPass != nil && !*phonPass && whisperPass != nil && !*whisperPass {
+	if whisperPass != nil && *whisperPass && (phonPass == nil || *phonPass) {
+		listDetail = "Dispensado (inteligibilidade comprovada na transcrição cega)"
+	} else if phonPass != nil && !*phonPass && whisperPass != nil && !*whisperPass {
 		listDetail = "Dispensado (erro já confirmado)"
 	} else {
 		listPass, listIssues, listDetail = a.checkListener(ctx, req.Audio, expected, lang)

@@ -551,7 +551,13 @@ func (srv *Server) putTutorPreferences(w http.ResponseWriter, r *http.Request, s
 func (srv *Server) getTutorSession(w http.ResponseWriter, r *http.Request, s *Session) {
 	q := r.URL.Query()
 	minutes, _ := strconv.Atoi(q.Get("minutes"))
-	sess, err := srv.generator.BuildProactiveTutorSession(r.Context(), s.User.ID, r.PathValue("code"), strings.TrimSpace(q.Get("textId")), minutes, srv.cfg.Now())
+	focus := langs.TutorFocus{
+		TextID: strings.TrimSpace(q.Get("textId")),
+		Source: strings.TrimSpace(q.Get("source")),
+		Area:   strings.TrimSpace(q.Get("area")),
+		Stage:  strings.TrimSpace(q.Get("stage")),
+	}
+	sess, err := srv.generator.BuildProactiveTutorSessionWithFocus(r.Context(), s.User.ID, r.PathValue("code"), focus, minutes, srv.cfg.Now())
 	if err != nil {
 		languageFail(w, err)
 		return
@@ -655,6 +661,7 @@ func (srv *Server) answerCallan(w http.ResponseWriter, r *http.Request, s *Sessi
 		}
 		req.ItemID = r.FormValue("itemId")
 		req.DrillIdx, _ = strconv.Atoi(r.FormValue("drillIdx"))
+		req.Gear, _ = strconv.Atoi(r.FormValue("gear"))
 		req.Channel = r.FormValue("channel")
 		if req.Channel == "" {
 			req.Channel = "speak"
@@ -694,7 +701,11 @@ func (srv *Server) answerCallan(w http.ResponseWriter, r *http.Request, s *Sessi
 		}
 	}
 
-	res, err := langs.RecordCallanAttempt(srv.db, s.User.ID, code, req, srv.cfg.Now())
+	var eval langs.CallanSemanticEvaluator
+	if srv.generator != nil {
+		eval = srv.generator.MakeCallanEvaluator(r.Context(), s.User.ID)
+	}
+	res, err := langs.RecordCallanAttemptWithEvaluator(srv.db, s.User.ID, code, req, srv.cfg.Now(), eval)
 	if err != nil {
 		languageFail(w, err)
 		return

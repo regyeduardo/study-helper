@@ -89,7 +89,8 @@ describe('OpenAI provider', () => {
     expect(words.map(word => word.text)).toEqual(['Bom', 'dia'])
     const body = calls()[0][1].body
     expect(body.get('response_format')).toBe('verbose_json')
-    expect(body.getAll('timestamp_granularities[]')).toEqual(['word'])
+    expect(body.get('temperature')).toBe('0')
+    expect(body.getAll('timestamp_granularities[]')).toEqual(['segment', 'word'])
     expect(body.get('chunking_strategy')).toBeNull()
   })
 

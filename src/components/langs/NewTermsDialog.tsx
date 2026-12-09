@@ -63,7 +63,7 @@ export function NewTermsDialog({
 
   return (
     <Dialog
-      title={`Estudar termo ou tópico específico em ${languageName}`}
+      title={`Termo ou tópico em ${languageName}`}
       onClose={busy ? () => undefined : onClose}
       footer={
         <>
@@ -91,14 +91,12 @@ export function NewTermsDialog({
           />
         </label>
         <p id="lg-newterms-help" className={`lg-count ${tooMany ? 'bad' : ''}`}>
-          {lines.length} de {MAX_TERMS} itens · O que já estiver no catálogo é reaproveitado na hora sem custo de IA.
+          {lines.length} de {MAX_TERMS}
         </p>
         {busy && (
           <p className="lg-speak-status" role="status" aria-live="polite">
             <span className="spin" aria-hidden="true" />
-            <span>
-              Buscando no catálogo global e preparando moldes e cards dos itens novos{waitSec >= 2 ? ` (${waitSec}s · continua processando)` : '…'}
-            </span>
+            <span>Preparando itens{waitSec >= 2 ? ` · há ${waitSec} s` : '…'}</span>
           </p>
         )}
         {error && (

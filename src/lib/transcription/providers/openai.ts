@@ -43,7 +43,9 @@ export async function transcribeWithOpenAi(job: ProviderJob): Promise<ProviderRe
     } else {
       withTerms(form, job)
       if (model.includes('whisper')) {
+        form.append('temperature', '0')
         form.append('response_format', 'verbose_json')
+        form.append('timestamp_granularities[]', 'segment')
         form.append('timestamp_granularities[]', 'word')
       }
     }

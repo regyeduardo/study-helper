@@ -713,9 +713,15 @@ export async function saveTutorPreferences(prefs: TutorPreferences): Promise<Tut
   return call<TutorPreferences>('PUT', '/v1/languages/preferences', prefs)
 }
 
-export function getTutorSession(code: string, opts: { textId?: string; minutes?: number } = {}): Promise<TutorSession> {
+export function getTutorSession(
+  code: string,
+  opts: { textId?: string; source?: string; area?: string; stage?: string; minutes?: number } = {},
+): Promise<TutorSession> {
   const qs = new URLSearchParams()
   if (opts.textId) qs.set('textId', opts.textId)
+  if (opts.source) qs.set('source', opts.source)
+  if (opts.area) qs.set('area', opts.area)
+  if (opts.stage) qs.set('stage', opts.stage)
   if (opts.minutes) qs.set('minutes', String(opts.minutes))
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
   return call<TutorSession>('GET', `${at(code)}/tutor${suffix}`)
@@ -817,6 +823,7 @@ export function submitCallanAnswer(
   params: {
     itemId: string
     drillIdx: number
+    gear?: 1 | 2
     channel: 'speak' | 'write'
     response?: string
     audio?: Blob
@@ -833,6 +840,7 @@ export function submitCallanAnswer(
         form.append('audio', params.audio!, 'callan.wav')
         form.append('itemId', params.itemId)
         form.append('drillIdx', String(params.drillIdx))
+        if (params.gear) form.append('gear', String(params.gear))
         form.append('channel', 'speak')
         form.append('reactionMs', String(params.reactionMs))
         if (params.usedHelp) form.append('usedHelp', 'true')
@@ -845,6 +853,7 @@ export function submitCallanAnswer(
   return call<CallanAttemptResponse>('POST', path, {
     itemId: params.itemId,
     drillIdx: params.drillIdx,
+    gear: params.gear,
     channel: params.channel,
     response: params.response ?? '',
     reactionMs: params.reactionMs,

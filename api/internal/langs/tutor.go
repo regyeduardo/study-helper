@@ -412,14 +412,31 @@ type TutorSession struct {
 	Lines            []string                  `json:"lines"`
 }
 
-// BuildTutorSession builds a Single-Flow session strictly from the 4 fluency engines (FR-001..FR-008):
+// TutorFocus optionally prioritizes a specific user text, standalone terms, area, or stage inside the Single-Flow Tutor session (FR-005 / T019).
+type TutorFocus struct {
+	TextID string
+	Source string // e.g. "standalone"
+	Area   string // e.g. "gramatica", "lexico"
+	Stage  string // e.g. "vocabulario", "gramatica", "expressoes"
+}
+
+// BuildTutorSession builds a Single-Flow session strictly from the 4 fluency engines (FR-001..FR-008).
+func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes int, now time.Time) (TutorSession, error) {
+	return BuildTutorSessionWithFocus(db, user, code, "", overrideMinutes, TutorFocus{TextID: textID}, now)
+}
+
+// BuildTutorSessionWithFocus builds a Single-Flow session with optional thematic prioritization (textId, standalone, area, stage):
 // - 0% banned closed multiple-choice / word-chip cards;
 // - Hard Prerequisite Teaching Gate (nothing tested before FoundationSeenAt != nil);
 // - Family-level sibling burying (at most 1 drill step per structure family in a session);
 // - 4-hour Critical Cooling floor with #1 top-of-queue return and rotated Callan sentence;
-// - Thematic user text/term priority ahead of proactive A1->C2 Roadmap lessons;
+// - Thematic user text/term/area priority ahead of general/proactive A1->C2 Roadmap lessons;
 // - Multi-turn Live Conversation & Immersion i+1 (45s -> 30s) when taught structures are unlocked.
-func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes int, now time.Time) (TutorSession, error) {
+func BuildTutorSessionWithFocus(db *sql.DB, user, code, _ string, overrideMinutes int, focus TutorFocus, now time.Time) (TutorSession, error) {
+	textID := strings.TrimSpace(focus.TextID)
+	focusSource := strings.ToLower(strings.TrimSpace(focus.Source))
+	focusArea := strings.ToLower(strings.TrimSpace(focus.Area))
+	focusStage := strings.ToLower(strings.TrimSpace(focus.Stage))
 	code = strings.ToLower(strings.TrimSpace(code))
 	l, err := language(db, user, code)
 	if err != nil {
@@ -447,7 +464,7 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 		EstimatedCEFR:    estCEFR,
 		Mode:             "daily",
 		TextID:           textID,
-		Title:            "Tutor de Fluência · " + l.Name,
+		Title:            l.Name,
 		DailyGoalMinutes: goalMin,
 		Preferences:      prefs,
 		Steps:            []TutorStep{},
@@ -474,7 +491,8 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 	sess.StructureStates = allStates
 
 	scopeIDs := allItems.Keys
-	if strings.TrimSpace(textID) != "" {
+	hasFilter := false
+	if textID != "" {
 		tObj, _, err := TextOut(db, user, l.Code, textID)
 		if err != nil {
 			return sess, err
@@ -483,10 +501,42 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 		sess.Title = tObj.Title
 		sess.Lines = tObj.Lines
 		scopeIDs = tObj.Items.Keys
+		hasFilter = true
+	} else if focusSource != "" || focusArea != "" || focusStage != "" {
+		filtered := []string{}
+		for _, id := range allItems.Keys {
+			it := allItems.ByID[id]
+			if focusSource != "" && strings.ToLower(it.Source) != focusSource {
+				continue
+			}
+			if focusArea != "" && strings.ToLower(it.Area) != focusArea {
+				continue
+			}
+			if focusStage != "" && strings.ToLower(StageSlug(it.Stage)) != focusStage {
+				continue
+			}
+			filtered = append(filtered, id)
+		}
+		if len(filtered) > 0 {
+			scopeIDs = filtered
+			hasFilter = true
+		}
 	}
 	scopeSet := map[string]bool{}
+	var markScopeWithDeps func(id string)
+	markScopeWithDeps = func(id string) {
+		if scopeSet[id] {
+			return
+		}
+		if it, ok := allItems.ByID[id]; ok {
+			scopeSet[id] = true
+			for _, dep := range it.Needs {
+				markScopeWithDeps(dep)
+			}
+		}
+	}
 	for _, id := range scopeIDs {
-		scopeSet[id] = true
+		markScopeWithDeps(id)
 	}
 
 	xray, _, err := ComputeTextXRay(db, user, l.Code, scopeIDs, now)
@@ -582,7 +632,7 @@ func BuildTutorSession(db *sql.DB, user, code, textID string, overrideMinutes in
 	strugglingCount := 0
 
 	for _, id := range allItems.Keys {
-		if textID != "" && !scopeSet[id] {
+		if hasFilter && !scopeSet[id] {
 			continue
 		}
 		st, ok := allStates[id]

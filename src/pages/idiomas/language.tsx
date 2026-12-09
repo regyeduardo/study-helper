@@ -54,31 +54,25 @@ function TutorHero({ code, detail }: { code: string; detail: LanguageDetail }) {
   const hasHonestStats = (detail.mastered ?? 0) + (detail.partial ?? 0) + (detail.acquiring ?? 0) + (detail.regressed ?? 0) > 0
 
   return (
-    <section className="lg-tutor-hero" aria-label="Tutor proativo de fluência">
+    <section className="lg-tutor-hero" aria-label="Sessão diária">
       <div className="lg-tutor-hero-main">
         <div className="lg-tutor-hero-head">
-          <span className="lg-tutor-badge">Tutor Proativo</span>
-          <span className="lg-cefr-pill">Nível: {detail.estimatedCefr || 'A1'}</span>
-          {criticalDue > 0 && <span className="lg-due-pill">{criticalDue} em prioridade crítica</span>}
-          <span className="faint">Meta diária: {goalMin} min</span>
+          <span className="lg-cefr-pill">Nível {detail.estimatedCefr || 'A1'}</span>
+          <span className="faint">Meta: {goalMin} min/dia</span>
+          {criticalDue > 0 && <span className="lg-due-pill">{criticalDue} em revisão prioritária</span>}
         </div>
         <h3>
-          {!hasContent
-            ? 'Comece agora pelo currículo A1–C2 guiado pelo Tutor'
-            : tutorDue > 0
-              ? `${tutorDue} ${tutorDue === 1 ? 'estrutura pronta' : 'estruturas prontas'} para praticar agora`
-              : 'Sessão guiada disponível para avançar no Roadmap A1–C2'}
+          {tutorDue > 0
+            ? `${tutorDue} ${tutorDue === 1 ? 'item pronto para praticar' : 'itens prontos para praticar'}`
+            : !hasContent
+              ? 'Currículo A1–C2 disponível'
+              : 'Sessão do dia pronta'}
         </h3>
-        <p className="lg-tutor-hero-desc">
-          {!hasContent
-            ? 'Mesmo sem enviar textos, o Tutor ensina cada conceito antes de cobrar e conduz você pelos 4 pilares de fluência (Ensino + Callan, Ouvido Real, Conversa Viva e Imersão).'
-            : 'Ensina antes de cobrar, treina reflexo falado e auditivo sem múltipla escolha e prioriza os textos e tópicos que você adicionar.'}
-        </p>
 
         {hasHonestStats && (
-          <div className="lg-mastery-strip" aria-label="Domínio real das estruturas">
+          <div className="lg-mastery-strip" aria-label="Domínio das estruturas">
             <span className="lg-m-chip mastered">
-              <b>{detail.mastered ?? 0}</b> dominados (Escrita + Fala)
+              <b>{detail.mastered ?? 0}</b> dominados
             </span>
             <span className="lg-m-chip partial">
               <b>{detail.partial ?? 0}</b> parciais
@@ -88,7 +82,7 @@ function TutorHero({ code, detail }: { code: string; detail: LanguageDetail }) {
             </span>
             {(detail.regressed ?? 0) > 0 && (
               <span className="lg-m-chip regressed">
-                <b>{detail.regressed}</b> precisam reforço
+                <b>{detail.regressed}</b> reforço
               </span>
             )}
           </div>
@@ -103,51 +97,6 @@ function TutorHero({ code, detail }: { code: string; detail: LanguageDetail }) {
         <button type="button" className="btn quiet lg-roadmap-link" onClick={() => ui.open({ kind: 'settings', tab: 'languages' })}>
           Meta e Roadmap A1–C2
         </button>
-      </div>
-    </section>
-  )
-}
-
-function StagesStrip({ code, detail }: { code: string; detail: LanguageDetail }) {
-  const navigate = useNavigate()
-  const stages = detail.stages?.filter(s => s.total > 0) ?? []
-  if (!stages.length) return null
-  return (
-    <section className="blk lg-stages" aria-labelledby="lg-stages-h">
-      <div className="lg-sec-head">
-        <h3 className="blk-h" id="lg-stages-h">
-          Etapas de estudo <span>1 a 3 · entram na revisão</span>
-        </h3>
-        {detail.due > 0 && (
-          <button className="btn quiet lg-quick-review" onClick={() => navigate(paths.languageReview(code))}>
-            <Icon name="play" />
-            Revisar cards ({detail.due})
-          </button>
-        )}
-      </div>
-      <div className="lg-stage-grid">
-        {stages.map(s => {
-          const pct = s.total > 0 ? Math.round((s.seen * 100) / s.total) : 0
-          return (
-            <Link key={s.slug} to={`${paths.languageReview(code)}?stage=${s.slug}`} className="lg-stage-card">
-              <div className="lg-stage-card-top">
-                <b>{s.label}</b>
-                {s.due > 0 ? <span className="lg-due-pill">{s.due} para revisar</span> : <span className="lg-ok-pill">Em dia</span>}
-              </div>
-              <div className="lg-stage-card-meta">
-                <span>
-                  {s.seen} de {s.total} vistos ({pct}%)
-                </span>
-                <span>{s.fixed} fixados</span>
-              </div>
-              <span className="lg-bar" aria-hidden="true">
-                <i className="fixed" style={{ flexGrow: s.fixed }} />
-                <i className="learning" style={{ flexGrow: Math.max(0, s.seen - s.fixed) }} />
-                <i className="unseen" style={{ flexGrow: Math.max(0, s.total - s.seen) }} />
-              </span>
-            </Link>
-          )
-        })}
       </div>
     </section>
   )
@@ -211,8 +160,8 @@ function StandaloneSection({ code, terms, onAdd, onChanged }: { code: string; te
   const remove = (term: StandaloneTerm) =>
     ui.open({
       kind: 'confirm',
-      title: 'Remover da lista de termos e tópicos?',
-      text: `“${term.term}” sai da sua lista. O histórico de revisões e o catálogo compartilhado são preservados.`,
+      title: 'Remover item?',
+      text: `“${term.term}” sai da sua lista. Seu histórico de estudo é mantido.`,
       ok: 'Remover',
       danger: true,
       onConfirm: async () => {
@@ -244,7 +193,7 @@ function StandaloneSection({ code, terms, onAdd, onChanged }: { code: string; te
           </button>
         </div>
       </div>
-      {terms.length > 0 ? (
+      {terms.length > 0 && (
         <ul className="lg-terms-list">
           {terms.map(term => (
             <li key={term.id} className="lg-term-row">
@@ -266,10 +215,6 @@ function StandaloneSection({ code, terms, onAdd, onChanged }: { code: string; te
             </li>
           ))}
         </ul>
-      ) : (
-        <p className="lg-terms-empty">
-          Estude palavras, phrasal verbs, expressões ou tópicos de gramática (ex.: “Present Perfect vs Past Simple”) sem precisar colar um texto inteiro.
-        </p>
       )}
     </section>
   )
@@ -357,7 +302,6 @@ function TextLine({ code, text, onChanged }: { code: string; text: TextRow; onCh
 
 export default function LanguagePage() {
   const { code = '' } = useParams()
-  const navigate = useNavigate()
   const ui = useUiStore()
   const { place, ready } = useLangsPlace()
   const { details, error, open, follow } = useLangsStore()
@@ -373,17 +317,15 @@ export default function LanguagePage() {
 
   const handleTermsAdded = (res: AddTermsResult) => {
     setAddingTerms(false)
-    const parts: string[] = []
-    if (res.reused > 0) parts.push(`${res.reused} ${res.reused === 1 ? 'reaproveitado do catálogo' : 'reaproveitados do catálogo'}`)
-    if (res.generated > 0) parts.push(`${res.generated} ${res.generated === 1 ? 'gerado' : 'gerados'}`)
-    ui.toast(parts.length ? `Adicionados: ${parts.join(', ')}.` : 'Itens adicionados.')
+    const total = (res.reused ?? 0) + (res.generated ?? 0)
+    ui.toast(total === 1 ? '1 item adicionado.' : total > 1 ? `${total} itens adicionados.` : 'Itens adicionados.')
     void open(code)
   }
 
   return (
     <ReaderShell>
       <div className="libwrap">
-        <div className="libhead">
+        <div className="libhead lg-libhead">
           <Link className="ibtn" to={paths.languages} aria-label="Voltar a Idiomas" title="Idiomas">
             <Icon name="back" />
           </Link>
@@ -403,7 +345,7 @@ export default function LanguagePage() {
         </div>
         {!detail ? (
           error ? (
-            <p className="lg-error" role="alert">
+            <p className="lg-error lg-page-msg" role="alert">
               {error === 'not_found'
                 ? 'Este idioma não está na sua lista.'
                 : error === 'app_disabled'
@@ -411,13 +353,11 @@ export default function LanguagePage() {
                   : 'Não deu para abrir agora. Tente de novo.'}
             </p>
           ) : (
-            <p className="faint">Abrindo…</p>
+            <p className="faint lg-page-msg">Abrindo…</p>
           )
         ) : (
           <div className="libbody lg-page">
             <TutorHero code={code} detail={detail} />
-
-            <StagesStrip code={code} detail={detail} />
 
             <section className="blk" aria-labelledby="lg-texts-h">
               <h3 className="blk-h" id="lg-texts-h">
@@ -431,7 +371,7 @@ export default function LanguagePage() {
                 </ul>
               ) : (
                 <div className="lg-empty small">
-                  <p>Mande um texto que você quer entender: uma música, um artigo, um diálogo. Ele já calibra seu nível automaticamente e cria o estudo em 5 etapas (Fundação, Vocabulário, Gramática, Expressões e Contexto).</p>
+                  <p>Adicione uma música, artigo ou diálogo para estudar.</p>
                   <button className="btn primary" onClick={() => setWriting(true)}>
                     <Icon name="plus" />
                     Novo texto
@@ -471,14 +411,14 @@ function ago(ms: number): string {
   return `${minutes} min`
 }
 
-/** Constitution IV: what is happening, how far it is, around when it ends and that it did not stall (or that it is taking long). */
+/** Constitution IV: 1 concise line preserving all 4 required signals (action, real fraction, ETA/start clock, and movement/stall proof). */
 export function generationLines(generation: TextRow['generation'], now: number): string[] {
-  if (!generation) return ['Na fila: começa quando o texto anterior terminar.']
+  if (!generation) return ['Na fila · inicia após o texto anterior']
   const { done, total, startedAt, lastAt, endsAt } = generation
-  const since = now - Date.parse(lastAt ?? startedAt)
-  const head = `Gerando os cards: ${done} de ${total} ${total === 1 ? 'parte pronta' : 'partes prontas'}`
-  const lines = [endsAt ? `${head} · termina por volta de ${clock(endsAt)}` : `${head} · começou às ${clock(startedAt)}`]
-  if (since > 8 * 60_000) lines.push(`A IA está demorando nesta parte (há ${ago(since)}); o app continua tentando.`)
-  else lines.push(lastAt ? `Andando: a última parte saiu há ${ago(since)}.` : `Andando: a primeira parte está sendo feita há ${ago(since)}.`)
-  return lines
+  const since = Math.max(0, now - Date.parse(lastAt ?? startedAt))
+  const timePart = endsAt ? `~${clock(endsAt)}` : `desde ${clock(startedAt)}`
+  if (since > 8 * 60_000) {
+    return [`Preparando ${done}/${total} · ${timePart} · há ${ago(since)} (continua tentando)`]
+  }
+  return [`Preparando ${done}/${total} · ${timePart} · há ${ago(since)}`]
 }

@@ -79,7 +79,7 @@ export function listenerInstruction(language: string, terms = ''): string {
     .map(term => term.trim())
     .filter(Boolean)
   const known = list.length ? ` Se forem ditos, escreva estes termos assim: ${list.join(', ')}.` : ''
-  return `Transcreva exatamente o que é dito neste áudio, ${spoken}, palavra por palavra, do começo ao fim, sem resumir, sem traduzir, sem nomes de quem fala e sem comentários. Responda só com o texto falado.${known}`
+  return `Transcreva exatamente o que é dito neste áudio, ${spoken}, palavra por palavra, do começo ao fim, sem resumir, sem traduzir, sem nomes de quem fala e sem comentários. Se houver apenas silêncio, respiração ou ruído ambiente sem fala humana inteligível, devolva vazio sem inventar palavras. Responda só com o texto falado.${known}`
 }
 
 export function partStart(job: ProviderJob, index: number): number {

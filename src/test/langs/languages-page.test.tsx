@@ -149,7 +149,7 @@ describe('Página do idioma', () => {
     expect(screen.getByText('você já sabe 78%')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Continuar/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Começar/ })).toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent('Na fila: começa quando o texto anterior terminar.')
+    expect(screen.getByRole('status')).toHaveTextContent('Na fila · inicia após o texto anterior')
     expect(screen.getByText(/Não deu para gerar: A IA não respondeu agora/)).toBeInTheDocument()
   })
 
@@ -219,22 +219,32 @@ describe('Página do idioma', () => {
 // Constituição IV (24/11): o texto gerando diz o que está acontecendo, quanto já foi, quando termina e que não travou.
 import { generationLines } from '@/pages/idiomas/language'
 
-describe('texto gerando: o andamento', () => {
+describe('texto gerando: o andamento (1 linha enxuta com os 4 sinais da Constituição IV)', () => {
   const at = (minutes: number) => new Date(Date.UTC(2026, 10, 24, 4, minutes)).toISOString()
   const hhmm = (minutes: number) => new Date(Date.UTC(2026, 10, 24, 4, minutes)).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
   it('na fila, antes de começar', () => {
-    expect(generationLines(undefined, Date.parse(at(0)))).toEqual(['Na fila: começa quando o texto anterior terminar.'])
+    expect(generationLines(undefined, Date.parse(at(0)))).toEqual(['Na fila · inicia após o texto anterior'])
   })
-  it('a primeira parte em andamento: quando começou e há quanto tempo', () => {
-    expect(generationLines({ done: 0, total: 6, startedAt: at(28) }, Date.parse(at(30)))).toEqual([`Gerando os cards: 0 de 6 partes prontas · começou às ${hhmm(28)}`, 'Andando: a primeira parte está sendo feita há 2 min.'])
+  it('a primeira parte em andamento: o que ocorre, fração, início e movimento sem 2ª linha verbosa', () => {
+    const lines = generationLines({ done: 0, total: 6, startedAt: at(28) }, Date.parse(at(30)))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('0/6')
+    expect(lines[0]).toContain(hhmm(28))
+    expect(lines[0]).toContain('há 2 min')
+    expect(lines[0]).not.toMatch(/Gerando os cards|Andando:/i)
   })
-  it('partes prontas: quantas, por volta de quando termina e quando saiu a última', () => {
-    expect(generationLines({ done: 5, total: 6, startedAt: at(28), lastAt: at(41), endsAt: at(45) }, Date.parse(at(41)) + 40_000)).toEqual([
-      `Gerando os cards: 5 de 6 partes prontas · termina por volta de ${hhmm(45)}`,
-      'Andando: a última parte saiu há 40 s.',
-    ])
+  it('partes prontas: 1 linha única com ação, fração X/Y, previsão ~HH:MM e há quanto tempo andou', () => {
+    const lines = generationLines({ done: 5, total: 6, startedAt: at(28), lastAt: at(41), endsAt: at(45) }, Date.parse(at(41)) + 40_000)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('5/6')
+    expect(lines[0]).toContain(`~${hhmm(45)}`)
+    expect(lines[0]).toContain('há 40 s')
+    expect(lines[0]).not.toMatch(/Gerando os cards|Andando:/i)
   })
-  it('parte demorando mais de 8 minutos: diz que está demorando e que continua tentando', () => {
-    expect(generationLines({ done: 2, total: 6, startedAt: at(0), lastAt: at(10), endsAt: at(30) }, Date.parse(at(20)))[1]).toBe('A IA está demorando nesta parte (há 10 min); o app continua tentando.')
+  it('parte demorando mais de 8 minutos: avisa atraso e que continua tentando em 1 linha clara', () => {
+    const lines = generationLines({ done: 2, total: 6, startedAt: at(0), lastAt: at(10), endsAt: at(30) }, Date.parse(at(20)))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('2/6')
+    expect(lines[0]).toMatch(/há 10 min.*continua tentando/i)
   })
 })

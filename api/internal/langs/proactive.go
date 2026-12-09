@@ -209,8 +209,13 @@ func persistProactiveItems(db *sql.DB, user, code, nodeID string, items Items, e
 
 // BuildProactiveTutorSession ensures proactive A1->C2 Roadmap material exists when needed, then builds the Tutor session.
 func (g *Generator) BuildProactiveTutorSession(ctx context.Context, user, code, textID string, overrideMinutes int, now time.Time) (TutorSession, error) {
-	if strings.TrimSpace(textID) == "" && g != nil {
+	return g.BuildProactiveTutorSessionWithFocus(ctx, user, code, TutorFocus{TextID: textID}, overrideMinutes, now)
+}
+
+// BuildProactiveTutorSessionWithFocus ensures proactive Roadmap material exists when unscoped, then builds a focused Single-Flow session.
+func (g *Generator) BuildProactiveTutorSessionWithFocus(ctx context.Context, user, code string, focus TutorFocus, overrideMinutes int, now time.Time) (TutorSession, error) {
+	if strings.TrimSpace(focus.TextID) == "" && strings.TrimSpace(focus.Source) == "" && g != nil {
 		_, _ = g.EnsureProactiveCurriculum(ctx, user, code, now)
 	}
-	return BuildTutorSession(g.DB, user, code, textID, overrideMinutes, now)
+	return BuildTutorSessionWithFocus(g.DB, user, code, "", overrideMinutes, focus, now)
 }

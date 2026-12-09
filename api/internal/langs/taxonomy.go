@@ -243,12 +243,30 @@ func NormalizeItemTaxonomy(it Item) Item {
 	return it
 }
 
-// EnsureItemMold guarantees every item carries a class-appropriate ItemMold for Stage 0 and LearnCard.
+func paradigmMatchesVerbLabel(base, label string) bool {
+	b := Clean(base)
+	l := Clean(label)
+	if b == "" || l == "" {
+		return true
+	}
+	for _, tok := range strings.Fields(l) {
+		if tok == b || strings.HasPrefix(tok, b) || strings.HasPrefix(b, tok) {
+			return true
+		}
+	}
+	return strings.Contains(l, b)
+}
+
+// EnsureItemMold guarantees every item carries a class-appropriate ItemMold for Stage 0 and LearnCard,
+// stripping any intruding VerbParadigm from non-verb structures (e.g. "work" paradigm inside "used to + base verb").
 func EnsureItemMold(it Item) *ItemMold {
 	m := &ItemMold{}
 	if it.Mold != nil {
 		copied := *it.Mold
 		m = &copied
+	}
+	if it.Axis != AxisVerb || (m.Paradigm != nil && !paradigmMatchesVerbLabel(m.Paradigm.Base, it.Label)) {
+		m.Paradigm = nil
 	}
 	if m.ClassLabel == "" {
 		m.ClassLabel = AxisLabel(it.Axis)

@@ -151,13 +151,13 @@ export function LanguageSettingsTab() {
           />
         </div>
         <span id="lg-goal-help" className="faint" style={{ fontSize: 12 }}>
-          De 5 a 120 minutos. O botão “Estudar agora” monta sua fila para caber nesta meta e encerra com resumo honesto ao concluir.
+          5 a 120 minutos por dia.
         </span>
       </div>
 
-      {/* Stage 0 Fundação Pace (FR-001) */}
+      {/* Audio Pace */}
       <div className="field">
-        <span className="lab">Ritmo da Etapa 0 (Fundação)</span>
+        <span className="lab">Ritmo de áudio</span>
         <div className="opts" role="radiogroup" aria-label="Ritmo da Fundação">
           <button
             type="button"
@@ -169,8 +169,8 @@ export function LanguageSettingsTab() {
           >
             <span className="radio" />
             <span>
-              <b>No meu ritmo (padrão)</b>
-              <span>Áudio claro em velocidade natural para absorver a estrutura com calma.</span>
+              <b>Velocidade natural</b>
+              <span>Ritmo padrão de conversação.</span>
             </span>
           </button>
           <button
@@ -184,13 +184,13 @@ export function LanguageSettingsTab() {
             <span className="radio" />
             <span>
               <b>Ritmo rápido Callan (2×)</b>
-              <span>Fala duas vezes seguidas a 1,2× para treinar reflexo auditivo sem traduzir mentalmente.</span>
+              <span>Duas vezes seguidas a 1,2×.</span>
             </span>
           </button>
         </div>
       </div>
 
-      {/* Stage 0 Fundação Mode (FR-001) */}
+      {/* Practice Mode */}
       <div className="field">
         <span className="lab">Modo de prática</span>
         <div className="opts" role="radiogroup" aria-label="Modo da Fundação">
@@ -204,8 +204,8 @@ export function LanguageSettingsTab() {
           >
             <span className="radio" />
             <span>
-              <b>Voz + teclado livre (sem múltipla escolha)</b>
-              <span>Permite falar com um toque ou digitar a frase completa do zero quando estiver em ambiente silencioso.</span>
+              <b>Voz + teclado livre</b>
+              <span>Falar ou digitar frase completa.</span>
             </span>
           </button>
           <button
@@ -218,8 +218,8 @@ export function LanguageSettingsTab() {
           >
             <span className="radio" />
             <span>
-              <b>Somente oral (foco total em fala)</b>
-              <span>Abre cada passo já pronto para resposta falada, estilo Callan direto.</span>
+              <b>Somente oral</b>
+              <span>Prioriza resposta falada.</span>
             </span>
           </button>
         </div>
@@ -227,7 +227,7 @@ export function LanguageSettingsTab() {
 
       {/* Hands-Free VAD Mode (Spec 014 FR-009) */}
       <div className="field">
-        <span className="lab">Microfone inteligente</span>
+        <span className="lab">Microfone</span>
         <button
           type="button"
           className="opt"
@@ -238,8 +238,8 @@ export function LanguageSettingsTab() {
         >
           <span className="radio" />
           <span>
-            <b>Modo Mãos-livres (abertura automática)</b>
-            <span>Abre o microfone pré-aquecido logo após a fala do Tutor e encerra sozinho ao detectar silêncio.</span>
+            <b>Modo Mãos-livres</b>
+            <span>Abre após a fala do Tutor e envia ao silenciar.</span>
           </span>
         </button>
       </div>
@@ -260,10 +260,10 @@ export function LanguageSettingsTab() {
         <div className="lg-roadmap-head">
           <div>
             <span className="lab" id="lg-roadmap-h">
-              Roadmap A1–C2 (acompanhamento do Tutor)
+              Roadmap A1–C2
             </span>
             <p className="faint" style={{ margin: '2px 0 0', fontSize: 12 }}>
-              Somente leitura: o Tutor calibra seu nível desde o 1º texto, escolhe sua ordem de estudo e registra progressões e regressões automaticamente.
+              Somente leitura · calibrado pelo seu desempenho real.
             </p>
           </div>
           {languages.length > 0 && (
@@ -321,7 +321,7 @@ export function LanguageSettingsTab() {
 
             {roadmap.recentRegressions.length > 0 && (
               <div className="lg-roadmap-alert bad" role="status">
-                <b>Regressões detectadas (o Tutor já agendou reforço leve):</b>
+                <b>Regressões detectadas:</b>
                 <ul>
                   {roadmap.recentRegressions.map(ev => (
                     <li key={`${ev.nodeId}-${ev.at}`}>
@@ -334,7 +334,7 @@ export function LanguageSettingsTab() {
 
             {roadmap.recentProgressions.length > 0 && (
               <div className="lg-roadmap-alert ok" role="status">
-                <b>Progressões recentes comprovadas em contexto real:</b>
+                <b>Progressões recentes:</b>
                 <ul>
                   {roadmap.recentProgressions.map(ev => (
                     <li key={`${ev.nodeId}-${ev.at}`}>

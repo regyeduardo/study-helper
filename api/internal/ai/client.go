@@ -275,6 +275,10 @@ func (c *Client) Transcribe(ctx context.Context, model Model, audio []byte, lang
 	var form bytes.Buffer
 	writer := multipart.NewWriter(&form)
 	_ = writer.WriteField("model", model.ID)
+	_ = writer.WriteField("temperature", "0")
+	if strings.Contains(strings.ToLower(model.ID), "whisper") {
+		_ = writer.WriteField("response_format", "verbose_json")
+	}
 	if lang != "" {
 		_ = writer.WriteField("language", lang)
 	}
@@ -286,12 +290,81 @@ func (c *Client) Transcribe(ctx context.Context, model Model, audio []byte, lang
 		return "", err
 	}
 	var answer struct {
-		Text string `json:"text"`
+		Text     string `json:"text"`
+		Segments []struct {
+			Text             string  `json:"text"`
+			NoSpeechProb     float64 `json:"no_speech_prob"`
+			AvgLogprob       float64 `json:"avg_logprob"`
+			CompressionRatio float64 `json:"compression_ratio"`
+		} `json:"segments"`
 	}
 	if json.Unmarshal(out, &answer) != nil {
 		return "", ErrProviderDown
 	}
-	return answer.Text, nil
+	if len(answer.Segments) > 0 {
+		var kept []string
+		for _, seg := range answer.Segments {
+			if IsHallucinatedWhisperSegment(seg.Text, seg.NoSpeechProb, seg.AvgLogprob, seg.CompressionRatio) {
+				continue
+			}
+			if trimmed := strings.TrimSpace(seg.Text); trimmed != "" {
+				kept = append(kept, trimmed)
+			}
+		}
+		return CleanWhisperHallucination(strings.Join(kept, " ")), nil
+	}
+	return CleanWhisperHallucination(answer.Text), nil
+}
+
+var whisperHallucinationPhrases = []string{
+	"thank you for watching",
+	"thanks for watching",
+	"thank you very much for watching",
+	"please subscribe",
+	"like and subscribe",
+	"don't forget to subscribe",
+	"subtitles by",
+	"captions by",
+	"amara.org",
+	"legendas pela comunidade",
+	"inscreva-se no canal",
+	"obrigado por assistir",
+	"curta e compartilhe",
+}
+
+// CleanWhisperHallucination returns "" when an entire utterance is a classic Whisper silence/subtitle artifact.
+func CleanWhisperHallucination(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	norm := strings.ToLower(strings.Trim(trimmed, " .,!?;:\"'()[]-—…♪"))
+	for _, phrase := range whisperHallucinationPhrases {
+		if norm == phrase || strings.Contains(norm, "amara.org") || strings.HasPrefix(norm, "legendas pela comunidade") || strings.HasPrefix(norm, "subtitles by") {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+// IsHallucinatedWhisperSegment detects Whisper decoder hallucinations on silence or background noise.
+func IsHallucinatedWhisperSegment(text string, noSpeechProb, avgLogprob, compressionRatio float64) bool {
+	if CleanWhisperHallucination(text) == "" {
+		return true
+	}
+	if compressionRatio > 2.40 {
+		return true
+	}
+	if avgLogprob != 0 && avgLogprob < -1.10 {
+		return true
+	}
+	if noSpeechProb > 0.60 && avgLogprob < -0.80 {
+		return true
+	}
+	if noSpeechProb > 0.88 && avgLogprob <= -0.45 {
+		return true
+	}
+	return false
 }
 
 // ListenAudio sends a WAV recording + prompt to an audio-capable chat model (e.g. Gemini on OpenRouter)

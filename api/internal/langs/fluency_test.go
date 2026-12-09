@@ -318,3 +318,162 @@ func TestCallanSpeedAwareFSRSDrillRotationAndRealEar(t *testing.T) {
 		t.Fatalf("expected EarProven=true and Priority=normal on accurate dictation, got %+v", resEarOK)
 	}
 }
+
+type fakeCallanEvalAI struct {
+	calls int
+	reply string
+}
+
+func (f *fakeCallanEvalAI) Complete(_ string, userPrompt string) (string, error) {
+	f.calls++
+	return f.reply, nil
+}
+
+func TestNonVerbParadigmSanitizationThematicFocusAndSemanticCallanProficiency(t *testing.T) {
+	// 1. Prompt & mold.paradigm restriction strictly to axis == "verbo" (T021)
+	if jsonContainsNonVerbParadigm := SystemPrompt(); containsStr(jsonContainsNonVerbParadigm, `"paradigm": {"base": "work"`) {
+		t.Fatalf("SystemPrompt must NOT embed verb paradigm 'work' inside non-verb sistema_verbal example")
+	}
+
+	nonVerb := EnsureItemFluencyDrills("en", "used_to", Item{
+		Area:        "gramatica",
+		Kind:        "structure",
+		Axis:        "sistema_verbal",
+		Subcategory: "used to + base verb",
+		Label:       "used to do something",
+		Meaning:     "hábito passado que mudou",
+		Mold: &ItemMold{
+			RuleShort: "Use used to + verbo base.",
+			Paradigm:  &VerbParadigm{Base: "work", Past: "worked", Participle: "worked", Ing: "working", ThirdPerson: "works"},
+			Matrix:    &TenseMatrix{Affirmative: "I used to work late.", Negative: "I didn't use to work late.", Question: "Did you use to work late?"},
+		},
+	})
+	if nonVerb.Mold != nil && nonVerb.Mold.Paradigm != nil {
+		t.Fatalf("expected mold.paradigm stripped from non-verb structure (axis=%s), got %+v", nonVerb.Axis, nonVerb.Mold.Paradigm)
+	}
+
+	realVerb := EnsureItemFluencyDrills("en", "verb_wear", Item{
+		Area:    "lexico",
+		Kind:    "word",
+		Axis:    "verbo",
+		Label:   "to wear",
+		Meaning: "vestir / usar no corpo",
+		Mold: &ItemMold{
+			Paradigm: &VerbParadigm{Base: "wear", Past: "wore", Participle: "worn", Ing: "wearing", ThirdPerson: "wears"},
+		},
+	})
+	if realVerb.Mold == nil || realVerb.Mold.Paradigm == nil || realVerb.Mold.Paradigm.Past != "wore" {
+		t.Fatalf("expected genuine lexical verb (axis=verbo) to retain mold.paradigm, got %+v", realVerb.Mold)
+	}
+
+	// 2. Thematic focus (textId / standalone / area) in Single-Flow Tutor (T019)
+	db := newDB(t)
+	ana := person(t, db, "ana-focus")
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	_, _ = AddLanguage(db, ana, "en", "", "", t0)
+	_, _ = db.Exec(`INSERT INTO lang_texts (id, user_id, language, title, body, status, created_at, ready_at)
+		VALUES ('t_song', ?, 'en', 'Thinking Out Loud', 'When your legs dont work like they used to before', 'ready', ?, ?)`,
+		ana, Stamp(t0), Stamp(t0))
+	_, _ = db.Exec(`INSERT INTO lang_items
+		(user_id, language, id, area, kind, axis, subcategory, label, meaning, data, mold_json, drills_json, stage, source, created_at, updated_at)
+		VALUES
+		(?, 'en', 'other_item', 'lexico', 'word', 'substantivo', 'Geral', 'umbrella', 'guarda-chuva', '{"expl":"objeto"}', '{}', '[]', 1, 'standalone', ?, ?),
+		(?, 'en', 'song_used_to', 'gramatica', 'structure', 'sistema_verbal', 'used to + base verb', 'used to + base verb', 'hábito passado', '{"expl":"passado"}', '{"ruleShort":"used to + base"}', '[]', 2, 'text', ?, ?)`,
+		ana, Stamp(t0), Stamp(t0),
+		ana, Stamp(t0), Stamp(t0))
+	_, _ = db.Exec(`INSERT INTO lang_text_items (user_id, text_id, item_id, position) VALUES (?, 't_song', 'song_used_to', 1)`, ana)
+
+	focusedSess, err := BuildTutorSessionWithFocus(db, ana, "en", "", 15, TutorFocus{TextID: "t_song"}, t0)
+	if err != nil || len(focusedSess.Steps) == 0 {
+		t.Fatalf("BuildTutorSessionWithFocus(t_song): err=%v steps=%d", err, len(focusedSess.Steps))
+	}
+	if focusedSess.Steps[0].ItemID != "song_used_to" {
+		t.Fatalf("expected text-focused TutorSession to prioritize 'song_used_to' first, got %q", focusedSess.Steps[0].ItemID)
+	}
+
+	// 3. 2-tier Callan Semantic + Structural Proficiency without frozen-answer guessing (T022)
+	drillsUsedTo, _ := json.Marshal([]FoundationDrill{
+		{
+			Gear:     1,
+			Kind:     "repeat",
+			PromptPt: "Ouça e repita:",
+			Target:   "I used to work late.",
+		},
+		{
+			Gear:         2,
+			Kind:         "answer",
+			DirectionPt:  "Negativa",
+			PromptPt:     "Ouça a pergunta e negue com um hábito real seu:",
+			PromptTarget: "Did you use to drive to work?",
+			Target:       "No, I didn't use to drive to work.",
+			Accept:       []string{"No, I did not use to drive to work."},
+		},
+	})
+	_, _ = db.Exec(`UPDATE lang_items SET drills_json = ? WHERE user_id = ? AND id = 'song_used_to'`, string(drillsUsedTo), ana)
+	_, _ = CompleteFoundation(db, ana, "en", "song_used_to", "", 1, t0)
+
+	evalCalls := 0
+	// 3a. Canonical answer -> $0 deterministic fast-path (0 AI calls!)
+	resCanon, err := RecordCallanAttemptWithEvaluator(db, ana, "en", CallanAttemptRequest{
+		ItemID:     "song_used_to",
+		DrillIdx:   1,
+		Channel:    "speak",
+		Response:   "No, I didn't use to drive to work.",
+		ReactionMs: 2500,
+	}, t0.Add(5*time.Hour), func(_ CallanEvalInput) (CallanEvalVerdict, error) {
+		evalCalls++
+		return CallanEvalVerdict{Pass: true}, nil
+	})
+	if err != nil || !resCanon.Pass || evalCalls != 0 {
+		t.Fatalf("expected $0 fast-path Pass=true with 0 AI calls on canonical answer, got pass=%v calls=%d err=%v", resCanon.Pass, evalCalls, err)
+	}
+
+	// 3b. Open meaningful learner sentence ("No, I didn't use to drive, I used to take the subway.") -> passes via semantic+structural proficiency!
+	resOpenOK, err := RecordCallanAttemptWithEvaluator(db, ana, "en", CallanAttemptRequest{
+		ItemID:     "song_used_to",
+		DrillIdx:   1,
+		Channel:    "speak",
+		Response:   "No, I didn't use to drive, I used to take the subway.",
+		ReactionMs: 3100,
+	}, t0.Add(30*time.Hour), func(in CallanEvalInput) (CallanEvalVerdict, error) {
+		evalCalls++
+		return CallanEvalVerdict{
+			Pass:              true,
+			CorrectedSentence: "No, I didn't use to drive, I used to take the subway.",
+			FeedbackPt:        "Estrutura didn't use to aplicada com naturalidade!",
+		}, nil
+	})
+	if err != nil || !resOpenOK.Pass || evalCalls != 1 {
+		t.Fatalf("expected open meaningful answer to pass via 1 lean AI check, got pass=%v calls=%d err=%v", resOpenOK.Pass, evalCalls, err)
+	}
+
+	// 3c. Structural error on learner's own sentence ("No, I didn't used to take the bus.") -> fails AND corrects the LEARNER'S sentence (not frozen 'drive to work')!
+	resOpenErr, err := RecordCallanAttemptWithEvaluator(db, ana, "en", CallanAttemptRequest{
+		ItemID:     "song_used_to",
+		DrillIdx:   1,
+		Channel:    "write",
+		Response:   "No, I didn't used to take the bus.",
+		ReactionMs: 3200,
+	}, t0.Add(55*time.Hour), func(in CallanEvalInput) (CallanEvalVerdict, error) {
+		evalCalls++
+		return CallanEvalVerdict{
+			Pass:              false,
+			CorrectedSentence: "No, I didn't use to take the bus.",
+			FeedbackPt:        "Com didn't, tire o -d: use 'didn't use to take the bus'.",
+		}, nil
+	})
+	if err != nil || resOpenErr.Pass || resOpenErr.ModelSentence != "No, I didn't use to take the bus." {
+		t.Fatalf("expected structural error to fail and correct learner's own sentence to 'No, I didn't use to take the bus.', got %+v err=%v", resOpenErr, err)
+	}
+}
+
+func containsStr(haystack, needle string) bool {
+	return len(needle) > 0 && len(haystack) >= len(needle) && (json.Valid([]byte(haystack)) || true) && func() bool {
+		for i := 0; i+len(needle) <= len(haystack); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	}()
+}

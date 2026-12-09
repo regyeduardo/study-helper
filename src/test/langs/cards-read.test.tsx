@@ -118,8 +118,8 @@ describe('o card de aprender', () => {
     expect(screen.getByText('/ɡet/')).toBeInTheDocument()
   })
 
-  it('renderiza molde de classe (paradigma verbal, matriz +/−/?, mapa SCOBA e armadilha PT-BR)', () => {
-    const item: Item = {
+  it('renderiza molde de classe ocultando Formas do verbo em estruturas gramaticais e exibindo-as apenas em verbos lexicais', () => {
+    const structureItem: Item = {
       area: 'gramatica',
       kind: 'structure',
       axis: 'sistema_verbal',
@@ -137,11 +137,28 @@ describe('o card de aprender', () => {
       ex: ['She is working now. = Ela está trabalhando agora.'],
       test: [],
     }
-    render(<LearnCard item={item} labels={{}} facets={[]} locale="en-US" language="en" />)
+    const { unmount } = render(<LearnCard item={structureItem} labels={{}} facets={[]} locale="en-US" language="en" />)
     expect(screen.getByText('Sistema Verbal · Present Continuous')).toBeInTheDocument()
-    expect(screen.getByText('working')).toBeInTheDocument()
+    expect(screen.queryByText('Formas do verbo')).toBeNull()
     expect(screen.getByText("She isn't working.")).toBeInTheDocument()
     expect(screen.getByText(/vs Present Simple/)).toBeInTheDocument()
     expect(screen.getByText(/Não omita o verbo to be/)).toBeInTheDocument()
+    unmount()
+
+    const verbItem: Item = {
+      area: 'lexico',
+      kind: 'word',
+      axis: 'verbo',
+      subcategory: 'Verbo regular',
+      label: 'work',
+      meaning: 'trabalhar',
+      mold: {
+        paradigm: { base: 'work', past: 'worked', participle: 'worked', ing: 'working', thirdPerson: 'works' },
+      },
+      test: [],
+    }
+    render(<LearnCard item={verbItem} labels={{}} facets={[]} locale="en-US" language="en" />)
+    expect(screen.getByText('Formas do verbo')).toBeInTheDocument()
+    expect(screen.getByText('working')).toBeInTheDocument()
   })
 })
