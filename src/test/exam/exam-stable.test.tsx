@@ -45,6 +45,16 @@ const readAgain = (id: string) =>
     }),
   )
 
+/**
+ * The sync after a change to the note (the attempt saved on "Entregar prova" is one): the changed note leaves memory, the exam is left
+ * without questions for a moment, and the panel beside the note reads it again (11/12, "Resolveu não. Está a mesma bosta").
+ */
+const syncedAgain = async (id: string) => {
+  const { folders, files, index } = useLibraryStore.getState()
+  act(() => useLibraryStore.getState().applySnapshot({ folders, files, index }, [id]))
+  await act(async () => void (await useLibraryStore.getState().openFile(id)))
+}
+
 beforeEach(() => {
   localStorage.clear()
   studyLibrary()
@@ -94,5 +104,27 @@ describe('Prova: um sorteio por prova', () => {
     const byStatement = new Map(QUESTIONS.map(item => [item.storedId, item.enunciado]))
     const given = new Map(attempt.answers.map(answer => [byStatement.get(answer.questionId), answer.answer]))
     expect(order.map(text => given.get(text!.replace(/^\d+/, '').trim()))).toEqual(['A', 'A', 'A', 'A', 'B', 'B'])
+  })
+
+  it('a sincronização que tira a nota da memória e a lê de novo não sorteia outra prova, nem no meio nem depois de entregar', async () => {
+    const id = await studyNote()
+    await useLibraryStore.getState().updateSidecar(id, sidecar => ({ ...sidecar, questions: QUESTIONS }))
+    render(<Host />)
+    act(() => useUiStore.getState().open({ kind: 'exam', fileId: id }))
+    await screen.findByText('0 de 6 respondidas')
+    const before = layout()
+    // four right, two wrong
+    boxes().forEach((box, index) => mark(box, index < 4 ? 'Alfa' : 'Beta'))
+    await syncedAgain(id)
+    expect(layout()).toEqual(before)
+    expect(screen.getByText('6 de 6 respondidas')).toBeInTheDocument()
+    submit()
+    await screen.findByText(/6 feitas: 4 certas, 2 erradas/)
+    // the attempt saved changes the note: one sync, and another announced while the first ran
+    await syncedAgain(id)
+    await syncedAgain(id)
+    expect(layout()).toEqual(before)
+    expect(document.querySelector('.score')?.textContent).toBe('67%')
+    expect(screen.getByText(/6 feitas: 4 certas, 2 erradas/)).toBeInTheDocument()
   })
 })

@@ -357,8 +357,12 @@ export function ExamRun({ title, questions, sourceOf, diagnosisTarget, onRegener
   const [seed, setSeed] = useState(0)
   // one draw per exam (25/11, "a alternativa que eu marquei foi contabilizada outra"): the note read again (the result saved in the App, a
   // sync) brings the same questions in another list, and a new draw gave the marked letters to other alternatives and another order;
-  // only "Refazer" (seed) or other questions draw again
-  const same = questions.map(question => question.storedId).join('|')
+  // only "Refazer" (seed) or other questions draw again. A sync also takes the changed note out of memory and reads it again (11/12: the
+  // attempt saved on "Entregar prova" is such a change): for a moment there are no questions, then the same ones come back; neither is other
+  // questions
+  const ids = questions.map(question => question.storedId).sort().join('|')
+  const [same, setSame] = useState(ids)
+  if (questions.length > 0 && ids !== same) setSame(ids)
   const exam = useMemo(() => restored?.exam ?? shuffleExam(questions.map(questionFromStored)), [same, seed, restored])
   const [answers, setAnswers] = useState<Record<number, UserAnswer>>(restored?.answers ?? {})
   const [certainty, setCertainty] = useState<Record<number, Certainty>>(restored?.certainty ?? {})
